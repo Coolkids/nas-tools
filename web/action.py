@@ -50,6 +50,7 @@ from app.speedlimiter import SpeedLimiter
 from app.utils import StringUtils, EpisodeFormat, RequestUtils, PathUtils, \
     SystemUtils, ExceptionUtils, Torrent
 from app.utils.types import RmtMode, OsType, SearchType, DownloaderType, SyncType, MediaType, MovieTypes, TvTypes
+from app.transfer_tasks import PathConflict, occupy
 from config import RMT_MEDIAEXT, TMDB_IMAGE_W500_URL, RMT_SUBEXT, Config
 from web.backend.search_torrents import search_medias_for_web, search_media_by_message
 from web.backend.search_task import SearchTaskPool
@@ -1063,30 +1064,34 @@ class WebAction:
         filedir = os.path.normpath(filedir).replace("\\", "/")
         file = os.path.join(filedir, filename)
         try:
-            if not os.path.exists(file):
-                return False, f"{file} 不存在"
-            os.remove(file)
-            nfoname = f"{os.path.splitext(filename)[0]}.nfo"
-            nfofile = os.path.join(filedir, nfoname)
-            if os.path.exists(nfofile):
-                os.remove(nfofile)
-            # 检查空目录并删除
-            if re.findall(r"^S\d{2}|^Season", os.path.basename(filedir), re.I):
-                # 当前是季文件夹，判断并删除
-                seaon_dir = filedir
-                if seaon_dir.count('/') > 1 and not PathUtils.get_dir_files(seaon_dir, exts=RMT_MEDIAEXT):
-                    shutil.rmtree(seaon_dir)
-                # 媒体文件夹
-                media_dir = os.path.dirname(seaon_dir)
-            else:
-                media_dir = filedir
-            # 检查并删除媒体文件夹，非根目录且目录大于二级，且没有媒体文件时才会删除
-            if media_dir != '/' \
-                    and media_dir.count('/') > 1 \
-                    and not re.search(r'[a-zA-Z]:/$', media_dir) \
-                    and not PathUtils.get_dir_files(media_dir, exts=RMT_MEDIAEXT):
-                shutil.rmtree(media_dir)
-            return True, f"{file} 删除成功"
+            directory = os.path.dirname(filedir) if re.match(r"^S\d{2}|^Season", os.path.basename(filedir), re.I) else filedir
+            with occupy(directory):
+                if not os.path.exists(file):
+                    return False, f"{file} 不存在"
+                os.remove(file)
+                nfoname = f"{os.path.splitext(filename)[0]}.nfo"
+                nfofile = os.path.join(filedir, nfoname)
+                if os.path.exists(nfofile):
+                    os.remove(nfofile)
+                # 检查空目录并删除
+                if re.findall(r"^S\d{2}|^Season", os.path.basename(filedir), re.I):
+                    # 当前是季文件夹，判断并删除
+                    seaon_dir = filedir
+                    if seaon_dir.count('/') > 1 and not PathUtils.get_dir_files(seaon_dir, exts=RMT_MEDIAEXT):
+                        shutil.rmtree(seaon_dir)
+                    # 媒体文件夹
+                    media_dir = os.path.dirname(seaon_dir)
+                else:
+                    media_dir = filedir
+                # 检查并删除媒体文件夹，非根目录且目录大于二级，且没有媒体文件时才会删除
+                if media_dir != '/' \
+                        and media_dir.count('/') > 1 \
+                        and not re.search(r'[a-zA-Z]:/$', media_dir) \
+                        and not PathUtils.get_dir_files(media_dir, exts=RMT_MEDIAEXT):
+                    shutil.rmtree(media_dir)
+                return True, f"{file} 删除成功"
+        except PathConflict as e:
+            return False, str(e)
         except Exception as e:
             ExceptionUtils.exception_traceback(e)
             return True, f"{file} 删除失败"
@@ -4590,7 +4595,9 @@ class WebAction:
         name = data.get("name")
         if path and name:
             try:
-                shutil.move(path, os.path.join(os.path.dirname(path), name))
+                target = os.path.join(os.path.dirname(path), name)
+                with occupy(path, target):
+                    shutil.move(path, target)
             except Exception as e:
                 ExceptionUtils.exception_traceback(e)
                 return {"code": -1, "msg": str(e)}
@@ -4607,7 +4614,7 @@ class WebAction:
                 del_flag, del_msg = self.delete_media_file(filedir=os.path.dirname(file),
                                                            filename=os.path.basename(file))
                 if not del_flag:
-                    log.error(f"【MediaFile】{del_msg}")
+                    return {"code": -1, "msg": del_msg}
                 else:
                     log.info(f"【MediaFile】{del_msg}")
         return {"code": 0}

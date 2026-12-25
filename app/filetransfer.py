@@ -7,6 +7,9 @@ import traceback
 import time
 from enum import Enum
 from threading import Lock
+from contextlib import nullcontext
+
+from app.transfer_tasks import active_task, occupy
 from time import sleep
 
 import log
@@ -161,7 +164,10 @@ class FileTransfer:
         :param target_file: 目标文件路径
         :param rmt_mode: RmtMode转移方式
         """
-        with lock:
+        command_lock = lock if not active_task.get() or rmt_mode in {
+            RmtMode.RCLONE, RmtMode.RCLONECOPY, RmtMode.RUSTFS, RmtMode.RUSTFSCOPY
+        } else nullcontext()
+        with occupy(file_item, target_file), command_lock:
             if rmt_mode == RmtMode.LINK:
                 # 更链接
                 retcode, retmsg = SystemUtils.link(file_item, target_file)
@@ -404,6 +410,10 @@ class FileTransfer:
         :param over_flag: 是否覆盖，为True时会先删除再转移
         """
         file_name = os.path.basename(file_item)
+        if active_task.get():
+            with occupy(file_item, new_file, old_file):
+                if os.path.exists(new_file) or (old_file and os.path.exists(old_file)):
+                    raise ValueError("目标文件已存在，请核对后重试")
         if not over_flag and os.path.exists(new_file):
             log.warn("【Rmt】文件已存在：%s" % new_file)
             return 0
@@ -876,7 +886,7 @@ class FileTransfer:
             self.message.send_transfer_fail_message(in_path, alert_count, "、".join(alert_messages))
         elif failed_count == 0:
             # 删除空目录
-            if rmt_mode == RmtMode.MOVE \
+            if not active_task.get() and rmt_mode == RmtMode.MOVE \
                     and os.path.exists(in_path) \
                     and os.path.isdir(in_path) \
                     and not root_path \

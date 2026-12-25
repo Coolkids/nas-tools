@@ -238,6 +238,8 @@ from web.recognition_v3 import register_recognition_foundation
 register_recognition_foundation(App, _is_same_origin_request)
 from web.recognition import register_recognition
 register_recognition(App)
+from web.transfer_tasks import routes as transfer_task_routes
+App.register_blueprint(transfer_task_routes, url_prefix="/api/v1/transfer-tasks")
 
 
 @App.route('/api/v1/database/backups/upload', methods=['POST'])
