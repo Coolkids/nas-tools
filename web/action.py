@@ -2712,6 +2712,8 @@ class WebAction:
             elif SubType == "nt":
                 # TMDB最新电视剧
                 res_list = Media().get_tmdb_new_tvs(CurrentPage)
+            elif SubType == "upcoming":
+                res_list = Media().get_tmdb_upcoming_movies(CurrentPage)
             elif SubType == "dbom":
                 # 豆瓣正在上映
                 res_list = DouBan().get_douban_online_movie(CurrentPage)
