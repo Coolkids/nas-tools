@@ -164,6 +164,8 @@ class FileTransfer:
         :param target_file: 目标文件路径
         :param rmt_mode: RmtMode转移方式
         """
+        if active_task.get() and os.path.exists(target_file) and os.path.samefile(file_item, target_file):
+            raise ValueError("来源和目标指向同一个文件")
         command_lock = lock if not active_task.get() or rmt_mode in {
             RmtMode.RCLONE, RmtMode.RCLONECOPY, RmtMode.RUSTFS, RmtMode.RUSTFSCOPY
         } else nullcontext()
@@ -192,6 +194,8 @@ class FileTransfer:
             else:
                 # 复制
                 retcode, retmsg = SystemUtils.copy(file_item, target_file)
+        if retcode == 0 and (task := active_task.get()):
+            task.writes += 1
         if retcode != 0:
             log.error("【Rmt】%s" % retmsg)
         return retcode
@@ -419,7 +423,8 @@ class FileTransfer:
             return 0
         if over_flag and old_file and os.path.isfile(old_file):
             log.info("【Rmt】正在删除已存在的文件：%s" % old_file)
-            os.remove(old_file)
+            with occupy(old_file, new_file):
+                os.remove(old_file)
         log.info("【Rmt】正在转移文件：%s 到 %s" % (file_name, new_file))
         retcode = self.__transfer_command(file_item=file_item,
                                           target_file=new_file,
@@ -478,7 +483,7 @@ class FileTransfer:
                                      text=f"{in_path} 转移成功！")
             else:
                 self.progress.update(ptype="filetransfer",
-                                     value=100,
+                                     value=None if active_task.get() else 100,
                                      text=f"{in_path} 转移失败：{message}！")
             self.progress.end('filetransfer')
             elapsed = time.perf_counter() - started_at
@@ -588,6 +593,8 @@ class FileTransfer:
         download_subtitle_items = []
         # 处理识别后的每一个文件或单个文件夹
         for file_item, media in Medias.items():
+            if task := active_task.get():
+                task.current_file = file_item
             try:
                 # 总数量
                 total_count = total_count + 1
@@ -893,7 +900,9 @@ class FileTransfer:
                     and not PathUtils.get_dir_files(in_path=in_path, exts=RMT_MEDIAEXT) \
                     and not PathUtils.get_dir_files(in_path=in_path, exts=['.!qb', '.part']):
                 log.info("【Rmt】目录下已无媒体文件及正在下载的文件，移动模式下删除目录：%s" % in_path)
-                shutil.rmtree(in_path)
+                with occupy(in_path):
+                    if not PathUtils.get_dir_files(in_path=in_path, exts=RMT_MEDIAEXT + ['.!qb', '.part']):
+                        shutil.rmtree(in_path)
         return __finish_transfer(success_flag, error_message)
 
     def transfer_manually(self, s_path, t_path, mode):

@@ -50,7 +50,7 @@ from app.speedlimiter import SpeedLimiter
 from app.utils import StringUtils, EpisodeFormat, RequestUtils, PathUtils, \
     SystemUtils, ExceptionUtils, Torrent
 from app.utils.types import RmtMode, OsType, SearchType, DownloaderType, SyncType, MediaType, MovieTypes, TvTypes
-from app.transfer_tasks import PathConflict, occupy
+from app.transfer_tasks import PathConflict, active_task, occupy
 from config import RMT_MEDIAEXT, TMDB_IMAGE_W500_URL, RMT_SUBEXT, Config
 from web.backend.search_torrents import search_medias_for_web, search_media_by_message
 from web.backend.search_task import SearchTaskPool
@@ -910,7 +910,7 @@ class WebAction:
                                                     tmdbid=tmdbid,
                                                     season=season)
         if succ_flag:
-            return {"retcode": 0, "code": 0, "retmsg": "转移成功"}
+            return {"retcode": 0, "code": 0, "retmsg": (ret_msg or "转移成功") if active_task.get() else "转移成功"}
         else:
             return {"retcode": 2, "code": 2, "retmsg": ret_msg}
 
