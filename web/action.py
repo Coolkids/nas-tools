@@ -3922,6 +3922,10 @@ class WebAction:
         """
         查询媒体库统计数据
         """
+        server_type = (Config().get_config('media') or {}).get('media_server') or 'emby'
+        server_config = Config().get_config(server_type) or {}
+        if not server_config.get('host') and not (server_type == 'plex' and server_config.get('username')):
+            return {"code": -1, "reason": "not_configured", "msg": "尚未配置媒体服务器"}
         MediaServerClient = MediaServer()
         media_counts = MediaServerClient.get_medias_count()
         UserCount = MediaServerClient.get_user_count()
@@ -4175,6 +4179,11 @@ class WebAction:
         查询正在下载的任务
         """
         torrents = Downloader().get_downloading_progress()
+        if isinstance(data, dict) and data.get("summary") is True:
+            # 概览仅展示下载器信息，跳过媒体识别和海报查询。
+            if torrents is None:
+                return {"code": -1, "msg": "无法读取下载任务"}
+            return {"code": 0, "total": len(torrents), "result": torrents[:3]}
         MediaHander = Media()
         for torrent in torrents:
             # 识别
