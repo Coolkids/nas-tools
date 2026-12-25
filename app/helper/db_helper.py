@@ -1044,6 +1044,21 @@ class DbHelper:
             else:
                 return self._db.query(RSSTVS).filter(RSSTVS.STATE == state).all()
 
+    def get_subscription_seasons(self, tmdbid, title, year):
+        """按季返回剧集订阅编号，兼容没有 TMDB 编号的历史订阅。"""
+        match = RSSTVS.NAME == title
+        if year:
+            match = match & (RSSTVS.YEAR == str(year))
+        rows = self._db.query(RSSTVS.SEASON, RSSTVS.ID, RSSTVS.TMDBID).filter(
+            (RSSTVS.TMDBID == self._identifier_string(tmdbid)) |
+            (match & (RSSTVS.TMDBID.is_(None) | (RSSTVS.TMDBID == "")))
+        ).all()
+        result = {}
+        for season, rssid, media_id in rows:
+            if season and (media_id or season not in result):
+                result[season] = rssid
+        return result
+
     def get_rss_tv_id(self, title, year=None, season=None, tmdbid=None):
         """
         获取订阅电视剧ID

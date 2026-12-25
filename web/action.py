@@ -2806,7 +2806,7 @@ class WebAction:
         # 补充存在与订阅状态
         filetransfer = FileTransfer()
         for res in res_list:
-            fav, rssid = filetransfer.get_media_exists_flag(mtype=Type,
+            fav, rssid = filetransfer.get_media_exists_flag(mtype=res.get("type") or Type,
                                                             title=res.get(
                                                                 "title"),
                                                             year=res.get(
@@ -5519,6 +5519,15 @@ class WebAction:
                                                           title=media_info.title,
                                                           year=media_info.year,
                                                           mediaid=media_info.tmdb_id)
+        seasons = []
+        if mtype == MediaType.TV:
+            subscriptions = DbHelper().get_subscription_seasons(
+                media_info.tmdb_id, media_info.title, media_info.year) if rssid else {}
+            for season in Media.get_tmdb_tv_seasons(media_info.tmdb_info):
+                number = season.get("season_number")
+                if isinstance(number, int) and number > 0:
+                    seasons.append({"number": number, "episodes": season.get("episode_count"),
+                                    "rssid": subscriptions.get(f"S{number:02d}")})
         MediaHander = Media()
         return {
             "code": 0,
@@ -5535,6 +5544,7 @@ class WebAction:
                 "runtime": StringUtils.str_timehours(media_info.runtime),
                 "fact": MediaHander.get_tmdb_factinfo(media_info),
                 "crews": MediaHander.get_tmdb_crews(tmdbinfo=media_info.tmdb_info, nums=6),
+                "seasons": seasons,
                 "actors": MediaHander.get_tmdb_cats(mtype=mtype, tmdbid=media_info.tmdb_id),
                 "link": media_info.get_detail_url(),
                 "douban_link": media_info.get_douban_detail_url(),
