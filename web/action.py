@@ -4526,6 +4526,7 @@ class WebAction:
         查询下级子目录
         """
         r = []
+        strict = data.get("strict_directory") is True
         try:
             ft = data.get("filter") or "ALL"
             d = data.get("dir")
@@ -4541,8 +4542,14 @@ class WebAction:
                 else:
                     dirs = [os.path.join("/", f) for f in os.listdir("/")]
             else:
-                d = os.path.normpath(unquote(d))
-                if not os.path.isdir(d):
+                d = os.path.normpath(d if strict else unquote(d))
+                if strict:
+                    if not os.path.isabs(d):
+                        return {"code": 400, "msg": "请输入绝对目录路径"}
+                    os.stat(d)
+                    if not os.path.isdir(d):
+                        return {"code": 400, "msg": "该路径不是目录"}
+                elif not os.path.isdir(d):
                     d = os.path.dirname(d)
                 dirs = [os.path.join(d, f) for f in os.listdir(d)]
             dirs.sort()
@@ -4575,6 +4582,13 @@ class WebAction:
                         })
 
         except Exception as e:
+            if strict:
+                if isinstance(e, FileNotFoundError):
+                    return {"code": 404, "msg": "目录不存在或已移动"}
+                if isinstance(e, PermissionError):
+                    return {"code": 403, "msg": "此目录无读取权限"}
+                if isinstance(e, (ValueError, NotADirectoryError)):
+                    return {"code": 400, "msg": "该路径不是有效目录"}
             ExceptionUtils.exception_traceback(e)
             return {
                 "code": -1,
