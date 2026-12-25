@@ -348,10 +348,9 @@ class FileTransfer:
                                               rmt_mode=rmt_mode)
             if retcode != 0:
                 break
-            else:
-                if not bludir:
-                    self.dbhelper.insert_transfer_blacklist(file)
-        if retcode == 0 and bludir:
+            if not bludir and rmt_mode != RmtMode.MOVE:
+                self.dbhelper.insert_transfer_blacklist(file)
+        if retcode == 0 and bludir and rmt_mode != RmtMode.MOVE:
             self.dbhelper.insert_transfer_blacklist(src_dir)
         return retcode
 
@@ -388,7 +387,7 @@ class FileTransfer:
             retcode = self.__transfer_command(file_item=file_item,
                                               target_file=target_file,
                                               rmt_mode=rmt_mode)
-            if retcode == 0:
+            if retcode == 0 and rmt_mode != RmtMode.MOVE:
                 self.dbhelper.insert_transfer_blacklist(file_item)
         if retcode == 0:
             log.info("【Rmt】%s %s到unknown完成" % (file_item, rmt_mode.value))
@@ -417,7 +416,8 @@ class FileTransfer:
                                           rmt_mode=rmt_mode)
         if retcode == 0:
             log.info("【Rmt】文件 %s %s完成" % (file_name, rmt_mode.value))
-            self.dbhelper.insert_transfer_blacklist(file_item)
+            if rmt_mode != RmtMode.MOVE:
+                self.dbhelper.insert_transfer_blacklist(file_item)
         else:
             log.error("【Rmt】文件 %s %s失败，错误码 %s" % (file_name, rmt_mode.value, str(retcode)))
             return retcode
