@@ -144,8 +144,7 @@ class Media:
             results = self.__search_multi_tmdbinfos(title)
         else:
             if not mtype:
-                results = list(
-                    set(self.__search_movie_tmdbinfos(title, year)).union(set(self.__search_tv_tmdbinfos(title, year))))
+                results = self.__search_movie_tmdbinfos(title, year) + self.__search_tv_tmdbinfos(title, year)
                 # 组合结果的情况下要排序
                 results = sorted(results,
                                  key=lambda x: x.get("release_date") or x.get("first_air_date") or "0000-00-00",
@@ -182,7 +181,7 @@ class Media:
         else:
             movies = self.search.movies({"query": title}) or []
         for movie in movies:
-            if title in movie.get("title"):
+            if movie.get("title"):
                 movie['media_type'] = MediaType.MOVIE
                 ret_infos.append(movie)
         return ret_infos

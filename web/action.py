@@ -4129,8 +4129,13 @@ class WebAction:
         if not SearchWord:
             return []
         SearchSourceType = data.get("searchtype")
+        requested_type = data.get("type")
+        mtype = (MediaType.MOVIE if requested_type in MovieTypes else
+                 MediaType.TV if requested_type in TvTypes else
+                 MediaType.ANIME if requested_type in ("ANIME", MediaType.ANIME.value) else None)
         medias = WebUtils.search_media_infos(keyword=SearchWord,
-                                             source=SearchSourceType)
+                                             source=SearchSourceType,
+                                             media_type=mtype)
 
         return {"code": 0, "result": [media.to_dict() for media in medias]}
 

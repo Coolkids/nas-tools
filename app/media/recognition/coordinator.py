@@ -14,7 +14,7 @@ from app.media.recognition.budget import RecognitionBudget, BudgetExceeded, Reco
 from app.media.recognition.cache_repository import CacheRepository, cache_hit_scope
 from app.media.recognition.configuration import migrate_recognition_v3
 from app.media.recognition.contracts import IdentityEntry, NormalizedParse, RecognitionOutcome, RecognitionStatus
-from app.media.recognition.episode_resolver import resolve_episode, default_episode_season, merge_episode_context
+from app.media.recognition.episode_resolver import EpisodeContext, resolve_episode, default_episode_season, merge_episode_context
 from app.media.recognition.identity import IdentityService, IdentityScope, OverrideRepository, OverrideConflict, detail_signature, media_kind, scope_for
 from app.media.recognition.preprocessor import PREPROCESSOR_VERSION, snapshot_rules
 from app.media.recognition.overrides import normalize_numeric_override
@@ -257,8 +257,13 @@ class RecognitionCoordinator:
             "output": {"title": prepared.clean_title, "secondary_title": prepared.clean_secondary_title},
             "rule_version": prepared.rule_version, "matched_rule_count": len(prepared.rule_matches)})
         parent = Path(file_path).parent.name if file_path is not None else None
-        episode = resolve_episode(prepared.clean_title, secondary_title=prepared.clean_secondary_title,
-            parent_title=parent, season_override=season, episodes_override=episodes_override, absolute_mapping=absolute_mapping)
+        selected_kind = media_kind((provided or {}).get("media_type") or mtype)
+        if file_path is not None and selected_kind == "movie":
+            # 显式选择电影时，文件名、父目录和解析器都不应补入季集。
+            episode = EpisodeContext(source="override", season_source="override", episodes_source="override")
+        else:
+            episode = resolve_episode(prepared.clean_title, secondary_title=prepared.clean_secondary_title,
+                parent_title=parent, season_override=season, episodes_override=episodes_override, absolute_mapping=absolute_mapping)
         episode_input = episode
         file_parses = None
         lookup = prepared

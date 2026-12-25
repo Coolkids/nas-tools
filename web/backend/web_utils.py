@@ -1,9 +1,11 @@
 import copy
+import re
 from app.utils.persistent_cache import persistent_memoize
 import cn2an
 
 from app.media import Media, Bangumi, DouBan
 from app.media.meta import MetaInfo
+from app.media.meta._base import MetaBase
 from app.utils import StringUtils, ExceptionUtils, SystemUtils, RequestUtils
 from app.utils.types import MediaType
 from config import Config
@@ -101,22 +103,23 @@ class WebUtils:
         return media_info
 
     @staticmethod
-    def search_media_infos(keyword, source=None, page=1):
+    def search_media_infos(keyword, source=None, page=1, media_type=None):
         """
         搜索TMDB或豆瓣词条
         :param: keyword 关键字
         :param: source 渠道 tmdb/douban
-        :param: season 季号
-        :param: episode 集号
+        :param: page 页码
+        :param: media_type 用户指定的媒体类型
         """
         if not keyword:
             return []
         from app.utils import WebSearchCache
-        cache_key = f"web_search:{source}:{keyword}:{page}"
+        cache_key = f"web_search:v2:{source}:{media_type}:{keyword}:{page}"
         cached = WebSearchCache.get(cache_key)
         if cached is not None:
             return cached
-        mtype, key_word, season_num, episode_num, _, content = StringUtils.get_keyword_from_string(keyword)
+        mtype, key_word, season_num, episode_num, year, content = StringUtils.get_keyword_from_string(keyword)
+        mtype = media_type or mtype
         if source == "tmdb":
             use_douban_titles = False
         elif source == "douban":
@@ -130,20 +133,29 @@ class WebUtils:
                                                    episode=episode_num,
                                                    page=page)
         else:
-            meta_info = MetaInfo(title=content)
-            tmdbinfos = Media().get_tmdb_infos(title=meta_info.get_name(),
-                                               year=meta_info.year,
-                                               mtype=mtype,
-                                               page=page)
+            media = Media()
+            series_title = re.split(r"剧场版|劇場版", key_word or "", maxsplit=1)[0].strip(" -:：")
+            if mtype is None and series_title and series_title != key_word:
+                mtype = MediaType.MOVIE
+            if mtype == MediaType.MOVIE:
+                meta_info = MetaBase(title=content)
+                tmdbinfos = media.get_tmdb_infos(title=key_word, year=year, mtype=mtype, page=page)
+                if not tmdbinfos and page == 1 and series_title and series_title != key_word:
+                    # 剧场版的编号和副标题可能与 TMDB 收录的译名不同。
+                    tmdbinfos = media.get_tmdb_infos(title=series_title, year=year, mtype=mtype, page=page)
+            else:
+                meta_info = MetaInfo(title=content, mtype=mtype)
+                tmdbinfos = media.get_tmdb_infos(title=meta_info.get_name(),
+                                                 year=meta_info.year,
+                                                 mtype=mtype,
+                                                 page=page)
             medias = []
             for tmdbinfo in tmdbinfos:
                 tmp_info = copy.copy(meta_info)
                 tmp_info.set_tmdb_info(tmdbinfo)
-                if meta_info.type != MediaType.MOVIE and tmp_info.type == MediaType.MOVIE:
-                    continue
-                if tmp_info.begin_season:
+                if tmp_info.type != MediaType.MOVIE and tmp_info.begin_season:
                     tmp_info.title = "%s 第%s季" % (tmp_info.title, cn2an.an2cn(meta_info.begin_season, mode='low'))
-                if tmp_info.begin_episode:
+                if tmp_info.type != MediaType.MOVIE and tmp_info.begin_episode:
                     tmp_info.title = "%s 第%s集" % (tmp_info.title, meta_info.begin_episode)
                 medias.append(tmp_info)
         WebSearchCache.set(cache_key, medias)
