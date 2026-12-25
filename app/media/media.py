@@ -198,7 +198,8 @@ class Media:
         else:
             tvs = self.search.tv_shows({"query": title}) or []
         for tv in tvs:
-            if title in tv.get("name"):
+            # TMDB 可能用英文别名匹配，返回本地化的标题。
+            if tv.get("name"):
                 tv['media_type'] = MediaType.TV
                 ret_infos.append(tv)
         return ret_infos

@@ -4140,7 +4140,8 @@ class WebAction:
                  MediaType.ANIME if requested_type in ("ANIME", MediaType.ANIME.value) else None)
         medias = WebUtils.search_media_infos(keyword=SearchWord,
                                              source=SearchSourceType,
-                                             media_type=mtype)
+                                             media_type=mtype,
+                                             literal_title=data.get("literal_title") is True)
 
         return {"code": 0, "result": [media.to_dict() for media in medias]}
 
@@ -4527,6 +4528,14 @@ class WebAction:
         """
         r = []
         strict = data.get("strict_directory") is True
+        include_children = data.get("include_child_directories") is True
+
+        def has_subdirectories(path):
+            try:
+                with os.scandir(path) as entries:
+                    return any(entry.is_dir() for entry in entries)
+            except OSError:
+                return None
         try:
             ft = data.get("filter") or "ALL"
             d = data.get("dir")
@@ -4556,12 +4565,15 @@ class WebAction:
             for ff in dirs:
                 if os.path.isdir(ff):
                     if 'ONLYDIR' in ft or 'ALL' in ft:
-                        r.append({
+                        entry = {
                             "path": ff.replace("\\", "/"),
                             "name": os.path.basename(ff),
                             "type": "dir",
                             "rel": os.path.dirname(ff).replace("\\", "/")
-                        })
+                        }
+                        if include_children:
+                            entry["has_subdirectories"] = has_subdirectories(ff)
+                        r.append(entry)
                 else:
                     ext = os.path.splitext(ff)[-1][1:]
                     flag = False

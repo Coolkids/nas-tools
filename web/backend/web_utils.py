@@ -103,18 +103,19 @@ class WebUtils:
         return media_info
 
     @staticmethod
-    def search_media_infos(keyword, source=None, page=1, media_type=None):
+    def search_media_infos(keyword, source=None, page=1, media_type=None, literal_title=False):
         """
         搜索TMDB或豆瓣词条
         :param: keyword 关键字
         :param: source 渠道 tmdb/douban
         :param: page 页码
         :param: media_type 用户指定的媒体类型
+        :param: literal_title 将输入作为片名搜索
         """
         if not keyword:
             return []
         from app.utils import WebSearchCache
-        cache_key = f"web_search:v2:{source}:{media_type}:{keyword}:{page}"
+        cache_key = f"web_search:v3:{source}:{media_type}:{literal_title}:{keyword}:{page}"
         cached = WebSearchCache.get(cache_key)
         if cached is not None:
             return cached
@@ -137,7 +138,15 @@ class WebUtils:
             series_title = re.split(r"剧场版|劇場版", key_word or "", maxsplit=1)[0].strip(" -:：")
             if mtype is None and series_title and series_title != key_word:
                 mtype = MediaType.MOVIE
-            if mtype == MediaType.MOVIE:
+            if literal_title:
+                title = key_word or keyword
+                meta_info = MetaBase(title=title)
+                tmdbinfos = media.get_tmdb_infos(title=title, year=year, mtype=mtype, page=page)
+                if not tmdbinfos and mtype is None and not year:
+                    # 多类型搜索无结果时，尝试独立的剧集和电影搜索。
+                    tmdbinfos = media.get_tmdb_infos(title=title, mtype=MediaType.TV, page=page)
+                    tmdbinfos += media.get_tmdb_infos(title=title, mtype=MediaType.MOVIE, page=page)
+            elif mtype == MediaType.MOVIE:
                 meta_info = MetaBase(title=content)
                 tmdbinfos = media.get_tmdb_infos(title=key_word, year=year, mtype=mtype, page=page)
                 if not tmdbinfos and page == 1 and series_title and series_title != key_word:
