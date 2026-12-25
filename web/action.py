@@ -4172,7 +4172,8 @@ class WebAction:
         mtype = data.get("type")
         page = data.get("page", 1)
         page_size = data.get("page_size", 30)
-        records, total = self.dbhelper.get_rss_history(rtype=mtype, page=page, page_size=page_size)
+        keyword = str(data.get("keyword") or "").strip()
+        records, total = self.dbhelper.get_rss_history(rtype=mtype, page=page, page_size=page_size, keyword=keyword)
         return {"code": 0, "result": [rec.as_dict() for rec in records], "total": total}
 
     @staticmethod

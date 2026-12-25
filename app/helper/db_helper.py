@@ -1818,7 +1818,7 @@ class DbHelper:
             USERRSSTASKHISTORY.TASK_ID == self._identifier_string(task_id)) \
             .order_by(USERRSSTASKHISTORY.DATE.desc()).all()
 
-    def get_rss_history(self, rtype=None, rid=None, page=1, page_size=30):
+    def get_rss_history(self, rtype=None, rid=None, page=1, page_size=30, keyword=None):
         """
         查询RSS历史（支持分页）
         """
@@ -1827,8 +1827,10 @@ class DbHelper:
             return query.filter(RSSHISTORY.ID == int(rid)).all(), 1
         if rtype:
             query = query.filter(RSSHISTORY.TYPE == rtype)
+        if keyword:
+            query = query.filter(RSSHISTORY.NAME.contains(keyword, autoescape=True))
         total = query.count()
-        records = query.order_by(RSSHISTORY.FINISH_TIME.desc()) \
+        records = query.order_by(RSSHISTORY.FINISH_TIME.desc(), RSSHISTORY.ID.desc()) \
             .offset((int(page) - 1) * int(page_size)).limit(int(page_size)).all()
         return records, total
 
