@@ -440,9 +440,16 @@ class FileTransfer:
                                          rmt_mode=rmt_mode)
 
     def __transfer_task_file(self, source, target, mode, overwrite, previous):
-        if canonical(source) == canonical(target):
+        def entry(path):
+            parent, name = os.path.split(path)
+            return os.path.normcase(os.path.join(canonical(parent), name))
+
+        if entry(source) == entry(target):
             raise ValueError("来源路径与目标路径相同，请选择其他目标目录")
-        if mode == RmtMode.LINK and os.path.isfile(target) and os.path.samefile(source, target):
+        if mode == RmtMode.SOFTLINK and os.path.islink(target) and canonical(source) == canonical(target):
+            return 0
+        if (mode == RmtMode.LINK and not os.path.islink(target)
+                and os.path.isfile(target) and os.path.samefile(source, target)):
             return 0
 
         target_exists = os.path.lexists(target)
@@ -451,24 +458,38 @@ class FileTransfer:
             return self.__transfer_command(source, target, mode)
         if not overwrite:
             raise ValueError(f"目标文件已存在：{target}")
-        if previous_exists and canonical(source) == canonical(previous):
+        if previous_exists and entry(source) == entry(previous):
             raise ValueError("覆盖会删除来源文件，请选择其他目标目录")
-        if target_exists and previous_exists and canonical(previous) != canonical(target):
+        if target_exists and previous_exists and entry(previous) != entry(target):
             raise ValueError(f"新旧媒体路径均已存在，请核对目标目录：{target}")
-        if mode not in {RmtMode.LINK, RmtMode.COPY}:
-            raise ValueError("覆盖已有媒体目前支持硬链接和复制，请调整转移方式或目标目录")
 
-        # 在目标文件系统上准备新文件，准备失败时保留原媒体。
+        operations = {
+            RmtMode.LINK: SystemUtils.link,
+            RmtMode.SOFTLINK: SystemUtils.softlink,
+            RmtMode.COPY: SystemUtils.copy,
+            RmtMode.MOVE: SystemUtils.copy,
+            RmtMode.RCLONE: SystemUtils.rclone_copy,
+            RmtMode.RCLONECOPY: SystemUtils.rclone_copy,
+            RmtMode.RUSTFS: SystemUtils.rustfs_copy,
+            RmtMode.RUSTFSCOPY: SystemUtils.rustfs_copy,
+        }
+        remote = mode in {RmtMode.RCLONE, RmtMode.RCLONECOPY, RmtMode.RUSTFS, RmtMode.RUSTFSCOPY}
+        moving = mode in {RmtMode.MOVE, RmtMode.RCLONE, RmtMode.RUSTFS}
+        # 先将文件写入目标文件系统，发布成功后再清理旧文件和移动来源。
         with TemporaryDirectory(prefix=".transfer-", dir=os.path.dirname(target)) as staging:
             candidate = os.path.join(staging, os.path.basename(staging))
-            operation = SystemUtils.link if mode == RmtMode.LINK else SystemUtils.copy
-            code, message = operation(source, candidate)
+            with lock if remote else nullcontext():
+                code, message = operations[mode](source, candidate)
             if code != 0:
                 raise ValueError(f"无法准备替换文件：{message or code}")
+            if not os.path.lexists(candidate):
+                raise ValueError("目标挂载中找不到替换文件，请检查远程存储路径映射")
             os.replace(candidate, target)
             active_task.get().writes += 1
-            if previous_exists and canonical(previous) != canonical(target):
+            if previous_exists and entry(previous) != entry(target):
                 os.unlink(previous)
+            if moving:
+                os.unlink(source)
         return 0
 
     def transfer_media(self,
@@ -726,7 +747,7 @@ class FileTransfer:
                     # 文件存在
                     if file_exist_flag:
                         exist_filenum = exist_filenum + 1
-                        if rmt_mode != RmtMode.SOFTLINK:
+                        if rmt_mode != RmtMode.SOFTLINK or (udf_flag and active_task.get()):
                             if media.size > os.path.getsize(ret_file_path) and self._filesize_cover or udf_flag:
                                 ret_file_path, ret_file_ext = os.path.splitext(ret_file_path)
                                 new_file = "%s%s" % (ret_file_path, file_ext)
