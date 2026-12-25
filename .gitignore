@@ -20,6 +20,7 @@ gen/
 .DS_Store
 config/tmdb.dat
 /config/system.sqlite3*
+/config/transfer-tasks.sqlite3*
 /config/cache/system.sqlite3*
 /config/cache/files/
 /config/cache/migrations/

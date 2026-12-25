@@ -5,11 +5,12 @@ import re
 import shutil
 import traceback
 import time
+from tempfile import TemporaryDirectory
 from enum import Enum
 from threading import Lock
 from contextlib import nullcontext
 
-from app.transfer_tasks import active_task, occupy
+from app.transfer_tasks import active_task, canonical, occupy
 from time import sleep
 
 import log
@@ -416,19 +417,16 @@ class FileTransfer:
         file_name = os.path.basename(file_item)
         if active_task.get():
             with occupy(file_item, new_file, old_file):
-                if os.path.exists(new_file) or (old_file and os.path.exists(old_file)):
-                    raise ValueError("目标文件已存在，请核对后重试")
-        if not over_flag and os.path.exists(new_file):
-            log.warn("【Rmt】文件已存在：%s" % new_file)
-            return 0
-        if over_flag and old_file and os.path.isfile(old_file):
-            log.info("【Rmt】正在删除已存在的文件：%s" % old_file)
-            with occupy(old_file, new_file):
-                os.remove(old_file)
-        log.info("【Rmt】正在转移文件：%s 到 %s" % (file_name, new_file))
-        retcode = self.__transfer_command(file_item=file_item,
-                                          target_file=new_file,
-                                          rmt_mode=rmt_mode)
+                retcode = self.__transfer_task_file(file_item, new_file, rmt_mode, over_flag, old_file)
+        else:
+            if not over_flag and os.path.exists(new_file):
+                log.warn("【Rmt】文件已存在：%s" % new_file)
+                return 0
+            if over_flag and old_file and os.path.isfile(old_file):
+                log.info("【Rmt】正在删除已存在的文件：%s" % old_file)
+                with occupy(old_file, new_file):
+                    os.remove(old_file)
+            retcode = self.__transfer_command(file_item, new_file, rmt_mode)
         if retcode == 0:
             log.info("【Rmt】文件 %s %s完成" % (file_name, rmt_mode.value))
             if rmt_mode != RmtMode.MOVE:
@@ -440,6 +438,38 @@ class FileTransfer:
         return self.__transfer_subtitles(org_name=file_item,
                                          new_name=new_file,
                                          rmt_mode=rmt_mode)
+
+    def __transfer_task_file(self, source, target, mode, overwrite, previous):
+        if canonical(source) == canonical(target):
+            raise ValueError("来源路径与目标路径相同，请选择其他目标目录")
+        if mode == RmtMode.LINK and os.path.isfile(target) and os.path.samefile(source, target):
+            return 0
+
+        target_exists = os.path.lexists(target)
+        previous_exists = bool(previous and os.path.lexists(previous))
+        if not target_exists and not previous_exists:
+            return self.__transfer_command(source, target, mode)
+        if not overwrite:
+            raise ValueError(f"目标文件已存在：{target}")
+        if previous_exists and canonical(source) == canonical(previous):
+            raise ValueError("覆盖会删除来源文件，请选择其他目标目录")
+        if target_exists and previous_exists and canonical(previous) != canonical(target):
+            raise ValueError(f"新旧媒体路径均已存在，请核对目标目录：{target}")
+        if mode not in {RmtMode.LINK, RmtMode.COPY}:
+            raise ValueError("覆盖已有媒体目前支持硬链接和复制，请调整转移方式或目标目录")
+
+        # 在目标文件系统上准备新文件，准备失败时保留原媒体。
+        with TemporaryDirectory(prefix=".transfer-", dir=os.path.dirname(target)) as staging:
+            candidate = os.path.join(staging, os.path.basename(staging))
+            operation = SystemUtils.link if mode == RmtMode.LINK else SystemUtils.copy
+            code, message = operation(source, candidate)
+            if code != 0:
+                raise ValueError(f"无法准备替换文件：{message or code}")
+            os.replace(candidate, target)
+            active_task.get().writes += 1
+            if previous_exists and canonical(previous) != canonical(target):
+                os.unlink(previous)
+        return 0
 
     def transfer_media(self,
                        in_from: Enum,

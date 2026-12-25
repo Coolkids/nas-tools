@@ -62,7 +62,9 @@ def identity(path):
 def reserve(connection, task, path, subtree):
     inode = identity(path)
     for other, existing, directory, existing_inode in connection.execute(
-            "SELECT task,path,subtree,identity FROM reservations WHERE task != ?", (task,)):
+            """SELECT r.task,r.path,r.subtree,r.identity FROM reservations r
+               LEFT JOIN tasks t ON t.id=r.task
+               WHERE r.task != ? AND (t.id IS NULL OR t.state IN ('queued','running'))""", (task,)):
         try:
             ancestor = os.path.commonpath([path, existing])
         except ValueError:
@@ -76,6 +78,7 @@ def reserve(connection, task, path, subtree):
 def submit(actor, nonce, params, execute):
     payload = json.dumps(params, sort_keys=True, ensure_ascii=False)
     with database(True) as connection:
+        recover_interrupted(connection)
         previous = connection.execute("SELECT id,params FROM tasks WHERE actor=? AND nonce=?", (actor, nonce)).fetchone()
         if previous:
             if previous[1] != payload:
@@ -151,8 +154,8 @@ def run(task, params, execute):
 def recover_interrupted(connection):
     if os.name != "posix":
         return
-    for task, state, pid in connection.execute(
-            "SELECT id,state,pid FROM tasks WHERE state IN ('queued','running')").fetchall():
+    for task, pid in connection.execute(
+            "SELECT id,pid FROM tasks WHERE state IN ('queued','running')").fetchall():
         if pid == os.getpid():
             continue
         try:
@@ -160,8 +163,7 @@ def recover_interrupted(connection):
         except ProcessLookupError:
             connection.execute("""UPDATE tasks SET state='interrupted',revision=revision+1,
                 message=? WHERE id=?""", ("执行进程已结束，请核对来源及目标目录", task))
-            if state == "queued":
-                connection.execute("DELETE FROM reservations WHERE task=?", (task,))
+            connection.execute("DELETE FROM reservations WHERE task=?", (task,))
         except PermissionError:
             continue
 
