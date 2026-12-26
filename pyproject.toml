@@ -41,7 +41,7 @@ dependencies = [
     "PyVirtualDisplay==3.0",
     "qbittorrent_api==2026.12.1",
     "redis==8.2.1",
-    "regex==2026.12.23",
+    "regex==2026.12.25",
     "Requests==2.34.2",
     "ruamel.yaml==0.19.1",
     "SQLAlchemy==2.1.10",
