@@ -64,7 +64,7 @@ dependencies = [
 [dependency-groups]
 dev = [
     "moto==5.2.3",
-    "PyInstaller==6.22.2",
+    "pyinstaller==6.22.3",
     "pytest==9.1.1",
 ]
 
