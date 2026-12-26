@@ -12,5 +12,5 @@ updates:
     schedule:
       interval: weekly
     ignore:
-      # anitopy 由 Git 子模块提供，版本需与本地源码保持一致。
+      # anitopy 固定到与 Git 子模块一致的提交，手动同步升级。
       - dependency-name: anitopy
