@@ -188,6 +188,7 @@ class WebAction:
             "add_custom_word_group": self.__add_custom_word_group,
             "update_custom_word_group": self.__update_custom_word_group,
             "test_custom_words": self.__test_custom_words,
+            "preview_episode_offset": self.__preview_episode_offset,
             "delete_custom_word_group": self.__delete_custom_word_group,
             "add_or_edit_custom_word": self.__add_or_edit_custom_word,
             "get_custom_word": self.__get_custom_word,
@@ -3368,6 +3369,15 @@ class WebAction:
             return {"code": 1, "msg": str(e)}
 
     @staticmethod
+    def __preview_episode_offset(data):
+        from app.utils.word_rules import preview_episode_offset
+
+        try:
+            return {"code": 0, "data": preview_episode_offset(data)}
+        except ValueError as err:
+            return {"code": 1, "msg": str(err)}
+
+    @staticmethod
     def __test_custom_words(data):
         from app.media.recognition.preprocessor import preprocess_with_details, snapshot_rules
 
@@ -3413,10 +3423,13 @@ class WebAction:
             regex = data.get("regex")
             # 集数偏移格式检查
             if wtype in ["3", "4"]:
-                if not re.findall(r'EP', offset):
-                    return {"code": 1, "msg": "偏移集数格式有误"}
-                if re.findall(r'(?!-|\+|\*|/|[0-9]).', re.sub(r'EP', "", offset)):
-                    return {"code": 1, "msg": "偏移集数格式有误"}
+                from app.utils.word_rules import normalize_offset
+
+                try:
+                    offset = normalize_offset(offset)
+                except ValueError as err:
+                    return {"code": 1, "msg": str(err)}
+                regex = "1"
             if wid:
                 self.dbhelper.delete_custom_word(wid=wid)
             # 电影
