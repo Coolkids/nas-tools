@@ -73,25 +73,32 @@ jobs:
           VERSION=$(python3 -c "exec(open('version.py').read()); print(APP_VERSION)")
           echo "version=$VERSION" >> $GITHUB_OUTPUT
 
-      - name: Get previous tag
-        id: pre_tag
-        run: |
-          PRE_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
-          echo "pre_tag=$PRE_TAG" >> $GITHUB_OUTPUT
-
       - name: Generate release notes
-        id: release_notes
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          PRE_TAG="${{ steps.pre_tag.outputs.pre_tag }}"
+          # 首次发布没有上一个版本，使用全部提交历史。
+          PRE_TAG=$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD^ 2>/dev/null || true)
+          git log --reverse --format='- %s (%H)%n%w(0,2,2)%b' "${PRE_TAG:+$PRE_TAG..}HEAD" > "$RUNNER_TEMP/commits.md"
+
+          # 按字符截断提交内容，保留末尾的完整变更链接。
+          python3 - "$RUNNER_TEMP/commits.md" > "$RUNNER_TEMP/release.md" <<'PYTHON'
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as commits:
+              text = commits.read(30001)
+          print("## 更新日志\n")
+          print(text[:30000])
+          if len(text) > 30000:
+              print("\n其余提交内容已省略。")
+          PYTHON
           if [ -n "$PRE_TAG" ]; then
-            NOTES=$(git log --pretty=format:"* %s" "$PRE_TAG..HEAD" 2>/dev/null)
+            printf '\n[查看完整变更](%s/%s/compare/%s...%s)\n' \
+              "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$PRE_TAG" "$VERSION" >> "$RUNNER_TEMP/release.md"
           else
-            NOTES=$(git log --pretty=format:"* %s" 2>/dev/null)
+            printf '\n[查看全部提交](%s/%s/commits/%s)\n' \
+              "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$VERSION" >> "$RUNNER_TEMP/release.md"
           fi
-          NOTES="${NOTES:-'Initial release'}"
-          echo "notes<<EOF" >> $GITHUB_OUTPUT
-          echo "$NOTES" >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
 
       - name: Create tag and release
         env:
@@ -104,4 +111,4 @@ jobs:
           fi
           git tag "$VERSION"
           git push origin "$VERSION"
-          gh release create "$VERSION" --notes "${{ steps.release_notes.outputs.notes }}"
+          gh release create "$VERSION" --notes-file "$RUNNER_TEMP/release.md"
