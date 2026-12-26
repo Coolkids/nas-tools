@@ -1,3 +1,4 @@
+import ctypes
 import datetime
 import os
 import platform
@@ -114,17 +115,25 @@ class SystemUtils:
 
     @staticmethod
     def move(src, dest):
-        """
-        移动
-        """
+        """一次系统改名到最终路径，禁止覆盖和跨设备复制删源。"""
         try:
-            tmp_file = os.path.normpath(os.path.join(os.path.dirname(src),
-                                                     os.path.basename(dest)))
-            shutil.move(os.path.normpath(src), tmp_file)
-            shutil.move(tmp_file, os.path.normpath(dest))
+            if os.name == "nt":
+                os.rename(src, dest)
+            elif platform.system() == "Linux":
+                rename = ctypes.CDLL(None, use_errno=True).renameat2
+                rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                                   ctypes.c_char_p, ctypes.c_uint]
+                source, target = os.fsencode(src), os.fsencode(dest)
+                if b"\0" in source or b"\0" in target:
+                    raise ValueError("移动路径包含空字符")
+                # AT_FDCWD 和 RENAME_NOREPLACE
+                if rename(-100, source, -100, target, 1):
+                    err = ctypes.get_errno()
+                    raise OSError(err, os.strerror(err), dest)
+            else:
+                return -1, "当前系统不支持防覆盖移动"
             return 0, ""
-        except Exception as err:
-            ExceptionUtils.exception_traceback(err)
+        except (AttributeError, OSError, ValueError) as err:
             return -1, str(err)
 
     @staticmethod

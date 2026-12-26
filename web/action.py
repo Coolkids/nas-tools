@@ -5,7 +5,6 @@ import io
 import json
 import os.path
 import re
-import shutil
 import stat
 import tempfile
 import uuid
@@ -973,129 +972,78 @@ class WebAction:
         return succ_flag, ret_msg
 
     def __delete_history(self, data):
-        """
-        删除识别记录及文件
-        """
-        logids = data.get('logids')
-        flag = data.get('flag')
-        for logid in logids:
-            # 读取历史记录
-            paths = self.dbhelper.get_transfer_path_by_id(logid)
-            if paths:
-                # 删除记录
+        """逐条处理明确指定的文件，缺失路径时保留记录供核对。"""
+        flag = data.get("flag")
+        if flag not in (None, "", "record_only", "del_source", "del_dest", "del_all"):
+            return {"retcode": -1, "code": -1, "msg": "未知删除方式"}
+        results = []
+        for logid in data.get("logids") or []:
+            rows = self.dbhelper.get_transfer_path_by_id(logid)
+            if not rows:
+                results.append({"id": logid, "ok": False, "message": "记录不存在"})
+                continue
+            row = rows[0]
+            if flag in ("del_source", "del_dest", "del_all") and row.MODE == RmtMode.MOVE.value:
+                results.append({"id": logid, "ok": False, "message": "移动记录仅支持还原文件"})
+                continue
+            targets = []
+            if flag in ("del_source", "del_all"):
+                targets.append(("来源", row.SOURCE_PATH, row.SOURCE_FILENAME))
+            if flag in ("del_dest", "del_all"):
+                targets.append(("媒体库", row.DEST_PATH, row.DEST_FILENAME))
+            paths = [self._exact_file(directory, name) for _, directory, name in targets]
+            if any(not path or os.path.splitext(path)[1].lower() not in RMT_MEDIAEXT
+                   or not os.path.isfile(path) for path in paths):
+                results.append({"id": logid, "ok": False, "message": "媒体路径缺失或无效，已保留记录"})
+                continue
+            if flag == "del_all" and os.path.normcase(paths[0]) == os.path.normcase(paths[1]):
+                results.append({"id": logid, "ok": False, "message": "来源与媒体库路径相同"})
+                continue
+            for side, directory, name in targets:
+                ok, message = self.delete_media_file(directory, name)
+                results.append({"id": logid, "side": side, "ok": ok, "message": message})
+                if not ok:
+                    break
+            else:
                 self.dbhelper.delete_transfer_log_by_id(logid)
-                # 根据flag删除文件
-                source_path = paths[0].SOURCE_PATH
-                source_filename = paths[0].SOURCE_FILENAME
-                dest = paths[0].DEST
-                dest_path = paths[0].DEST_PATH
-                dest_filename = paths[0].DEST_FILENAME
-                if flag in ["del_source", "del_all"]:
-                    del_flag, del_msg = self.delete_media_file(
-                        source_path, source_filename)
-                    if not del_flag:
-                        log.error(f"【History】{del_msg}")
-                    else:
-                        log.info(f"【History】{del_msg}")
-                if flag in ["del_dest", "del_all"]:
-                    if dest_path and dest_filename:
-                        del_flag, del_msg = self.delete_media_file(
-                            dest_path, dest_filename)
-                        if not del_flag:
-                            log.error(f"【History】{del_msg}")
-                        else:
-                            log.info(f"【History】{del_msg}")
-                    else:
-                        meta_info = MetaInfo(title=source_filename, include_ai=False, record=False)
-                        meta_info.title = paths[0].TITLE
-                        meta_info.category = paths[0].CATEGORY
-                        meta_info.year = paths[0].YEAR
-                        if paths[0].SEASON_EPISODE:
-                            meta_info.begin_season = int(
-                                str(paths[0].SEASON_EPISODE).replace("S", ""))
-                        if paths[0].TYPE == MediaType.MOVIE.value:
-                            meta_info.type = MediaType.MOVIE
-                        else:
-                            meta_info.type = MediaType.TV
-                        # 删除文件
-                        dest_path = FileTransfer().get_dest_path_by_info(dest=dest, meta_info=meta_info)
-                        if dest_path and dest_path.find(meta_info.title) != -1:
-                            rm_parent_dir = False
-                            if not meta_info.get_season_list():
-                                # 电影，删除整个目录
-                                try:
-                                    shutil.rmtree(dest_path)
-                                except Exception as e:
-                                    ExceptionUtils.exception_traceback(e)
-                            elif not meta_info.get_episode_string():
-                                # 电视剧但没有集数，删除季目录
-                                try:
-                                    shutil.rmtree(dest_path)
-                                except Exception as e:
-                                    ExceptionUtils.exception_traceback(e)
-                                rm_parent_dir = True
-                            else:
-                                # 有集数的电视剧，删除对应的集数文件
-                                for dest_file in PathUtils.get_dir_files(dest_path):
-                                    file_meta_info = MetaInfo(
-                                        os.path.basename(dest_file), include_ai=False, record=False)
-                                    if file_meta_info.get_episode_list() and set(
-                                            file_meta_info.get_episode_list()
-                                    ).issubset(set(meta_info.get_episode_list())):
-                                        try:
-                                            os.remove(dest_file)
-                                        except Exception as e:
-                                            ExceptionUtils.exception_traceback(
-                                                e)
-                                rm_parent_dir = True
-                            if rm_parent_dir \
-                                    and not PathUtils.get_dir_files(os.path.dirname(dest_path), exts=RMT_MEDIAEXT):
-                                # 没有媒体文件时，删除整个目录
-                                try:
-                                    shutil.rmtree(os.path.dirname(dest_path))
-                                except Exception as e:
-                                    ExceptionUtils.exception_traceback(e)
-        return {"retcode": 0, "code": 0}
+                if not targets:
+                    results.append({"id": logid, "ok": True, "message": "已清除记录"})
+        return self._deletion_result(results)
+
+    @staticmethod
+    def _deletion_result(results):
+        failures = [item for item in results if not item["ok"]]
+        code = -1 if failures or not results else 0
+        message = "未选择文件或记录"
+        if results:
+            message = f"成功 {len(results) - len(failures)} 项，失败 {len(failures)} 项"
+            if failures:
+                first = failures[0]
+                message += f'。{first.get("id", "")} {first.get("side", "")} {first["message"]}'
+        return {"code": code, "retcode": code, "msg": message, "results": results}
+
+    @staticmethod
+    def _exact_file(directory, name):
+        if not directory or not os.path.isabs(directory) or not name or name in (".", ".."):
+            return None
+        if "/" in name or "\\" in name or os.path.splitdrive(name)[0]:
+            return None
+        return os.path.join(directory, name)
 
     @staticmethod
     def delete_media_file(filedir, filename):
-        """
-        删除媒体文件，空目录也支被删除
-        """
-        filedir = os.path.normpath(filedir).replace("\\", "/")
-        file = os.path.join(filedir, filename)
+        """只删除指定的文件或链接本身，保留所有同名附件和目录。"""
+        path = WebAction._exact_file(filedir, filename)
+        if not path:
+            return False, "文件路径无效"
         try:
-            directory = os.path.dirname(filedir) if re.match(r"^S\d{2}|^Season", os.path.basename(filedir), re.I) else filedir
-            with occupy(directory):
-                if not os.path.exists(file):
-                    return False, f"{file} 不存在"
-                os.remove(file)
-                nfoname = f"{os.path.splitext(filename)[0]}.nfo"
-                nfofile = os.path.join(filedir, nfoname)
-                if os.path.exists(nfofile):
-                    os.remove(nfofile)
-                # 检查空目录并删除
-                if re.findall(r"^S\d{2}|^Season", os.path.basename(filedir), re.I):
-                    # 当前是季文件夹，判断并删除
-                    seaon_dir = filedir
-                    if seaon_dir.count('/') > 1 and not PathUtils.get_dir_files(seaon_dir, exts=RMT_MEDIAEXT):
-                        shutil.rmtree(seaon_dir)
-                    # 媒体文件夹
-                    media_dir = os.path.dirname(seaon_dir)
-                else:
-                    media_dir = filedir
-                # 检查并删除媒体文件夹，非根目录且目录大于二级，且没有媒体文件时才会删除
-                if media_dir != '/' \
-                        and media_dir.count('/') > 1 \
-                        and not re.search(r'[a-zA-Z]:/$', media_dir) \
-                        and not PathUtils.get_dir_files(media_dir, exts=RMT_MEDIAEXT):
-                    shutil.rmtree(media_dir)
-                return True, f"{file} 删除成功"
-        except PathConflict as e:
-            return False, str(e)
-        except Exception as e:
-            ExceptionUtils.exception_traceback(e)
-            return True, f"{file} 删除失败"
+            with occupy(path):
+                if not os.path.islink(path) and not os.path.isfile(path):
+                    return False, f"{path} 不存在或不是普通文件"
+                os.unlink(path)
+            return True, f"{path} 删除成功"
+        except (PathConflict, OSError, ValueError) as error:
+            return False, f"{path} 删除失败，{error}"
 
     @staticmethod
     def __logging(data):
@@ -1550,15 +1498,11 @@ class WebAction:
             if mtype == MediaType.MOVIE:
                 rssid = self.dbhelper.get_rss_movie_id(
                     title=name, year=media_info.year, tmdbid=media_info.tmdb_id)
-            elif rssid:
-                # 更新已有 RSS 订阅时会删除并重建对应记录，因此要向 REST 客户端返回新的数据库 ID。
-                query_season = media_info.get_season_string()
-                rssid = self.dbhelper.get_rss_tv_id(
-                    title=name, year=media_info.year, season=query_season,
-                    tmdbid=media_info.tmdb_id)
             else:
+                # 新增与编辑均按实际季号回查，避免取到其他季的记录。
                 rssid = self.dbhelper.get_rss_tv_id(
-                    title=name, tmdbid=media_info.tmdb_id)
+                    title=media_info.title, year=media_info.year, season=media_info.get_season_string(),
+                    tmdbid=media_info.tmdb_id)
         return {"code": code, "msg": msg, "page": page, "name": name, "rssid": rssid}
 
     # ---- Excel 批量导入订阅 -------------------------------------------------
@@ -4322,10 +4266,15 @@ class WebAction:
         dest_filename = record.DEST_FILENAME
         source_path = record.SOURCE_PATH
         source_filename = record.SOURCE_FILENAME
-        dest_full = os.path.join(dest_path, dest_filename)
-        if not os.path.exists(dest_full):
-            return {"retcode": 1, "code": 1, "msg": f"转移后的文件不存在: {dest_full}"}
-        retcode, retmsg = SystemUtils.move(dest_full, os.path.join(source_path, source_filename))
+        dest_full = self._exact_file(dest_path, dest_filename)
+        source_full = self._exact_file(source_path, source_filename)
+        if not source_full or not dest_full or not os.path.isfile(dest_full):
+            return {"retcode": 1, "code": 1, "msg": "路径不完整或媒体文件不存在，无法还原"}
+        try:
+            with occupy(dest_full, source_full):
+                retcode, retmsg = SystemUtils.move(dest_full, source_full)
+        except PathConflict as error:
+            return {"retcode": 1, "code": 1, "msg": str(error)}
         if retcode != 0:
             return {"retcode": 1, "code": 1, "msg": f"还原失败: {retmsg}"}
         self.dbhelper.delete_transfer_log_by_id(logid)
@@ -4648,9 +4597,13 @@ class WebAction:
         name = data.get("name")
         if path and name:
             try:
-                target = os.path.join(os.path.dirname(path), name)
+                target = WebAction._exact_file(os.path.dirname(path), name)
+                if not target:
+                    return {"code": -1, "msg": "文件名无效"}
                 with occupy(path, target):
-                    shutil.move(path, target)
+                    code, message = SystemUtils.move(path, target)
+                    if code:
+                        return {"code": -1, "msg": message}
             except Exception as e:
                 ExceptionUtils.exception_traceback(e)
                 return {"code": -1, "msg": str(e)}
@@ -4660,17 +4613,11 @@ class WebAction:
         """
         删除文件
         """
-        files = data.get("files")
-        if files:
-            # 删除文件
-            for file in files:
-                del_flag, del_msg = self.delete_media_file(filedir=os.path.dirname(file),
-                                                           filename=os.path.basename(file))
-                if not del_flag:
-                    return {"code": -1, "msg": del_msg}
-                else:
-                    log.info(f"【MediaFile】{del_msg}")
-        return {"code": 0}
+        results = []
+        for path in data.get("files") or []:
+            ok, message = self.delete_media_file(os.path.dirname(path), os.path.basename(path))
+            results.append({"path": path, "ok": ok, "message": message})
+        return self._deletion_result(results)
 
     @staticmethod
     def __download_subtitle(data):

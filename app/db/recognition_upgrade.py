@@ -187,7 +187,12 @@ def upgrade_engine(engine, root, settings, *, target="head", active=True, checkp
     versions = _versions(engine)
     if len(versions) != 1 or scripts.get_revision(versions[0]) is None:
         raise RuntimeError("数据库结构版本无效，拒绝升级")
-    if engine.dialect.name != "sqlite" and versions[0] not in {REMOTE_BASE, "fb1e2f3a4b5c", REVISION}:
+    # 新增表之前先完成原有识别迁移，包括备份验证和中断恢复。
+    additive = {"fd3a4b5c6d7e", "fe4b5c6d7e8f"}
+    if head in additive and versions[0] not in additive:
+        upgrade_engine(engine, root, settings, target=REVISION, active=active, checkpoint=checkpoint)
+        versions = _versions(engine)
+    if engine.dialect.name != "sqlite" and versions[0] not in {REMOTE_BASE, "fb1e2f3a4b5c", REVISION, *additive}:
         raise RuntimeError("远程数据库结构版本不受支持，需先执行受控升级")
     maintenance = _directory(root / ".maintenance")
     gate_path = maintenance / "recognition-upgrade-gate.json"

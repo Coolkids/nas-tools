@@ -265,7 +265,7 @@ class Sync(object):
                         files = target_info.get('files')
                     else:
                         src_path = bluray_dir
-                        files = []
+                        files = None
                     if src_path not in finished_paths:
                         finished_paths.append(src_path)
                     else:

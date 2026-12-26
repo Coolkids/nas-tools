@@ -65,7 +65,7 @@ class Subscribe:
                           current_ep=None,
                           state="D",
                           rssid=None,
-                          pre_parsed=None):
+                          pre_parsed=None, verified_media=None):
         """
         添加电影、电视剧订阅
         :param mtype: 类型，电影、电视剧、动漫
@@ -107,7 +107,14 @@ class Subscribe:
         # 检索媒体信息
         if not fuzzy_match:
             # 根据TMDBID查询，从推荐加订阅的情况
-            if mediaid:
+            if verified_media is not None:
+                # 复用服务端已核对的详情，避免再次查询或跨季修改缓存对象。
+                media_info = verified_media
+                if (str(media_info.tmdb_id) != str(mediaid) or media_info.title != name
+                        or str(media_info.year) != str(year)
+                        or (media_info.type == MediaType.MOVIE) != (mtype == MediaType.MOVIE)):
+                    return -1, "预览作品已变化", None
+            elif mediaid:
                 # 根据ID查询
                 media_info = WebUtils.get_mediainfo_from_id(mtype=mtype, mediaid=mediaid)
             else:
@@ -174,9 +181,7 @@ class Subscribe:
                                                    rssid=rssid)
             else:
                 # 电影
-                if rssid:
-                    self.dbhelper.delete_rss_movie(rssid=rssid)
-                code = self.dbhelper.insert_rss_movie(media_info=media_info,
+                code = self.dbhelper.insert_rss_movie(media_info=media_info, rssid=rssid,
                                                       state=state,
                                                       search_sites=search_sites,
                                                       over_edition=over_edition,
@@ -202,9 +207,7 @@ class Subscribe:
             if season is not None:
                 media_info.begin_season = int(season)
             if mtype == MediaType.MOVIE:
-                if rssid:
-                    self.dbhelper.delete_rss_movie(rssid=rssid)
-                code = self.dbhelper.insert_rss_movie(media_info=media_info,
+                code = self.dbhelper.insert_rss_movie(media_info=media_info, rssid=rssid,
                                                       state="R",
                                                       search_sites=search_sites,
                                                       over_edition=over_edition,

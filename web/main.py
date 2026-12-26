@@ -205,6 +205,8 @@ def logout_json():
 # CORS 支持（前后端分离开发模式备用，生产环境由 nginx 同源处理）
 @App.after_request
 def add_cors_headers(r):
+    if request.path.startswith("/api/v1/mcp-admin"):
+        return r
     origin = request.headers.get('Origin')
     if origin:
         r.headers['Access-Control-Allow-Origin'] = origin
@@ -238,6 +240,8 @@ from web.recognition_v3 import register_recognition_foundation
 register_recognition_foundation(App, _is_same_origin_request)
 from web.recognition import register_recognition
 register_recognition(App)
+from web.mcp_admin import routes as mcp_admin_routes
+App.register_blueprint(mcp_admin_routes, url_prefix="/api/v1/mcp-admin")
 from web.transfer_tasks import routes as transfer_task_routes
 App.register_blueprint(transfer_task_routes, url_prefix="/api/v1/transfer-tasks")
 

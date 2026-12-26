@@ -12,6 +12,7 @@ from sqlalchemy import func, or_, and_, case
 import log
 from app.db import MainDb, DbPersist
 from app.db.models import *
+from app.subscription_watch import watch_row, retire
 from app.utils import StringUtils
 from app.utils.types import MediaType, RmtMode
 
@@ -937,18 +938,31 @@ class DbHelper:
         else:
             return 0
 
-    def is_exists_rss_movie(self, title, year):
+    @staticmethod
+    def lock_subscription_writes(session):
+        """网页、定时任务及 MCP 共用同一事务锁，先占用再查重。"""
+        session.query(McpService).filter_by(id=1).update({McpService.enabled: McpService.enabled})
+
+    def _same_subscription(self, model, media_info, rssid=None, season=None):
+        if not str(media_info.tmdb_id).isdigit():
+            return False
+        query = self._db.query(model.ID).filter(model.TMDBID == str(media_info.tmdb_id))
+        if season is not None:
+            query = query.filter(model.SEASON == season)
+        if rssid:
+            query = query.filter(model.ID != int(rssid))
+        return query.first() is not None
+
+    def is_exists_rss_movie(self, title, year, rssid=None):
         """
         判断RSS电影是否存在
         """
         if not title:
             return False
-        count = self._db.query(RSSMOVIES).filter(RSSMOVIES.NAME == title,
-                                                 RSSMOVIES.YEAR == str(year)).count()
-        if count > 0:
-            return True
-        else:
-            return False
+        query = self._db.query(RSSMOVIES).filter_by(NAME=title, YEAR=str(year))
+        if rssid:
+            query = query.filter(RSSMOVIES.ID != int(rssid))
+        return query.first() is not None
 
     @DbPersist(_db, retry_safe=True)
     def insert_rss_movie(self, media_info,
@@ -964,7 +978,7 @@ class DbHelper:
                          fuzzy_match=0,
                          desc=None,
                          note=None,
-                         keyword=None):
+                         keyword=None, rssid=None):
         """
         新增RSS电影
         """
@@ -974,9 +988,15 @@ class DbHelper:
             return -1
         if not media_info.title:
             return -1
-        if self.is_exists_rss_movie(media_info.title, media_info.year):
+        self.lock_subscription_writes(self._db.session)
+        if (self.is_exists_rss_movie(media_info.title, media_info.year, rssid)
+                or self._same_subscription(RSSMOVIES, media_info, rssid)):
             return 9
-        self._db.insert(RSSMOVIES(
+        previous = None
+        if rssid:
+            previous = retire(self._db.session, "MOV", [int(rssid)])
+            self._db.query(RSSMOVIES).filter_by(ID=int(rssid)).delete()
+        row = RSSMOVIES(
             NAME=media_info.title,
             YEAR=str(media_info.year) if media_info.year is not None else None,
             TMDBID=self._identifier_string(media_info.tmdb_id),
@@ -994,7 +1014,10 @@ class DbHelper:
             DESC=desc,
             NOTE=note,
             KEYWORD=keyword
-        ))
+        )
+        self._db.insert(row)
+        self._db.flush()
+        watch_row(self._db.session, row, previous)
         return 0
 
     @DbPersist(_db, retry_safe=True)
@@ -1004,14 +1027,15 @@ class DbHelper:
         """
         if not title and not rssid:
             return
+        query = self._db.query(RSSMOVIES)
         if rssid:
-            self._db.query(RSSMOVIES).filter(RSSMOVIES.ID == int(rssid)).delete()
+            query = query.filter_by(ID=int(rssid))
+        elif tmdbid:
+            query = query.filter_by(TMDBID=self._identifier_string(tmdbid))
         else:
-            if tmdbid:
-                self._db.query(RSSMOVIES).filter(
-                    RSSMOVIES.TMDBID == self._identifier_string(tmdbid)).delete()
-            self._db.query(RSSMOVIES).filter(RSSMOVIES.NAME == title,
-                                             RSSMOVIES.YEAR == str(year)).delete()
+            query = query.filter_by(NAME=title, YEAR=str(year))
+        retire(self._db.session, "MOV", [row.ID for row in query])
+        query.delete()
 
     @DbPersist(_db, retry_safe=True)
     def update_rss_movie_state(self, title=None, year=None, rssid=None, state='R'):
@@ -1175,11 +1199,16 @@ class DbHelper:
             season_str = ""
         else:
             season_str = media_info.get_season_string()
-        if self.is_exists_rss_tv(media_info.title, media_info.year, season_str, rssid=rssid):
+        self.lock_subscription_writes(self._db.session)
+        if (self.is_exists_rss_tv(media_info.title, media_info.year, season_str, rssid=rssid)
+                or self._same_subscription(RSSTVS, media_info, rssid, season_str)):
             return 9
+        previous = None
         if rssid:
-            self.delete_rss_tv(rssid=rssid)
-        self._db.insert(RSSTVS(
+            previous = retire(self._db.session, "TV", [int(rssid)])
+            self.delete_rss_tv_episodes(rssid)
+            self._db.query(RSSTVS).filter_by(ID=int(rssid)).delete()
+        row = RSSTVS(
             NAME=media_info.title,
             YEAR=str(media_info.year) if media_info.year is not None else None,
             SEASON=season_str,
@@ -1202,7 +1231,10 @@ class DbHelper:
             DESC=desc,
             NOTE=note,
             KEYWORD=keyword
-        ))
+        )
+        self._db.insert(row)
+        self._db.flush()
+        watch_row(self._db.session, row, previous)
         return 0
 
     @DbPersist(_db, retry_safe=True)
@@ -1242,6 +1274,7 @@ class DbHelper:
         if not rssid:
             rssid = self.get_rss_tv_id(title=title, tmdbid=tmdbid, season=season)
         if rssid:
+            retire(self._db.session, "TV", [int(rssid)])
             self.delete_rss_tv_episodes(rssid)
             self._db.query(RSSTVS).filter(RSSTVS.ID == int(rssid)).delete()
 

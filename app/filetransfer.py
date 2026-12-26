@@ -172,8 +172,10 @@ class FileTransfer:
             RmtMode.RCLONE, RmtMode.RCLONECOPY, RmtMode.RUSTFS, RmtMode.RUSTFSCOPY
         } else nullcontext()
         with occupy(file_item, target_file), command_lock:
+            if os.path.lexists(target_file):
+                raise ValueError(f"目标已存在：{target_file}")
             if rmt_mode == RmtMode.LINK:
-                # 更链接
+                # 硬链接
                 retcode, retmsg = SystemUtils.link(file_item, target_file)
             elif rmt_mode == RmtMode.SOFTLINK:
                 # 软链接
@@ -200,7 +202,14 @@ class FileTransfer:
             task.writes += 1
         if retcode != 0:
             log.error("【Rmt】%s" % retmsg)
+            if active_task.get():
+                raise ValueError(retmsg or f"文件转移失败，错误码 {retcode}")
         return retcode
+
+    @staticmethod
+    def _preserve_source_mode(mode):
+        return {RmtMode.MOVE: RmtMode.COPY, RmtMode.RCLONE: RmtMode.RCLONECOPY,
+                RmtMode.RUSTFS: RmtMode.RUSTFSCOPY}.get(mode, mode)
 
     def __transfer_subtitles(self, org_name, new_name, rmt_mode):
         """
@@ -209,6 +218,8 @@ class FileTransfer:
         :param new_name: 新文件名
         :param rmt_mode: RmtMode转移方式
         """
+        # 自动随片操作保留原件，明确匹配的手动附带文件由独立流程处理。
+        rmt_mode = self._preserve_source_mode(rmt_mode)
         # 字幕正则式
         _zhcn_sub_re = r"([.\[(](((zh[-_])?(cn|ch[si]|sg|sc))|zho?" \
                        r"|chinese|(cn|ch[si]|sg|zho?|eng)[-_&](cn|ch[si]|sg|zho?|eng)" \
@@ -295,7 +306,8 @@ class FileTransfer:
                                 break
                             # 否则 循环继续 > 通过new_sub_tag_list 获取新的tag附加到字幕文件名, 继续检查是否能转移
                         except OSError as reason:
-                            log.info("【Rmt】字幕 %s 出错了,原因: %s" % (new_file, str(reason)))
+                            log.error("【Rmt】字幕 %s 出错了,原因: %s" % (new_file, str(reason)))
+                            return -1
         return 0
 
     def __transfer_bluray_dir(self, file_path, new_path, rmt_mode):
@@ -352,16 +364,19 @@ class FileTransfer:
         for file in file_list:
             if bludir and (task := active_task.get()) and file in task.attachments:
                 continue
-            new_file = file.replace(src_dir, target_dir)
-            if os.path.exists(new_file):
+            new_file = os.path.join(target_dir, os.path.relpath(file, src_dir))
+            mode = rmt_mode
+            if os.path.splitext(file)[1].lower() not in RMT_MEDIAEXT:
+                mode = self._preserve_source_mode(mode)
+            if os.path.lexists(new_file):
                 log.warn("【Rmt】%s 文件已存在" % new_file)
-                continue
+                return -1
             new_dir = os.path.dirname(new_file)
             if not os.path.exists(new_dir):
                 os.makedirs(new_dir)
             retcode = self.__transfer_command(file_item=file,
                                               target_file=new_file,
-                                              rmt_mode=rmt_mode)
+                                              rmt_mode=mode)
             if retcode != 0:
                 break
             if not bludir and rmt_mode != RmtMode.MOVE:
@@ -417,20 +432,19 @@ class FileTransfer:
         :param file_item: 原文件路径
         :param new_file: 新文件路径
         :param rmt_mode: RmtMode转移方式
-        :param over_flag: 是否覆盖，为True时会先删除再转移
+        :param over_flag: 是否按原有洗版策略替换目标
         """
         file_name = os.path.basename(file_item)
-        if active_task.get():
-            with occupy(file_item, new_file, old_file):
-                retcode = self.__transfer_task_file(file_item, new_file, rmt_mode, over_flag, old_file)
+        if active_task.get() or over_flag:
+            try:
+                with occupy(file_item, new_file, old_file):
+                    retcode = self.__transfer_task_file(file_item, new_file, rmt_mode, over_flag, old_file)
+            except (ValueError, OSError) as error:
+                if active_task.get():
+                    raise
+                log.error(f"【Rmt】转移失败：{error}")
+                return -1
         else:
-            if not over_flag and os.path.exists(new_file):
-                log.warn("【Rmt】文件已存在：%s" % new_file)
-                return 0
-            if over_flag and old_file and os.path.isfile(old_file):
-                log.info("【Rmt】正在删除已存在的文件：%s" % old_file)
-                with occupy(old_file, new_file):
-                    os.remove(old_file)
             retcode = self.__transfer_command(file_item, new_file, rmt_mode)
         if retcode == 0:
             log.info("【Rmt】文件 %s %s完成" % (file_name, rmt_mode.value))
@@ -460,26 +474,43 @@ class FileTransfer:
         target_exists = os.path.lexists(target)
         previous_exists = bool(previous and os.path.lexists(previous))
         if not target_exists and not previous_exists:
+            if overwrite:
+                raise ValueError("待替换文件已变化，请重新识别")
             return self.__transfer_command(source, target, mode)
         if not overwrite:
             raise ValueError(f"目标文件已存在：{target}")
         if previous_exists and entry(source) == entry(previous):
             raise ValueError("覆盖会删除来源文件，请选择其他目标目录")
-        if target_exists and previous_exists and entry(previous) != entry(target):
+        if target_exists and previous and entry(previous) != entry(target):
             raise ValueError(f"新旧媒体路径均已存在，请核对目标目录：{target}")
+
+        # 只有原有洗版流程能到达这里。普通移动始终拒绝覆盖。
+        if mode == RmtMode.MOVE:
+            if target_exists:
+                if os.path.samefile(source, target):
+                    raise ValueError("洗版来源和目标是同一文件")
+                os.replace(source, target)
+            else:
+                code, message = SystemUtils.move(source, target)
+                if code:
+                    raise ValueError(message)
+            if task := active_task.get():
+                task.writes += 1
+            if previous_exists and entry(previous) != entry(target):
+                os.unlink(previous)
+            return 0
 
         operations = {
             RmtMode.LINK: SystemUtils.link,
             RmtMode.SOFTLINK: SystemUtils.softlink,
             RmtMode.COPY: SystemUtils.copy,
-            RmtMode.MOVE: SystemUtils.copy,
             RmtMode.RCLONE: SystemUtils.rclone_copy,
             RmtMode.RCLONECOPY: SystemUtils.rclone_copy,
             RmtMode.RUSTFS: SystemUtils.rustfs_copy,
             RmtMode.RUSTFSCOPY: SystemUtils.rustfs_copy,
         }
         remote = mode in {RmtMode.RCLONE, RmtMode.RCLONECOPY, RmtMode.RUSTFS, RmtMode.RUSTFSCOPY}
-        moving = mode in {RmtMode.MOVE, RmtMode.RCLONE, RmtMode.RUSTFS}
+        moving = mode in {RmtMode.RCLONE, RmtMode.RUSTFS}
         # 先将文件写入目标文件系统，发布成功后再清理旧文件和移动来源。
         with TemporaryDirectory(prefix=".transfer-", dir=os.path.dirname(target)) as staging:
             candidate = os.path.join(staging, os.path.basename(staging))
@@ -490,7 +521,8 @@ class FileTransfer:
             if not os.path.lexists(candidate):
                 raise ValueError("目标挂载中找不到替换文件，请检查远程存储路径映射")
             os.replace(candidate, target)
-            active_task.get().writes += 1
+            if task := active_task.get():
+                task.writes += 1
             if previous_exists and entry(previous) != entry(target):
                 os.unlink(previous)
             if moving:
@@ -553,12 +585,15 @@ class FileTransfer:
                 with occupy(target):
                     if os.path.lexists(target):
                         continue
-                    if mode in (RmtMode.COPY, RmtMode.MOVE):
+                    if mode == RmtMode.COPY:
                         if not self._copy_attachment(source, target):
                             continue
                         task.writes += 1
-                        if mode == RmtMode.MOVE:
-                            os.unlink(source)
+                    elif mode == RmtMode.MOVE:
+                        code, message = SystemUtils.move(source, target)
+                        if code:
+                            raise ValueError(message)
+                        task.writes += 1
                     elif self.__transfer_command(source, target, mode) != 0:
                         raise ValueError(f"{mode.value}失败，请检查日志")
                     assigned.add(target)
@@ -582,7 +617,7 @@ class FileTransfer:
         识别并转移一个文件、多个文件或者目录
         :param in_from: 来源，即调用该功能的渠道
         :param in_path: 转移的路径，可能是一个文件也可以是一个目录
-        :param files: 文件清单，非空时以该文件清单为准，为空时从in_path中按后缀和大小限制检索需要处理的文件清单
+        :param files: 文件清单，仅未提供时扫描目录，空清单不执行
         :param target_dir: 目的文件夹，非空的转移到该文件夹，为空时则按类型转移到配置文件中的媒体库文件夹
         :param unknown_dir: 未识别文件夹，非空时未识别的媒体文件转移到该文件夹，为空时则使用配置文件中的未识别文件夹
         :param rmt_mode: 文件转移方式
@@ -631,7 +666,7 @@ class FileTransfer:
         success_flag = True
         error_message = ""
         bluray_disk_dir = None
-        if not files:
+        if files is None:
             # 如果传入的是个目录
             if os.path.isdir(in_path):
                 if not os.path.exists(in_path):
@@ -681,20 +716,21 @@ class FileTransfer:
                 else:
                     file_list = [in_path]
         else:
-            # 传入的是个文件列表，这些文失件是in_path下面的文件
+            if not files:
+                return __finish_transfer(False, "清单为空，未执行转移")
             file_list = files
 
         #  过滤掉文件列表
         file_list, msg = self.check_ignore(file_list=file_list)
         if not file_list:
-            return __finish_transfer(True, msg)
+            return __finish_transfer(False, msg or "全部文件被忽略，未执行转移")
 
         # 目录同步模式下，过滤掉文件列表中已处理过的
         if in_from == SyncType.MON:
             file_list = list(filter(self.dbhelper.is_transfer_notin_blacklist, file_list))
             if not file_list:
                 log.info("【Rmt】所有文件均已成功转移过，没有需要处理的文件！如需重新处理，请清理缓存（服务->清理转移缓存）")
-                return __finish_transfer(True, "没有新文件需要处理")
+                return __finish_transfer(False, "没有新文件需要处理")
         # API检索出媒体信息，传入一个文件列表，得出每一个文件的名称，这里是当前目录下所有的文件了
         Medias = self.media.get_media_info_on_files(file_list, tmdb_info, media_type, season, episode[0])
         if not Medias:
@@ -728,6 +764,7 @@ class FileTransfer:
         for file_item, media in Medias.items():
             if task := active_task.get():
                 task.current_file = file_item
+                writes_before = task.writes
             try:
                 # 总数量
                 total_count = total_count + 1
@@ -931,6 +968,13 @@ class FileTransfer:
                             if error_message not in alert_messages:
                                 alert_messages.append(error_message)
                             continue
+                # 已存在的链接及洗版不计为首次补集，观测失败不影响实际转移。
+                if not handler_flag and (not task or task.writes > writes_before):
+                    try:
+                        from app.subscription_watch import observe_transfer
+                        observe_transfer(media)
+                    except Exception:
+                        log.warn("【Rmt】订阅进展记录失败，保留已完成的文件转移结果")
                 if not attachment_dir:
                     attachment_dir = media_root
                 # 媒体库刷新条目：类型-类别-标题-年份
@@ -1033,41 +1077,10 @@ class FileTransfer:
         log.info("【Rmt】%s 处理完成，总数：%s，失败：%s" % (in_path, total_count, failed_count))
         if alert_count > 0:
             self.message.send_transfer_fail_message(in_path, alert_count, "、".join(alert_messages))
-        elif success_flag and failed_count == 0 and rmt_mode == RmtMode.MOVE and not root_path:
-            if os.path.isdir(in_path):
-                # 手动整理任务在提交时已占用来源目录
-                with nullcontext() if active_task.get() else occupy(in_path):
-                    self._remove_empty_source(in_path)
+        # 整理只处理选中的文件，不清理源目录和剩余元数据。
+        if failed_count:
+            return __finish_transfer(False, error_message or f"有 {failed_count} 项跳过或失败，请核对目标")
         return __finish_transfer(success_flag, error_message)
-
-    @staticmethod
-    def _remove_empty_source(path):
-        """仅在整个来源目录树只剩文件管理器元数据时清理。"""
-        metadata_names = {'.ds_store', 'thumbs.db', 'ehthumbs.db', 'desktop.ini'}
-        directories = [os.path.normpath(path)]
-        metadata = []
-        try:
-            # 先检查整棵目录树，遇到链接、挂载点或其他文件则全部保留
-            for directory in directories:
-                if os.path.islink(directory) or os.path.ismount(directory):
-                    return
-                with os.scandir(directory) as entries:
-                    for entry in entries:
-                        if entry.is_dir(follow_symlinks=False):
-                            directories.append(entry.path)
-                        elif entry.name.lower() in metadata_names and entry.is_file(follow_symlinks=False):
-                            metadata.append(entry.path)
-                        else:
-                            return
-
-            # 逐层删除空目录，避免误删检查后新写入的文件
-            for filename in metadata:
-                os.remove(filename)
-            for directory in reversed(directories):
-                os.rmdir(directory)
-            log.info("【Rmt】移动完成，已删除空目录：%s" % path)
-        except OSError as err:
-            log.warn("【Rmt】停止清理来源目录 %s：%s" % (path, err))
 
     def transfer_manually(self, s_path, t_path, mode):
         """

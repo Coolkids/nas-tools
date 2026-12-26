@@ -679,3 +679,59 @@ def configure_portable_indexes(metadata):
 
 
 configure_portable_indexes(Base.metadata)
+
+
+class McpService(Base):
+    __tablename__ = "MCP_SERVICE"
+    id = Column(Integer, primary_key=True, autoincrement=False)
+    origin = Column(String(300), nullable=False)
+    enabled = Column(Integer, nullable=False)
+
+
+class McpToken(Base):
+    __tablename__ = "MCP_TOKEN"
+    id = Column(String(24), primary_key=True)
+    owner = Column(String(64), nullable=False)
+    name = Column(String(80), nullable=False)
+    digest = Column(String(64), nullable=False)
+    scopes = Column(String(256), nullable=False)
+    created = Column(BigInteger, nullable=False)
+    expires = Column(BigInteger, nullable=False)
+    revoked = Column(BigInteger)
+    last_used = Column(BigInteger)
+
+
+class McpAudit(Base):
+    __tablename__ = "MCP_AUDIT"
+    id = Column(Integer, primary_key=True)
+    request_id = Column(String(32), nullable=False)
+    token_id = Column(String(24))
+    action = Column(String(48), nullable=False)
+    result = Column(String(32), nullable=False)
+    created = Column(BigInteger, nullable=False)
+
+
+class SubscriptionWatch(Base):
+    __tablename__ = "SUBSCRIPTION_WATCH"
+    id = Column(String(32), primary_key=True)
+    kind = Column(String(3), nullable=False)
+    rss_id = Column(Integer, index=True)
+    tmdb = Column(String(64))
+    season = Column(Integer)
+    since = Column(BigInteger, nullable=False)
+    progress = Column(BigInteger)
+    checked = Column(BigInteger)
+    succeeded = Column(BigInteger)
+    error = Column(String(120))
+    schedule = Column(LargeText)
+    received = Column(LargeText)
+    ended = Column(BigInteger)
+
+
+class McpSubscriptionReceipt(Base):
+    """按令牌保存订阅请求回执，防止请求重放。"""
+    __tablename__ = "MCP_SUBSCRIPTION_RECEIPT"
+    id = Column(String(64), primary_key=True)
+    preview = Column(String(64), nullable=False, unique=True)
+    result = Column(LargeText, nullable=False)
+    created = Column(BigInteger, nullable=False)

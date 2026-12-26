@@ -1,0 +1,74 @@
+"""内置 MCP 的认证、授权和审计，独立于浏览器与旧 API 密钥。"""
+import hashlib
+import hmac
+import re
+import secrets
+import time
+import uuid
+from contextlib import contextmanager
+
+from app.db import DATABASE, close_db
+from app.db.models import McpService, McpToken, McpAudit
+
+SCOPES = {"status:read": "查看服务状态", "subscriptions:read": "查询作品及订阅、预览搜索词",
+          "subscriptions:add": "添加电影和剧集订阅"}
+
+
+@contextmanager
+def transaction():
+    try:
+        with DATABASE.transaction() as session:
+            yield session
+    finally:
+        close_db()
+
+
+def audit(session, action, result, token_id=None, request_id=None):
+    session.add(McpAudit(request_id=request_id or uuid.uuid4().hex, action=action,
+                         token_id=token_id, result=result, created=int(time.time())))
+    # 只保留最近约两千条事件。
+    if secrets.randbelow(64) == 0:
+        oldest = session.query(McpAudit.id).order_by(McpAudit.id.desc()).offset(1999).first()
+        if oldest:
+            session.query(McpAudit).filter(McpAudit.id < oldest[0]).delete()
+
+
+def public(token):
+    return dict(id=token.id, name=token.name, scopes=token.scopes.split(","),
+                expires=token.expires, created=token.created, last_used=token.last_used,
+                revoked=token.revoked)
+
+
+def validate_scopes(scopes):
+    if not isinstance(scopes, list) or not scopes or not all(isinstance(s, str) and s in SCOPES for s in scopes):
+        raise ValueError("请至少选择一项有效权限")
+    if "subscriptions:add" in scopes and "subscriptions:read" not in scopes:
+        raise ValueError("添加订阅需要同时授权查询及预览")
+
+
+def issue(session, name, scopes, expires):
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 60:
+        raise ValueError("令牌名称应为 1 至 60 个字符")
+    validate_scopes(scopes)
+    key = secrets.token_hex(10)
+    value = f"nt_{key}.{secrets.token_urlsafe(32)}"
+    token = McpToken(id=key, name=name.strip(), owner="0", created=int(time.time()), expires=expires,
+                     scopes=",".join(sorted(set(scopes))), digest=hashlib.sha256(value.encode()).hexdigest())
+    session.add(token)
+    audit(session, "签发令牌", "成功", key)
+    return value
+
+
+def authorize(origin, credential):
+    with transaction() as session:
+        service = session.get(McpService, 1)
+        if not service or not service.enabled:
+            return 404, None, ()
+        if service.origin != origin:
+            return 403, None, ()
+        match = re.fullmatch(r"Bearer (nt_([a-f0-9]{20})\.[a-zA-Z0-9_-]{43})", credential)
+        token = session.get(McpToken, match[2]) if match else None
+        if not token or token.owner != "0" or token.revoked or token.expires <= time.time() or not hmac.compare_digest(
+                token.digest, hashlib.sha256(match[1].encode()).hexdigest()):
+            return 401, None, ()
+        return 200, token.id, token.scopes.split(",")
