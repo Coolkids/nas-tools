@@ -1118,6 +1118,18 @@ class FileTransfer:
             if not ret:
                 print("【Rmt】%s 处理失败：%s" % (path, ret_msg))
 
+    def preview_destination(self, source, media):
+        """只推导目标，不创建目录，也不启用手动洗版。"""
+        if Config().get_config("pt").get("rmt_mode", "copy") not in ModuleConf.RMT_MODES:
+            raise ValueError("未知转移模式")
+        dest = self.__get_best_target_path(media.type, source, os.path.getsize(source))
+        if not dest:
+            raise ValueError("未配置目标库")
+        _, _, exists, stem, _ = self.__is_media_exists(dest, media)
+        if exists or not stem:
+            raise ValueError("目标已存在或模板不可用")
+        return dest, stem + os.path.splitext(source)[1], self._default_rmt_mode.name
+
     def __is_media_exists(self,
                           media_dest,
                           media):

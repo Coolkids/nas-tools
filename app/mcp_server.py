@@ -127,6 +127,9 @@ def application():
 
     from app.mcp_subscriptions import register
     register(server, _client)
+    from app import mcp_plan
+    mcp_plan.recover()
+    mcp_plan.register(server, _client)
     # 网关按管理页绑定的站点动态校验 Host 和 Origin，传输层继续限制请求体。
     sdk = server.streamable_http_app(
         streamable_http_path="/mcp", stateless_http=True, json_response=True,

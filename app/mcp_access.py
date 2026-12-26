@@ -10,10 +10,14 @@ from contextlib import contextmanager
 from app.db import DATABASE, close_db
 from app.db.models import McpService, McpToken, McpAudit
 
-SCOPES = {"status:read": "查看服务状态", "subscriptions:read": "查询作品及订阅、预览搜索词",
+SCOPES = {"organize:preview": "扫描授权目录和审核整理清单", "status:read": "查看服务状态", "subscriptions:read": "查询作品及订阅、预览搜索词",
           "subscriptions:add": "添加电影和剧集订阅"}
 
 TOOL_SCOPES = {
+    "organize_roots": "organize:preview",
+    "organize_scan": "organize:preview",
+    "organize_page": "organize:preview",
+    "organize_review": "organize:preview",
     "service_status": "status:read",
     "subscription_stale": "subscriptions:read",
     "media_search": "subscriptions:read",
