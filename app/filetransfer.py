@@ -531,10 +531,14 @@ class FileTransfer:
             try:
                 with dest:
                     shutil.copyfileobj(src, dest)
-                shutil.copystat(source, target)
             except OSError:
                 os.unlink(target)
                 raise
+        # 部分 NAS 允许写入内容，但禁止修改权限或时间戳
+        try:
+            shutil.copystat(source, target)
+        except PermissionError as error:
+            log.warn("【Rmt】附带文件已写入，无法保留原文件属性：%s" % error)
         return True
 
     def _transfer_attachments(self, task, directory, mode):
