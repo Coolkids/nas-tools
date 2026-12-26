@@ -1,0 +1,51 @@
+name: 后端启动校验
+
+on:
+  pull_request:
+    paths:
+      - pyproject.toml
+      - uv.lock
+      - third_party/anitopy
+      - .github/workflows/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  startup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.14"
+      - name: 安装锁定的生产依赖
+        run: uv sync --locked --no-dev
+      - name: 启动服务并检查健康接口
+        shell: bash
+        run: |
+          export NASTOOL_CONFIG="$RUNNER_TEMP/nastool/config.yaml"
+          mkdir -p "$(dirname "$NASTOOL_CONFIG")"
+          sed "s/^  web_host:.*/  web_host: '127.0.0.1'/" config/config.yaml > "$NASTOOL_CONFIG"
+          .venv/bin/python -u run.py &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+
+          for attempt in {1..90}; do
+            if ! kill -0 "$pid" 2>/dev/null; then
+              echo "::error::后端进程提前退出"
+              exit 1
+            fi
+            if response=$(curl -fs --max-time 2 http://127.0.0.1:3000/index); then
+              jq -e '.code == 0 and .message == "ok"' <<< "$response"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::后端健康检查超时"
+          exit 1
