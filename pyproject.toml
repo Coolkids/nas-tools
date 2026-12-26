@@ -1,6 +1,6 @@
 [project]
 name = "nas-tools"
-version = "3.2.10"
+version = "3.3.1"
 description = "NAS media library resource aggregation and automation tool"
 requires-python = ">=3.14"
 dependencies = [
@@ -35,7 +35,7 @@ dependencies = [
     "psycopg[binary]==3.3.11",
     "PyMySQL==1.2.4",
     "pyquery==2.1.0",
-    "python-dotenv==1.2.4",
+    "python-dotenv==1.2.5",
     "python_dateutil==4.0.0",
     "pytz==2026.6",
     "PyVirtualDisplay==3.0",
