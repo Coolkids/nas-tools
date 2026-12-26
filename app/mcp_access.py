@@ -10,10 +10,14 @@ from contextlib import contextmanager
 from app.db import DATABASE, close_db
 from app.db.models import McpService, McpToken, McpAudit
 
-SCOPES = {"organize:preview": "扫描授权目录和审核整理清单", "status:read": "查看服务状态", "subscriptions:read": "查询作品及订阅、预览搜索词",
+SCOPES = {"organize:write": "执行已批准的整理批次", "organize:attachments": "申请处理指定附件",
+          "organize:preview": "扫描授权目录和审核整理清单", "status:read": "查看服务状态", "subscriptions:read": "查询作品及订阅、预览搜索词",
           "subscriptions:add": "添加电影和剧集订阅"}
 
 TOOL_SCOPES = {
+    "organize_request": "organize:write",
+    "organize_execute": "organize:write",
+    "organize_attachment": "organize:attachments",
     "organize_roots": "organize:preview",
     "organize_scan": "organize:preview",
     "organize_page": "organize:preview",
@@ -54,6 +58,10 @@ def public(token):
 def validate_scopes(scopes):
     if not isinstance(scopes, list) or not scopes or not all(isinstance(s, str) and s in SCOPES for s in scopes):
         raise ValueError("请至少选择一项有效权限")
+    if "organize:attachments" in scopes and "organize:write" not in scopes:
+        raise ValueError("附件操作需要整理写入权限")
+    if "organize:write" in scopes and "organize:preview" not in scopes:
+        raise ValueError("整理写入需要预览权限")
     if "subscriptions:add" in scopes and "subscriptions:read" not in scopes:
         raise ValueError("添加订阅需要同时授权查询及预览")
 

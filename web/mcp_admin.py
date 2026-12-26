@@ -24,7 +24,7 @@ def denied(error):
 @routes.route("", methods=["GET", "POST"])
 @session_route(administrator=True)
 def manage():
-    from app import mcp_plan
+    from app import mcp_plan, mcp_batch
     from app.mcp_server import running, refresh_now
     scheme = request.headers.get("X-Forwarded-Proto", request.scheme)
     local = request.host.split(":")[0] in ("localhost", "127.0.0.1")
@@ -41,7 +41,7 @@ def manage():
             logs = db.query(McpAudit).order_by(McpAudit.id.desc()).limit(50)
             return dict(enabled=bool(service and service.enabled), running=running(),
                         origin=service.origin if service else origin, current=origin,
-                        csrf=csrf, roots=mcp_plan.roots(), scopes=SCOPES, tools=TOOL_SCOPES, tokens=[public(t) for t in tokens],
+                        csrf=csrf, roots=mcp_plan.roots(), batches=mcp_batch.pending(), scopes=SCOPES, tools=TOOL_SCOPES, tokens=[public(t) for t in tokens],
                         logs=[dict(id=e.request_id, token=e.token_id, action=e.action,
                                    result=e.result, time=e.created) for e in logs])
     if not session.get("mcp_csrf") or not secrets.compare_digest(
@@ -57,6 +57,9 @@ def manage():
             if action in ("enable", "disable"):
                 db.merge(McpService(id=1, origin=origin, enabled=int(action == "enable")))
                 audit(db, "启用服务" if action == "enable" else "停用服务", "成功")
+            elif action in ("approve_batch", "cancel_batch"):
+                mcp_batch.decide(data.get("id"), action == "approve_batch")
+                audit(db, "批准整理批次" if action == "approve_batch" else "取消整理批次", "成功")
             elif action == "grant_root":
                 key = data.get("owner")
                 token = db.get(McpToken, key) if isinstance(key, str) else None

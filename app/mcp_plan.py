@@ -1,5 +1,6 @@
 """持久化整理清单。所有客户端路径均相对于管理员授权的来源目录。"""
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -30,6 +31,10 @@ def store(write=False):
     with database(write) as db:
         db.row_factory = sqlite3.Row
         for ddl in (
+            """CREATE TABLE IF NOT EXISTS mcp_batches(id TEXT PRIMARY KEY,plan TEXT,version INTEGER,owner TEXT,
+                nonce TEXT,digest TEXT,scope TEXT,state TEXT,approved REAL,UNIQUE(owner,nonce))""",
+            """CREATE TABLE IF NOT EXISTS mcp_actions(batch TEXT,file TEXT,source TEXT,target TEXT,mode TEXT,
+                stamp TEXT,size INTEGER,state TEXT,message TEXT,after_stamp TEXT,PRIMARY KEY(batch,file))""",
             "CREATE TABLE IF NOT EXISTS mcp_roots(id TEXT PRIMARY KEY,owner TEXT,label TEXT,path TEXT,identity TEXT,UNIQUE(owner,path))",
             """CREATE TABLE IF NOT EXISTS mcp_plans(id TEXT PRIMARY KEY,root TEXT,folder TEXT,state TEXT,created INTEGER,
                 skipped INTEGER DEFAULT 0,other INTEGER DEFAULT 0,errors INTEGER DEFAULT 0,version INTEGER DEFAULT 0)""",
@@ -45,6 +50,11 @@ def recover():
     # 扫描由内置 MCP 进程独占，重启时不能把未扫描完的快照当成完整清单。
     with store(True) as db:
         db.execute("UPDATE mcp_plans SET state='interrupted' WHERE state='scanning'")
+        db.execute("UPDATE mcp_actions SET state='uncertain',message='执行中断，需核对' WHERE state='applying'")
+        db.execute("""UPDATE mcp_files SET status='uncertain' WHERE id IN (SELECT a.file FROM mcp_actions a
+            JOIN mcp_batches b ON b.id=a.batch WHERE a.state='uncertain' AND b.scope='organize:write')""")
+        db.execute("DELETE FROM reservations WHERE task IN (SELECT id FROM mcp_batches)")
+        db.execute("UPDATE mcp_batches SET state='stopped' WHERE state='running'")
 
 
 def libraries():
@@ -124,7 +134,7 @@ def scan(client, plan):
             row = access(db, client, plan)
         root = Path(row["path"])
         start = checked(root / row["folder"], root)
-        if not start.is_dir():
+        if not start.is_dir() or any(part.upper() in ("BDMV", "VIDEO_TS") for part in start.parts):
             raise Review("目录不可用")
         transfer = FileTransfer()
         ignore_dir = re.compile(transfer._ignored_paths) if transfer._ignored_paths else None
@@ -273,6 +283,9 @@ def extract(relative, item, rule):
         if rule.season is not None:
             season = rule.season
         episodes = [n + rule.offset for n in episodes]
+    years = re.findall(r"(?<!\d)((?:19|20)\d{2})(?!\d)", relative.stem)
+    if item.kind == "MOVIE" and any(int(y) != item.year and y not in (title or "") for y in years):
+        raise Review("文件名年份与提取年份不一致")
     if not normalized(title) or not any(normalized(title) in normalized(p) for p in parts):
         raise Review("片名缺少原文依据")
     if item.kind == "MOVIE" and (season is not None or episodes):
@@ -286,7 +299,7 @@ def extract(relative, item, rule):
     return title, season, episodes
 
 
-def verify(source, relative, item, rule):
+def verify(source, relative, item, rule, execution=False):
     from app.filetransfer import FileTransfer
     from app.media.recognition.title_names import tmdb_titles
     from app.utils.types import MediaType
@@ -295,6 +308,11 @@ def verify(source, relative, item, rule):
         raise Review("来源已在整理黑名单中")
     if transfer.dbhelper.is_transfer_history_exists_by_source_full_path(str(source)):
         raise Review("来源已有整理记录")
+    if any(t.ENABLED and t.SOURCE and source.is_relative_to(Path(os.path.realpath(t.SOURCE)))
+           for t in transfer.dbhelper.get_config_sync_paths()):
+        raise Review("来源已由目录同步任务接管，请先核对监控设置")
+    if not transfer.check_ignore([str(source)])[0] or source.stat().st_size < (transfer._min_filesize or 0):
+        raise Review("当前设置已排除此文件")
     title, season, episodes = extract(relative, item, rule)
     movie = item.kind == "MOVIE"
     kind = MediaType.MOVIE if movie else MediaType.TV
@@ -332,13 +350,19 @@ def verify(source, relative, item, rule):
     path = checked(Path(target), base)
     if not base.is_dir() or base not in set(libraries()) or path == base or os.path.lexists(path):
         raise Review("目标库不可用或文件已存在")
+    ancestor = next(parent for parent in path.parents if parent.exists())
+    if not ancestor.is_dir() or (mode in ("MOVE", "LINK") and source.stat().st_dev != ancestor.stat().st_dev):
+        raise Review("目标父级不可用或系统不支持跨文件系统移动、硬链接")
     if mode not in ("MOVE", "LINK", "SOFTLINK", "COPY"):
         raise Review("暂不支持该转移方式")
-    return dict(input=item.model_dump(), rule=rule.model_dump() if rule else None, extracted=title,
+    settings = [Config().get_config(k) for k in ("media", "laboratory", "pt")]
+    signature = hashlib.sha256(json.dumps(settings, sort_keys=True, default=str).encode()).hexdigest()
+    evidence = dict(config=signature, input=item.model_dump(), rule=rule.model_dump() if rule else None, extracted=title,
                 tmdb_type=kind.name, tmdb_id=meta.tmdb_id, title=meta.title, genres=info.get("genre_ids"),
                 organize_type=meta.type.name, season=season, episodes=episodes, mode=mode,
                 fallback=item.kind == "ANIME" and not Config().get_config("media").get("anime_path"),
                 library=str(base), target=str(path), reviewed=int(time.time()))
+    return (evidence, transfer, meta) if execution else evidence
 
 
 def target_key(path):
@@ -432,3 +456,6 @@ def register(server, current):
         不猜季集，未命中先询问。仅更新预览，不操作媒体文件。
         """
         return await invoke(review, plan_id, items, rule)
+
+    from app import mcp_batch
+    mcp_batch.register(server, invoke)
