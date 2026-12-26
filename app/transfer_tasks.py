@@ -18,6 +18,7 @@ class TaskExecution:
     task_id: str
     current_file: str | None = None
     writes: int = 0
+    attachments: frozenset[str] = frozenset()
 
 
 active_task = ContextVar("active_transfer_task", default=None)

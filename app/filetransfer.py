@@ -1,7 +1,9 @@
 import argparse
+import mimetypes
 import os
 import random
 import re
+import shutil
 import traceback
 import time
 from tempfile import TemporaryDirectory
@@ -228,6 +230,8 @@ class FileTransfer:
             log.debug("【Rmt】字幕文件清单：" + str(file_list))
             metainfo = MetaInfo(title=file_name, include_ai=False, record=False)
             for file_item in file_list:
+                if (task := active_task.get()) and file_item in task.attachments:
+                    continue
                 sub_file_name = re.sub(_zhtw_sub_re,
                                        ".",
                                        re.sub(_zhcn_sub_re,
@@ -346,6 +350,8 @@ class FileTransfer:
         file_list = PathUtils.get_dir_files(src_dir)
         retcode = 0
         for file in file_list:
+            if bludir and (task := active_task.get()) and file in task.attachments:
+                continue
             new_file = file.replace(src_dir, target_dir)
             if os.path.exists(new_file):
                 log.warn("【Rmt】%s 文件已存在" % new_file)
@@ -490,6 +496,73 @@ class FileTransfer:
             if moving:
                 os.unlink(source)
         return 0
+
+    @staticmethod
+    def attachment_patterns(value):
+        if value is not None and not isinstance(value, str):
+            raise ValueError("转移附带文件必须填写文本")
+        try:
+            return [re.compile(item.strip()) for item in (value or "").split(";") if item.strip()]
+        except (re.error, OverflowError) as error:
+            raise ValueError(f"转移附带文件正则表达式无效：{error}") from error
+
+    @staticmethod
+    def _find_attachments(directory, patterns):
+        for path in PathUtils.iter_dir_files(directory):
+            name = os.path.basename(path)
+            if not any(pattern.search(name) for pattern in patterns):
+                continue
+            if os.path.splitext(name)[1].lower() in RMT_MEDIAEXT:
+                continue
+            # 额外排除媒体库未支持的音视频格式
+            mime = mimetypes.guess_type(name)[0] or ""
+            if mime.startswith(("audio/", "video/")) or os.path.islink(path) or not os.path.isfile(path):
+                continue
+            yield path
+
+    @staticmethod
+    def _copy_attachment(source, target):
+        # 直接独占创建目标文件，避免在来源目录临时改名覆盖其他文件
+        with open(source, "rb") as src:
+            try:
+                dest = open(target, "xb")
+            except FileExistsError:
+                return False
+            try:
+                with dest:
+                    shutil.copyfileobj(src, dest)
+                shutil.copystat(source, target)
+            except OSError:
+                os.unlink(target)
+                raise
+        return True
+
+    def _transfer_attachments(self, task, directory, mode):
+        # 远端写入可能尚未在本地挂载目录可见
+        assigned = set()
+        for source in sorted(task.attachments):
+            task.current_file = source
+            name = os.path.basename(source)
+            stem, suffix = os.path.splitext(name)
+            index = 0
+            while True:
+                target = os.path.join(directory, name if not index else f"{stem}（{index}）{suffix}")
+                index += 1
+                if target in assigned or os.path.lexists(target):
+                    continue
+                with occupy(target):
+                    if os.path.lexists(target):
+                        continue
+                    if mode in (RmtMode.COPY, RmtMode.MOVE):
+                        if not self._copy_attachment(source, target):
+                            continue
+                        task.writes += 1
+                        if mode == RmtMode.MOVE:
+                            os.unlink(source)
+                    elif self.__transfer_command(source, target, mode) != 0:
+                        raise ValueError(f"{mode.value}失败，请检查日志")
+                    assigned.add(target)
+                    break
 
     def transfer_media(self,
                        in_from: Enum,
@@ -641,6 +714,16 @@ class FileTransfer:
         refresh_library_items = []
         # 需要下载字段的清单
         download_subtitle_items = []
+        # 仅文件管理中指定 TMDB ID 的手动目录任务使用附带文件规则
+        task = active_task.get()
+        attachment_dir = None
+        if task and udf_flag and tmdb_info and os.path.isdir(in_path):
+            try:
+                patterns = self.attachment_patterns(Config().get_config('media').get('attachment_patterns'))
+            except ValueError as error:
+                return __finish_transfer(False, str(error))
+            if patterns:
+                task.attachments = frozenset(self._find_attachments(in_path, patterns))
         # 处理识别后的每一个文件或单个文件夹
         for file_item, media in Medias.items():
             if task := active_task.get():
@@ -726,8 +809,9 @@ class FileTransfer:
                 if dist_path and not os.path.exists(dist_path):
                     return __finish_transfer(False, "目录不存在：%s" % dist_path)
 
-                # 判断文件是否已存在，返回：目录存在标志、目录名、文件存在标志、文件名
-                dir_exist_flag, ret_dir_path, file_exist_flag, ret_file_path = self.__is_media_exists(dist_path, media)
+                # 同时取得媒体根目录，避免将剧集附带文件放进季目录
+                dir_exist_flag, ret_dir_path, file_exist_flag, ret_file_path, media_root = (
+                    self.__is_media_exists(dist_path, media))
                 # 新文件后缀
                 file_ext = os.path.splitext(file_item)[-1]
                 new_file = ret_file_path
@@ -847,6 +931,8 @@ class FileTransfer:
                             if error_message not in alert_messages:
                                 alert_messages.append(error_message)
                             continue
+                if not attachment_dir:
+                    attachment_dir = media_root
                 # 媒体库刷新条目：类型-类别-标题-年份
                 refresh_item = {"type": media.type, "category": media.category, "title": media.title,
                                 "year": media.year, "target_path": dist_path}
@@ -927,6 +1013,12 @@ class FileTransfer:
                 alert_count += 1
                 if error_message not in alert_messages:
                     alert_messages.append(error_message)
+        # 主文件成功后再统一转移，避免多集重复处理
+        if task and task.attachments and attachment_dir and success_flag and not failed_count:
+            try:
+                self._transfer_attachments(task, attachment_dir, rmt_mode)
+            except (OSError, ValueError) as error:
+                return __finish_transfer(False, f"转移附带文件 {task.current_file} 失败：{error}")
         # 循环结束
         # 统计完成情况，发送通知
         if message_medias:
@@ -1016,7 +1108,7 @@ class FileTransfer:
         判断媒体文件是否忆存在
         :param media_dest: 媒体文件所在目录
         :param media: 已识别的媒体信息
-        :return: 目录是否存在，目录路径，文件是否存在，文件路径
+        :return: 目录是否存在，目录路径，文件是否存在，文件路径，媒体根目录
         """
         # 返回变量
         dir_exist_flag = False
@@ -1039,7 +1131,7 @@ class FileTransfer:
                         file_path = type_path
                         break
             # 返回路径
-            ret_dir_path = file_path
+            ret_dir_path = media_path = file_path
             # 路径存在标志
             if os.path.exists(file_path):
                 dir_exist_flag = True
@@ -1087,7 +1179,7 @@ class FileTransfer:
                             file_exist_flag = True
                             ret_file_path = ext_dest
                             break
-        return dir_exist_flag, ret_dir_path, file_exist_flag, ret_file_path
+        return dir_exist_flag, ret_dir_path, file_exist_flag, ret_file_path, media_path
 
     def transfer_embyfav(self, item_path):
         """

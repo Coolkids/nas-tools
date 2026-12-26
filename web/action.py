@@ -1176,6 +1176,8 @@ class WebAction:
         from app.media.recognition.configuration import reject_retired_settings
         try:
             reject_retired_settings(data)
+            if "media.attachment_patterns" in data:
+                FileTransfer.attachment_patterns(data["media.attachment_patterns"])
         except ValueError as error:
             return {"code": 1, "msg": str(error)}
         def has_recognition_secret(value):
