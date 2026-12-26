@@ -21,7 +21,7 @@ def denied(error):
     return {"message": error.message}, error.status
 
 
-@routes.route("", methods=["GET", "POST"])
+@routes.route("", methods=["GET", "POST"], strict_slashes=False)
 @session_route(administrator=True)
 def manage():
     from app import mcp_plan, mcp_batch
