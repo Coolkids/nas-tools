@@ -12,7 +12,7 @@ from sqlalchemy import func, or_, and_, case
 import log
 from app.db import MainDb, DbPersist
 from app.db.models import *
-from app.subscription_watch import watch_row, retire
+from app.mcp.subscription_watch import watch_row, retire
 from app.utils import StringUtils
 from app.utils.types import MediaType, RmtMode
 

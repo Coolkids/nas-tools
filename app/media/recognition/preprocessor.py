@@ -15,7 +15,7 @@ from app.utils.word_rules import WordRuleProcessor
 
 RULE_GROUPS = ("ignored_words_info", "ignored_words_noregex_info", "replaced_words_info",
                "replaced_words_noregex_info", "replaced_offset_words_info", "offset_words_info")
-PREPROCESSOR_VERSION = "5"
+PREPROCESSOR_VERSION = "6"
 
 
 @dataclass(frozen=True, slots=True)

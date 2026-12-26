@@ -147,6 +147,6 @@ def make_word(spec, info, movie, season, sample, sample_hint):
     sample_name = spec.title_part or hint["title"]
     if not sample_name or normalized(sample_name) not in {normalized(n) for n in candidates if n}:
         raise Review("样本标题无法与 TMDB 作品对应，请核实原文片段或使用完整指定模式")
-    keyword = (fields["team"] + " " if fields["team"] else "") + title + lang
+    keyword = " ".join(part for part in (fields["team"], title, lang) if part)
     return dict(keyword=text(keyword, "样本搜索词"), source="filename", fields=fields,
                 overrides=list(spec.overrides))

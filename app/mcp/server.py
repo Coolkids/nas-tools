@@ -8,7 +8,7 @@ from collections import deque
 from contextvars import ContextVar
 from typing import Literal
 
-from app.mcp_access import TOOL_SCOPES, audit, authorize, transaction
+from app.mcp.access import TOOL_SCOPES, audit, authorize, transaction
 from app.db.models import McpToken
 
 logger = logging.getLogger(__name__)
@@ -29,7 +29,7 @@ def refresh_now():
 
 
 def _observer():
-    from app.subscription_watch import refresh
+    from app.mcp.subscription_watch import refresh
     while not _stop.is_set():
         _wake.clear()
         try:
@@ -55,7 +55,7 @@ def application():
     from mcp_types import ToolAnnotations, CallToolResult, TextContent
     from starlette.datastructures import Headers
     from starlette.responses import Response
-    from app.subscription_watch import report
+    from app.mcp.subscription_watch import report
 
     async def permitted():
         client = _client.get()
@@ -125,9 +125,9 @@ def application():
                 close_db()
         return await asyncio.to_thread(query)
 
-    from app.mcp_subscriptions import register
+    from app.mcp.subscriptions import register
     register(server, _client)
-    from app import mcp_plan
+    from app.mcp import plan as mcp_plan
     mcp_plan.recover()
     mcp_plan.register(server, _client)
     # 网关按管理页绑定的站点动态校验 Host 和 Origin，传输层继续限制请求体。

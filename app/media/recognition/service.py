@@ -43,11 +43,12 @@ class RecognitionService:
         from app.media.recognition.budget import RecognitionBudget
         from app.media.recognition.parser_manager import ParserManager
         from app.media.recognition.query_planner import QueryPlanner, is_english_title
-        from app.media.recognition.ranker import CandidateRanker
+        from app.media.recognition.ranker import CandidateRanker, official_titles, parser_title_check
+        from app.media.recognition.release_year import episode_years, release_year
         from app.media.recognition.tmdb_client import TMDBClient
         from app.media.recognition.tmdb_searcher import TMDBSearcher
         from app.media.recognition.contracts import RecognitionStatus
-        from app.media.recognition.episode_resolver import resolve_episode, merge_episode_context
+        from app.media.recognition.episode_resolver import resolve_episode, merge_episode_context, default_episode_season
         rec = settings.get("recognition", settings)
         emit = emit or (lambda *args, **kwargs: None)
         def record_plan(plan, phase):
@@ -108,11 +109,30 @@ class RecognitionService:
                 previous=plan.items, relax_year=True)
             run_fallback(fallback, "relaxed_year")
             year_relaxed = True
+        # 只为通过片名初筛的剧集补查日期，结果限于本次请求，不能污染作品详情缓存。
+        extra_years = {}
+        context = default_episode_season(episode)
+        threshold = rec["matching"]["min_name_similarity"]
+
         def rank_current():
+            for candidate in searches.candidates:
+                detail = candidate.detail_fields
+                if (candidate.media_type != "tv" or not detail.get("_verified") or not context.episodes
+                        or candidate.tmdb_id in extra_years):
+                    continue
+                titles = official_titles(candidate)
+                years = {y for p in lookup if p.status == "success"
+                         if (y := release_year(p.year, titles=titles))}
+                if not years or not any(parser_title_check(p, titles, threshold)["similarity"] >= threshold
+                                        for p in lookup if p.status == "success"):
+                    continue
+                extra_years[candidate.tmdb_id] = episode_years(client, candidate.tmdb_id, detail,
+                    context.season, context.episodes, years, cache=cache, budget=search_budget)
+
             rank_budget = budget.stage("rank", rec["timeouts"].get("rank_ms"))
             rank_budget.check()
             ranked = CandidateRanker(settings).rank(searches.candidates, lookup, episode=episode,
-                coverage=searches.coverage, conflicts=plan.conflicts, budget=rank_budget)
+                coverage=searches.coverage, conflicts=plan.conflicts, budget=rank_budget, extra_years=extra_years)
             if not searches.candidates and searches.errors:
                 codes = sorted({error["error"] for error in searches.errors})
                 timed_out = next((code for code in codes if "timeout" in code or code.endswith("deadline_exceeded")), None)

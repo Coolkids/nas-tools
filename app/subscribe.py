@@ -305,7 +305,6 @@ class Subscribe:
         """
         ret_dict = {}
         rss_movies = self.dbhelper.get_rss_movies(rssid=rid, state=state)
-        search_sites_valid = self.indexer.get_indexer_names()
         for rss_movie in rss_movies:
             desc = rss_movie.DESC
             note = rss_movie.NOTE
@@ -323,7 +322,7 @@ class Subscribe:
             # 兼容旧配置
             if desc and desc.find('{') != -1:
                 desc = self.__parse_rss_desc(desc)
-                search_sites = desc.get("search_sites")
+                search_sites = search_sites or desc.get("search_sites")
                 over_edition = True if desc.get("over_edition") == 'Y' else False
                 filter_restype = desc.get("restype")
                 filter_pix = desc.get("pix")
@@ -336,7 +335,7 @@ class Subscribe:
                 note_info = self.__parse_rss_desc(note)
             else:
                 note_info = {}
-            search_sites = [site for site in search_sites if site in search_sites_valid]
+            # 保留失效站点，由索引器按名称匹配，避免空列表被解释为全站搜索。
             ret_dict[str(rss_movie.ID)] = {
                 "id": rss_movie.ID,
                 "name": rss_movie.NAME,
@@ -344,7 +343,7 @@ class Subscribe:
                 "tmdbid": rss_movie.TMDBID,
                 "image": rss_movie.IMAGE,
                 "overview": rss_movie.DESC,
-                "search_sites": search_sites,
+                "search_sites": search_sites or [],
                 "over_edition": over_edition,
                 "filter_restype": filter_restype,
                 "filter_pix": filter_pix,
@@ -365,7 +364,6 @@ class Subscribe:
     def get_subscribe_tvs(self, rid=None, state=None):
         ret_dict = {}
         rss_tvs = self.dbhelper.get_rss_tvs(rssid=rid, state=state)
-        search_sites_valid = self.indexer.get_indexer_names()
         for rss_tv in rss_tvs:
             desc = rss_tv.DESC
             note = rss_tv.NOTE
@@ -385,7 +383,7 @@ class Subscribe:
             # 兼容旧配置
             if desc and desc.find('{') != -1:
                 desc = self.__parse_rss_desc(desc)
-                search_sites = desc.get("search_sites")
+                search_sites = search_sites or desc.get("search_sites")
                 over_edition = True if desc.get("over_edition") == 'Y' else False
                 filter_restype = desc.get("restype")
                 filter_pix = desc.get("pix")
@@ -400,7 +398,7 @@ class Subscribe:
                 note_info = self.__parse_rss_desc(note)
             else:
                 note_info = {}
-            search_sites = [site for site in search_sites if site in search_sites_valid]
+            # 保留失效站点，由索引器按名称匹配，避免空列表被解释为全站搜索。
             ret_dict[str(rss_tv.ID)] = {
                 "id": rss_tv.ID,
                 "name": rss_tv.NAME,
@@ -409,7 +407,7 @@ class Subscribe:
                 "tmdbid": rss_tv.TMDBID,
                 "image": rss_tv.IMAGE,
                 "overview": rss_tv.DESC,
-                "search_sites": search_sites,
+                "search_sites": search_sites or [],
                 "over_edition": over_edition,
                 "filter_restype": filter_restype,
                 "filter_pix": filter_pix,

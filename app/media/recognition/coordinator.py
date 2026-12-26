@@ -18,7 +18,7 @@ from app.media.recognition.episode_resolver import EpisodeContext, resolve_episo
 from app.media.recognition.identity import IdentityService, IdentityScope, OverrideRepository, OverrideConflict, detail_signature, media_kind, scope_for
 from app.media.recognition.preprocessor import PREPROCESSOR_VERSION, snapshot_rules
 from app.media.recognition.overrides import normalize_numeric_override
-from app.media.recognition.release_year import explicit_release_year, release_year
+from app.media.recognition.release_year import explicit_release_year, release_year, release_years, episode_years
 from app.media.recognition.repository import RecognitionRepository, utc_now
 from app.media.recognition.runtime import WorkItem, ResourceBusy, get_runtime
 from app.media.recognition.settings import profile_network_allowed, profile_tmdb_allowed
@@ -373,14 +373,12 @@ class RecognitionCoordinator:
                         return outcome(RecognitionStatus.REVIEW_REQUIRED, "adult_excluded"), parsed_meta, None, scope, None
                     # 根据当前 TMDB 数据校验同名作品的年份，
                     # 而不是按首个文件的年份拆分标题键。
-                    date = detail.get("release_date" if identity.media_type == "movie" else "first_air_date")
-                    if identity.media_type == "tv" and episode.season is not None and episode.season > 1:
-                        seasons = detail.get("seasons")
-                        row = next((item for item in seasons if isinstance(item, dict) and item.get("season_number") == episode.season), None) if isinstance(seasons, list) else None
-                        date = row.get("air_date") if row else None
-                    date = date if isinstance(date, str) else ""
                     checked_year = release_year(scope.year, titles=tmdb_titles(detail))
-                    if checked_year is not None and date[:4].isdecimal() and date[:4] != str(checked_year):
+                    valid_years = release_years(detail, identity.media_type, episode.season)
+                    if checked_year and identity.media_type == "tv" and checked_year not in valid_years:
+                        valid_years.update(episode_years(client, identity.tmdb_id, detail, episode.season,
+                            episode.episodes, {checked_year}, cache=cache, budget=budget))
+                    if checked_year and valid_years and checked_year not in valid_years:
                         identity_miss_reason = "year_conflict"
                         identity = None
                     else:

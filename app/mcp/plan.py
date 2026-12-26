@@ -17,8 +17,8 @@ from mcp_types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from app.db import close_db
-from app.mcp_access import authorize
-from app.mcp_keywords import Review, normalized
+from app.mcp.access import authorize
+from app.mcp.keywords import Review, normalized
 from app.transfer_tasks import database, reserve
 from app.utils.path_utils import PathUtils
 from config import Config, RMT_MEDIAEXT
@@ -309,6 +309,7 @@ class Candidate(BaseModel):
     kind: str = Field(pattern="^(MOVIE|TV|ANIME)$")
     year: int = Field(ge=1870, le=2200)
     tmdb_id: int | None = Field(None, gt=0)
+    tmdb_confirmed: bool = False
     season: int | None = Field(None, ge=0, le=999)
     episodes: list[int] = Field(default_factory=list, max_length=100)
 
@@ -374,8 +375,13 @@ def verify(source, relative, item, rule, execution=False):
     movie = item.kind == "MOVIE"
     kind = MediaType.MOVIE if movie else MediaType.TV
     media = transfer.media
+    provided = None
+    if item.tmdb_confirmed:
+        if not item.tmdb_id:
+            raise Review("请提供用户已确认的 TMDB 编号")
+        provided = {"id": item.tmdb_id, "media_type": "movie" if movie else "tv"}
     result = media._v3_coordinator().resolve(source.name, file_path=str(source), name=title,
-        year=item.year, mtype=kind, season=season, strict=True, bypass_identity_cache=True,
+        year=item.year, mtype=kind, season=season, provided=provided, strict=True, bypass_identity_cache=True,
         episodes_override=tuple(episodes) or None, source="mcp.preview")
     meta = result.meta
     if not result.outcome.business_identity or not meta or not meta.tmdb_id:
@@ -385,24 +391,29 @@ def verify(source, relative, item, rule, execution=False):
     info = media.get_tmdb_info(kind, meta.tmdb_id, append_to_response="alternative_titles,translations,external_ids")
     if not info or str(info.get("id")) != str(meta.tmdb_id) or not info.get("title" if movie else "name"):
         raise Review("TMDB 详情不可用")
-    if normalized(title) not in {normalized(n) for n in tmdb_titles(info)}:
+    if not item.tmdb_confirmed and normalized(title) not in {normalized(n) for n in tmdb_titles(info)}:
         raise Review("提取片名与 TMDB 官方名称不一致")
     if not movie and not info.get("genre_ids"):
         raise Review("缺少剧集类型信息")
     meta.set_tmdb_info(info)
-    if meta.type.name != item.kind or str(meta.year) != str(item.year):
+    if meta.type.name != item.kind or (movie and str(meta.year) != str(item.year)):
         raise Review("类型或作品年份不一致")
     if not movie:
-        season_year = next(((r.get("air_date") or "")[:4] for r in info.get("seasons") or []
-                            if r.get("season_number") == season), "")
-        from app.media.recognition.release_year import explicit_release_year
-        for year in re.findall(r"(?<!\d)((?:19|20)\d{2})(?!\d)", relative.stem):
-            if year not in (str(meta.year), season_year) and year not in title and explicit_release_year(int(year), [relative.stem]):
-                raise Review("文件中的年份与首播年及该季播出年均不一致")
-        numbers = {ep.get("episode_number") for ep in media.get_tmdb_season_episodes(meta.tmdb_id, season)
-                   if ep.get("season_number") == season}
-        if (not set(episodes) <= numbers or meta.begin_season != season or meta.get_episode_list() != episodes):
+        from app.media.recognition.release_year import explicit_release_year, release_years
+        rows = [ep for ep in media.get_tmdb_season_episodes(meta.tmdb_id, season)
+                if ep.get("season_number") == season and ep.get("episode_number") in episodes]
+        numbers = {ep["episode_number"] for ep in rows}
+        if (set(episodes) != numbers or meta.begin_season != season or meta.get_episode_list() != episodes):
             raise Review("季集与 V3 或 TMDB 不一致")
+        valid_years = release_years(info, "tv", season, rows)
+        if str(meta.year).isdecimal():
+            valid_years.add(int(meta.year))
+        years = {item.year}
+        for year in re.findall(r"(?<!\d)((?:19|20)\d{2})(?!\d)", relative.stem):
+            if year not in title and explicit_release_year(int(year), [relative.stem]):
+                years.add(int(year))
+        if not years <= valid_years:
+            raise Review("年份与作品首播、对应季和所选集的播出年份均不一致")
     elif meta.get_episode_list() or meta.begin_season is not None:
         raise Review("电影出现季集信息")
     try:
@@ -420,7 +431,11 @@ def verify(source, relative, item, rule, execution=False):
         raise Review("暂不支持该转移方式")
     settings = [Config().get_config(k) for k in ("media", "laboratory", "pt")]
     signature = hashlib.sha256(json.dumps(settings, sort_keys=True, default=str).encode()).hexdigest()
-    evidence = dict(config=signature, input=item.model_dump(), rule=rule.model_dump() if rule else None, extracted=title,
+    # 未确认编号时保持旧清单的输入格式，执行前仍逐项比对快照。
+    inputs = item.model_dump()
+    if not item.tmdb_confirmed:
+        inputs.pop("tmdb_confirmed")
+    evidence = dict(config=signature, input=inputs, rule=rule.model_dump() if rule else None, extracted=title,
                 tmdb_type=kind.name, tmdb_id=meta.tmdb_id, title=meta.title, genres=info.get("genre_ids"),
                 organize_type=meta.type.name, season=season, episodes=episodes, mode=mode,
                 fallback=item.kind == "ANIME" and not Config().get_config("media").get("anime_path"),
@@ -525,9 +540,10 @@ def register(server, current):
     async def organize_review(plan_id: str, items: list[Candidate], rule: Rule | None = None) -> dict:
         """逐批提交 1 至 10 个文件的片名、MOVIE/TV/ANIME、作品年份及季集，核对 V3 和 TMDB。
         可按用户指令从文件名或上两层目录提取片名，括号和分段从 1 起算。季集传原编号，规则负责映射。
-        不猜季集，未命中先询问。仅更新预览，不操作媒体文件。
+        仅在用户明确确认作品和编号后同时传 tmdb_id 和 tmdb_confirmed=true，按指定编号识别。
+        剧集年份可使用首播年、对应季或集的播出年。不猜季集，未命中先询问。仅更新预览，不操作媒体文件。
         """
         return await invoke(review, plan_id, items, rule)
 
-    from app import mcp_batch
+    from app.mcp import batch as mcp_batch
     mcp_batch.register(server, invoke)

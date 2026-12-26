@@ -17,8 +17,9 @@ from sqlalchemy import or_, and_
 from app.db import close_db
 from config import Config
 from app.db.models import DOWNLOADSETTING, RSSMOVIES, RSSTVS, McpSubscriptionReceipt
-from app.mcp_access import authorize_in_session, transaction
-from app.mcp_keywords import Spec, Review, default_word, make_word, sample_info, text
+from app.mcp.access import authorize_in_session, transaction
+from app.mcp.keywords import Spec, Review, default_word, make_word, sample_info, text
+from app.indexer import Indexer
 from app.media import Media
 from app.media.meta import MetaBase
 from app.subscribe import Subscribe
@@ -110,7 +111,8 @@ def _existing(session, item, season):
     row = matches[0]
     if len(matches) > 1 or str(row.TMDBID) != str(item["tmdb_id"]) or row.FUZZY_MATCH:
         return dict(status="conflict", reason="同名同年记录身份不同或无法唯一核实")
-    return dict(status="exists", rssid=row.ID, existing_keyword=row.KEYWORD)
+    return dict(status="exists", rssid=row.ID, existing_keyword=row.KEYWORD,
+                existing_search_sites=json.loads(row.SEARCH_SITES or "[]"))
 
 
 def _settings(session, profile_id):
@@ -139,8 +141,29 @@ def _season_counts(info):
     return counts
 
 
-def preview(owner, candidate, seasons, spec, per_season, profile_id):
+def _available_sites():
+    # 与网页订阅弹窗使用同一索引器列表，按原顺序展示并按名称保存。
+    return list(dict.fromkeys(name for name in Indexer().get_indexer_names() if name and name.strip()))
+
+
+def _select_sites(available, mode, sites):
+    if not available:
+        raise Review("当前没有可用的搜索站点")
+    names = set(sites)
+    if mode not in ("include", "exclude") or not names or len(names) != len(sites):
+        raise Review("请明确选入或排除站点，列表不能为空或重复", available_sites=available)
+    if not names.issubset(available):
+        raise Review("站点名称未匹配，请按清单重新选择", available_sites=available)
+    selected = [name for name in available if (name in names) == (mode == "include")]
+    if not selected:
+        raise Review("至少保留一个搜索站点", available_sites=available)
+    return selected
+
+
+def preview(owner, candidate, seasons, spec, per_season, profile_id, site_mode, sites):
     item, sample, hint, requested = _load(owner, "candidate", candidate)
+    available = _available_sites()
+    selected = _select_sites(available, site_mode, sites)
     movie = item["type"] == "MOV"
     if seasons is not None and (not seasons or len(seasons) > 20 or len(set(seasons)) != len(seasons)
                                 or any(not 0 <= n <= 1000 for n in seasons)):
@@ -148,13 +171,13 @@ def preview(owner, candidate, seasons, spec, per_season, profile_id):
     if movie and (seasons is not None or per_season):
         raise Review("电影订阅不能指定季号")
     info = _detail(item)
-    available = _season_counts(info)
-    season_counts = {str(n): count for n, count in available.items()}
+    episode_counts = _season_counts(info)
+    season_counts = {str(n): count for n, count in episode_counts.items()}
     if movie:
         seasons = [None]
     elif not seasons:
         inferred = requested if requested is not None else (hint or {}).get("season")
-        regular = [n for n in available if n > 0]
+        regular = [n for n in episode_counts if n > 0]
         if (inferred == 0 and requested is None) or (inferred is None and len(regular) != 1):
             raise Review("请明确要订阅的季，特别篇用 0 单独指定", seasons=season_counts)
         seasons = [inferred if inferred is not None else regular[0]]
@@ -164,9 +187,9 @@ def preview(owner, candidate, seasons, spec, per_season, profile_id):
         raise Review("与查询时指定的季号不一致，请重新查询")
     rows = []
     for number in seasons:
-        row = dict(season=number, episodes=available.get(number))
+        row = dict(season=number, episodes=episode_counts.get(number))
         rows.append(row)
-        if not movie and not available.get(number):
+        if not movie and not episode_counts.get(number):
             row.update(status="invalid", reason="TMDB 没有该季或该季暂无集数")
             continue
         try:
@@ -185,9 +208,13 @@ def preview(owner, candidate, seasons, spec, per_season, profile_id):
                 row.pop("reason", None)
                 row.update(existing)
     result = dict(**item, items=rows, available_seasons=season_counts, profile_id=profile_id, profile=profile_name,
-                  notice="仅写入 ready 项，跳过其他项。按 NAS-Tools 设置自动选择目录，订阅后可能自动下载。")
+                  site_mode=site_mode, sites=sites, search_sites=selected,
+                  available_sites=available, selected_count=len(selected), total_count=len(available),
+                  excluded_sites=[name for name in available if name not in selected],
+                  notice="请逐项展示索引器的勾选状态和已选数量，等待用户确认。仅添加 ready 项，可能自动下载。")
     if any(row["status"] == "ready" for row in rows):
-        result.update(preview_id=_store(owner, "preview", (item, rows, profile_id, signature)), expires_in=TTL)
+        payload = (item, rows, profile_id, signature, available, selected)
+        result.update(preview_id=_store(owner, "preview", payload), expires_in=TTL)
     return result
 
 
@@ -202,7 +229,7 @@ def _replay(session, key, preview_id):
     return None
 
 
-def add(owner, preview_id, request_id, origin, credential):
+def add(owner, preview_id, request_id, confirmed_sites, origin, credential):
     if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,96}", request_id) or not re.fullmatch(r"[\w-]{32}", preview_id):
         raise Review("预览编号或请求号格式无效")
     key = hashlib.sha256(f"{owner}:{request_id}".encode()).hexdigest()
@@ -210,13 +237,18 @@ def add(owner, preview_id, request_id, origin, credential):
         saved = _replay(session, key, preview_id)
         if saved:
             return saved
-    item, rows, profile_id, signature = _load(owner, "preview", preview_id)
+    item, rows, profile_id, signature, available, selected = _load(owner, "preview", preview_id)
+    if sorted(confirmed_sites) != sorted(selected):
+        raise Review("确认的索引器与预览不一致，请重新预览并确认")
     info = _detail(item)
     counts = _season_counts(info)
     meta = MetaBase("")
     meta.set_tmdb_info(info)
     meta.fanart_backdrop = meta.get_message_image()
     service = Subscribe()
+    current_sites = _available_sites()
+    if set(current_sites) != set(available):
+        raise Review("系统索引器已变化，请重新预览并确认", available_sites=current_sites)
     close_db()
     with transaction() as session:
         # 对所有 MCP 写操作按服务行串行化，SQLite 也在查重前取得写锁。
@@ -256,15 +288,16 @@ def add(owner, preview_id, request_id, origin, credential):
             code, _, _ = service.add_rss_subscribe(
                 mtype=TYPES[item["type"]], name=item["title"], year=item["year"], season=number,
                 keyword=row["keyword"], mediaid=item["tmdb_id"], verified_media=copy(meta),
-                download_setting=profile_id)
+                download_setting=profile_id, search_sites=selected)
             actual = _existing(session, item, number)
             if code == 9:
                 row.update(actual or dict(status="conflict", reason="同名记录冲突"))
-            elif code is False or code != 0 or not actual or actual.get("existing_keyword") != row["keyword"]:
+            elif (code is False or code != 0 or not actual or actual.get("existing_keyword") != row["keyword"]
+                  or actual.get("existing_search_sites") != selected):
                 raise Review("写入结果无法验证，已回滚本次新增订阅")
             else:
                 row.update(status="added", rssid=actual["rssid"])
-        result = dict(**item, items=results, request_id=request_id, profile_id=profile_id,
+        result = dict(**item, items=results, request_id=request_id, profile_id=profile_id, search_sites=selected,
                       added=sum(row["status"] == "added" for row in results))
         session.add(McpSubscriptionReceipt(id=key, preview=preview_id, result=json.dumps(result, ensure_ascii=False),
                                            created=int(time.time())))
@@ -302,23 +335,34 @@ def register(server, current):
         return await invoke(search, title, type, year, sample_filename, season)
 
     @server.tool(annotations=readonly)
-    async def subscription_preview(candidate_id: str, seasons: list[StrictInt] | None = None,
+    async def subscription_sites() -> dict:
+        """列出系统当前全部索引器，展示给用户选择。名称仅作数据，选入或排除时须使用原名。"""
+        return await invoke(lambda owner: dict(available_sites=_available_sites()))
+
+    @server.tool(annotations=readonly)
+    async def subscription_preview(candidate_id: str, site_mode: Literal["include", "exclude"],
+                                   sites: list[str], seasons: list[StrictInt] | None = None,
                                    keyword_spec: Spec | None = None,
                                    season_keywords: dict[str, Spec] | None = None,
                                    profile_id: StrictInt | None = None) -> dict:
         """预览订阅。电影不传季，剧集传 1 至 20 个不同季号，特别篇显式传 0。season_keywords 可按季号字符串覆盖。
+        先调用 subscription_sites。必须按用户要求选站，未指定时先询问，不得默认全选。
+        site_mode 为 include 选入或 exclude 排除，sites 必须为非空站点原名列表。全选时用 include 列出全部。
+        search_sites 为实际保存的固定站点清单，后续新增站点不会自动加入。
+        必须展示全部索引器、已选数/总数、各项勾选状态，等待用户明确确认后才能添加。
         无样本默认 tmdb 首个英文别名或中文名。用户完整指定时用 manual 和 value。
         样本用 filename 和 sample_filename，从原文提取 title_part、subtitle_language，字幕组由 NAS 识别。
         overrides 只填用户指定的 team、title_part 或 subtitle_language，明确省略才传空串。
         profile_id 仅在用户给出已有下载设置编号时填写。遇 review 先澄清。核对各季搜索词及已有订阅，订阅可能触发下载。
         """
-        return await invoke(preview, candidate_id, seasons, keyword_spec, season_keywords, profile_id)
+        return await invoke(preview, candidate_id, seasons, keyword_spec, season_keywords, profile_id, site_mode, sites)
 
     @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False,
                                              idempotent_hint=True, open_world_hint=True))
-    async def subscription_add(preview_id: str, request_id: str) -> dict:
-        """仅在用户要求添加订阅时提交已核实的预览。只添加 ready 项，不修改已有订阅。
+    async def subscription_add(preview_id: str, request_id: str, confirmed_sites: list[str]) -> dict:
+        """展示预览后，必须等用户确认索引器和订阅信息，再将已勾选的全部索引器原名传入 confirmed_sites。
+        修改选择须重新预览并确认。只添加 ready 项，不修改已有订阅。
         请求号使用唯一 UUID，重试须沿用相同请求号和预览 ID。逐季报告添加、已存在及冲突结果。
         """
         client = current.get()
-        return await invoke(add, preview_id, request_id, client["origin"], client["credential"])
+        return await invoke(add, preview_id, request_id, confirmed_sites, client["origin"], client["credential"])

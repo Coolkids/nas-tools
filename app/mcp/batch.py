@@ -12,7 +12,7 @@ from uuid import uuid4
 from mcp_types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, StrictInt, StrictBool
 
-from app.mcp_plan import (Candidate, Review, Rule, access, checked, fingerprint, libraries,
+from app.mcp.plan import (Candidate, Review, Rule, access, checked, fingerprint, libraries,
                           permission, store, verify)
 from app.transfer_tasks import executor, reserve
 from app.utils.system_utils import SystemUtils

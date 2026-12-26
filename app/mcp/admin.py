@@ -3,7 +3,7 @@ import re
 import secrets
 import time
 from flask import Blueprint, request, session
-from app.mcp_access import SCOPES, TOOL_SCOPES, audit, issue, public, transaction, validate_scopes
+from app.mcp.access import SCOPES, TOOL_SCOPES, audit, issue, public, transaction, validate_scopes
 from app.db.models import McpService, McpToken, McpAudit
 from web.browser_security import BrowserAPIError, session_route
 
@@ -24,8 +24,8 @@ def denied(error):
 @routes.route("", methods=["GET", "POST"], strict_slashes=False)
 @session_route(administrator=True)
 def manage():
-    from app import mcp_plan, mcp_batch
-    from app.mcp_server import running, refresh_now
+    from app.mcp import plan as mcp_plan, batch as mcp_batch
+    from app.mcp.server import running, refresh_now
     scheme = request.headers.get("X-Forwarded-Proto", request.scheme)
     local = request.host.split(":")[0] in ("localhost", "127.0.0.1")
     if scheme != "https" and not (local and scheme == "http"):
@@ -106,7 +106,7 @@ def manage():
             elif action == "refresh":
                 refresh_now()
             elif action == "report":
-                from app.subscription_watch import report
+                from app.mcp.subscription_watch import report
                 days, cursor = data.get("days", 30), data.get("cursor", 0)
                 if type(days) is not int or not 1 <= days <= 3650 or type(cursor) is not int or cursor < 0:
                     raise ValueError("天数或分页参数无效")

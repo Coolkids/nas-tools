@@ -8,11 +8,11 @@ import re
 from app.media.recognition.contracts import RecognitionStatus
 from app.media.recognition.query_planner import canonical_title
 from app.media.recognition.title_names import official_keyword_in_title, title_variants, tmdb_titles
-from app.media.recognition.release_year import release_year
+from app.media.recognition.release_year import release_year, release_years
 from app.media.recognition.episode_resolver import EpisodeContext, default_episode_season, merge_episode_context
 
 
-MATCHING_VERSION = "rank-v3.5"
+MATCHING_VERSION = "rank-v3.6"
 DEFAULT_WEIGHTS = {"title": .55, "type_episode": .20, "year": .15, "consensus": .07, "popularity": .03}
 
 
@@ -73,7 +73,7 @@ class CandidateRanker:
     def __init__(self, settings):
         self.settings = settings.get("recognition", settings)["matching"]
 
-    def rank(self, candidates, parses, *, episode=None, coverage="complete", conflicts=(), budget=None):
+    def rank(self, candidates, parses, *, episode=None, coverage="complete", conflicts=(), budget=None, extra_years=None):
         settings = self.settings
         parsed = [p for p in parses if p.status == "success"]
         episode = merge_episode_context(episode or EpisodeContext(), parsed)
@@ -142,16 +142,14 @@ class CandidateRanker:
             if c.media_type == "tv" and episodes:
                 episode_sufficient = bool(season_row) and type(season_row.get("episode_count")) is int
             component("type_episode", type_score)
-            date = info.get("release_date") if c.media_type == "movie" else info.get("first_air_date")
-            if c.media_type == "tv" and season is not None and season > 1:
-                # 没有季信息就视为未知，绝不与首播年份比较。
-                date = season_row.get("air_date") if season_row else None
-            date_year = int(date[:4]) if isinstance(date, str) and date[:4].isdecimal() else None
-            if len(years) > 1:
+            valid_years = release_years(info, c.media_type, season)
+            if c.media_type == "tv" and extra_years:
+                valid_years.update(extra_years.get(c.tmdb_id, ()))
+            if len(years) > 1 and not years <= valid_years:
                 c.hard_reject.append("parser_year_conflict")
             year_score = None
-            if years and date_year:
-                year_score = 1 if date_year in years else 0
+            if years and valid_years:
+                year_score = int(years <= valid_years)
                 if not year_score:
                     c.hard_reject.append("year_conflict")
             component("year", year_score)

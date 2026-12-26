@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 from app.media.recognition.contracts import NormalizedParse
 from app.media.recognition.release_year import explicit_release_year, release_year
 
@@ -62,7 +63,16 @@ def normalized(value, provider, version, family, *, duration_ms=0, prepared=None
     value = dict(value)
     value["year"] = release_year(value["year"], titles=(value["title"], value["secondary_title"], *value["aliases"]))
     if prepared is not None and (value["media_type"] == "tv" or value["season"] is not None or value["episodes"]):
-        if not explicit_release_year(value["year"], (prepared.clean_title, prepared.clean_secondary_title)):
+        texts = (prepared.clean_title, prepared.clean_secondary_title)
+        # 部分解析器把季集前的年份留在片名末尾。保留完整片名以核对含数字的官方标题。
+        hint = prepared.year_hint
+        if value["title"] and explicit_release_year(hint, texts):
+            shorter = re.sub(r"[ ._-]+" + str(hint) + r"$", "", value["title"]).strip()
+            if shorter and shorter != value["title"] and not shorter.isdecimal() and len(value["aliases"]) < 16:
+                value["aliases"] = list(dict.fromkeys([*value["aliases"], shorter]))
+                if value["year"] is None:
+                    value["year"] = hint
+        if not explicit_release_year(value["year"], texts):
             value["year"] = None
     return NormalizedParse(provider, version, family, "success", **value, duration_ms=duration_ms)
 

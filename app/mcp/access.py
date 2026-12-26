@@ -28,6 +28,7 @@ TOOL_SCOPES = {
     "service_status": "status:read",
     "subscription_stale": "subscriptions:read",
     "media_search": "subscriptions:read",
+    "subscription_sites": "subscriptions:read",
     "subscription_preview": "subscriptions:read",
     "subscription_add": "subscriptions:add",
 }

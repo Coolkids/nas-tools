@@ -47,7 +47,7 @@ def sigal_handler(num, stack):
     from app.media.recognition.refresh_worker import stop_refresh_service
     from app.media.recognition.tasks import shutdown_task_services
     from app.media.recognition.runtime import shutdown_runtime
-    from app.mcp_server import stop as stop_mcp
+    from app.mcp.server import stop as stop_mcp
     stop_mcp()
     stop_refresh_service()
     shutdown_task_services()
@@ -235,7 +235,7 @@ def monitor_config():
 if multiprocessing.current_process().name == "MainProcess":
     init_system()
     start_service()
-    from app.mcp_server import start as start_mcp
+    from app.mcp.server import start as start_mcp
     start_mcp()
     monitor_config()
 

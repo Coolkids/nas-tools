@@ -975,7 +975,7 @@ class FileTransfer:
                 # 已存在的链接及洗版不计为首次补集，观测失败不影响实际转移。
                 if not handler_flag and (not task or task.writes > writes_before):
                     try:
-                        from app.subscription_watch import observe_transfer
+                        from app.mcp.subscription_watch import observe_transfer
                         observe_transfer(media)
                     except Exception:
                         log.warn("【Rmt】订阅进展记录失败，保留已完成的文件转移结果")
