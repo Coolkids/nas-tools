@@ -2,7 +2,6 @@ import argparse
 import os
 import random
 import re
-import shutil
 import traceback
 import time
 from tempfile import TemporaryDirectory
@@ -942,19 +941,41 @@ class FileTransfer:
         log.info("【Rmt】%s 处理完成，总数：%s，失败：%s" % (in_path, total_count, failed_count))
         if alert_count > 0:
             self.message.send_transfer_fail_message(in_path, alert_count, "、".join(alert_messages))
-        elif failed_count == 0:
-            # 删除空目录
-            if not active_task.get() and rmt_mode == RmtMode.MOVE \
-                    and os.path.exists(in_path) \
-                    and os.path.isdir(in_path) \
-                    and not root_path \
-                    and not PathUtils.get_dir_files(in_path=in_path, exts=RMT_MEDIAEXT) \
-                    and not PathUtils.get_dir_files(in_path=in_path, exts=['.!qb', '.part']):
-                log.info("【Rmt】目录下已无媒体文件及正在下载的文件，移动模式下删除目录：%s" % in_path)
-                with occupy(in_path):
-                    if not PathUtils.get_dir_files(in_path=in_path, exts=RMT_MEDIAEXT + ['.!qb', '.part']):
-                        shutil.rmtree(in_path)
+        elif success_flag and failed_count == 0 and rmt_mode == RmtMode.MOVE and not root_path:
+            if os.path.isdir(in_path):
+                # 手动整理任务在提交时已占用来源目录
+                with nullcontext() if active_task.get() else occupy(in_path):
+                    self._remove_empty_source(in_path)
         return __finish_transfer(success_flag, error_message)
+
+    @staticmethod
+    def _remove_empty_source(path):
+        """仅在整个来源目录树只剩文件管理器元数据时清理。"""
+        metadata_names = {'.ds_store', 'thumbs.db', 'ehthumbs.db', 'desktop.ini'}
+        directories = [os.path.normpath(path)]
+        metadata = []
+        try:
+            # 先检查整棵目录树，遇到链接、挂载点或其他文件则全部保留
+            for directory in directories:
+                if os.path.islink(directory) or os.path.ismount(directory):
+                    return
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        if entry.is_dir(follow_symlinks=False):
+                            directories.append(entry.path)
+                        elif entry.name.lower() in metadata_names and entry.is_file(follow_symlinks=False):
+                            metadata.append(entry.path)
+                        else:
+                            return
+
+            # 逐层删除空目录，避免误删检查后新写入的文件
+            for filename in metadata:
+                os.remove(filename)
+            for directory in reversed(directories):
+                os.rmdir(directory)
+            log.info("【Rmt】移动完成，已删除空目录：%s" % path)
+        except OSError as err:
+            log.warn("【Rmt】停止清理来源目录 %s：%s" % (path, err))
 
     def transfer_manually(self, s_path, t_path, mode):
         """

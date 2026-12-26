@@ -141,7 +141,12 @@ def run(task, params, execute):
             if state == "failed" and execution.writes:
                 state = "partial"
             failed_path = execution.current_file if state != "succeeded" else None
+            source = params["inpath"]
+            source_removed = state == "succeeded" and not os.path.exists(source)
             with database(True) as connection:
+                if source_removed:
+                    connection.execute("UPDATE tasks SET source_directory=? WHERE id=? AND source_directory=?",
+                                       (os.path.dirname(source), task, source))
                 connection.execute("""UPDATE tasks SET state=?,message=?,failed_path=?,revision=revision+1
                     WHERE id=?""", (state, message, failed_path, task))
                 connection.execute("DELETE FROM reservations WHERE task=?", (task,))
