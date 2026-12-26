@@ -15,6 +15,9 @@ SCOPES = {"organize:write": "执行已批准的整理批次", "organize:attachme
           "subscriptions:add": "添加电影和剧集订阅"}
 
 TOOL_SCOPES = {
+    "organize_plans": "organize:preview",
+    "organize_sidecars": "organize:attachments",
+    "organize_next": "organize:write",
     "organize_request": "organize:write",
     "organize_execute": "organize:write",
     "organize_attachment": "organize:attachments",

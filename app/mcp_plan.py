@@ -40,6 +40,9 @@ def store(write=False):
                 skipped INTEGER DEFAULT 0,other INTEGER DEFAULT 0,errors INTEGER DEFAULT 0,version INTEGER DEFAULT 0)""",
             """CREATE TABLE IF NOT EXISTS mcp_files(seq INTEGER PRIMARY KEY,id TEXT UNIQUE,plan TEXT,path TEXT,stamp TEXT,
                 size INTEGER,status TEXT DEFAULT 'pending',target TEXT,evidence TEXT)""",
+            "CREATE INDEX IF NOT EXISTS mcp_batch_plan ON mcp_batches(plan,state)",
+            "CREATE INDEX IF NOT EXISTS mcp_action_state ON mcp_actions(state,batch)",
+            "CREATE INDEX IF NOT EXISTS mcp_entities ON mcp_files(plan,stamp)",
             "CREATE INDEX IF NOT EXISTS mcp_pages ON mcp_files(plan,seq)", "CREATE INDEX IF NOT EXISTS mcp_targets ON mcp_files(plan,target)",
             "CREATE INDEX IF NOT EXISTS mcp_states ON mcp_files(plan,status,seq)"):
             db.execute(ddl)
@@ -50,11 +53,33 @@ def recover():
     # 扫描由内置 MCP 进程独占，重启时不能把未扫描完的快照当成完整清单。
     with store(True) as db:
         db.execute("UPDATE mcp_plans SET state='interrupted' WHERE state='scanning'")
-        db.execute("UPDATE mcp_actions SET state='uncertain',message='执行中断，需核对' WHERE state='applying'")
-        db.execute("""UPDATE mcp_files SET status='uncertain' WHERE id IN (SELECT a.file FROM mcp_actions a
-            JOIN mcp_batches b ON b.id=a.batch WHERE a.state='uncertain' AND b.scope='organize:write')""")
+        actions = db.execute("""SELECT a.*,b.scope FROM mcp_actions a JOIN mcp_batches b ON b.id=a.batch
+                                WHERE a.state='applying'""").fetchall()
+        for action in actions:
+            source, target = Path(action["source"]), Path(action["target"])
+            status, message, after = "uncertain", "中断后结果不明，禁止重做", None
+            try:
+                checked(source)
+                checked(target)
+                # 系统改名保留文件实体和修改时间，元数据变化时间会更新。
+                if source.exists() and fingerprint(source) == action["stamp"] and not os.path.lexists(target):
+                    status, message = "queued", "原件未变，需重新批准"
+                elif (action["mode"] in ("MOVE", "QUARANTINE", "RESTORE") and not os.path.lexists(source)
+                      and target.is_file() and fingerprint(target).rsplit(":", 1)[0] == action["stamp"].rsplit(":", 1)[0]):
+                    status, message, after = "done", "已核实系统移动，历史记录需核对", fingerprint(target)
+            except (OSError, Review):
+                pass
+            db.execute("UPDATE mcp_actions SET state=?,message=?,after_stamp=? WHERE batch=? AND file=?",
+                       (status, message, after, action["batch"], action["file"]))
+            if action["scope"] == "organize:write" and status != "queued":
+                db.execute("UPDATE mcp_files SET status=? WHERE id=?", (status, action["file"]))
         db.execute("DELETE FROM reservations WHERE task IN (SELECT id FROM mcp_batches)")
-        db.execute("UPDATE mcp_batches SET state='stopped' WHERE state='running'")
+        db.execute("""UPDATE mcp_batches SET state=CASE
+            WHEN state='cancelling' THEN 'cancelled'
+            WHEN EXISTS(SELECT 1 FROM mcp_actions WHERE batch=mcp_batches.id AND state IN ('failed','uncertain'))
+                THEN 'stopped'
+            WHEN EXISTS(SELECT 1 FROM mcp_actions WHERE batch=mcp_batches.id AND state='queued') THEN 'paused'
+            ELSE 'done' END WHERE state IN ('running','pausing','cancelling','approved')""")
 
 
 def libraries():
@@ -67,6 +92,8 @@ def libraries():
 
 
 def checked(path, base=None):
+    if any(unicodedata.category(c) in ("Cc", "Cf", "Cs") for c in str(path)):
+        raise Review("路径含不可见控制字符，需人工核对")
     if not path.is_absolute() or path.anchor != "/" or ".." in path.parts or path == Path("/"):
         raise Review("请指定容器内的绝对目录，禁止根目录和上跳")
     if base and not path.is_relative_to(base):
@@ -87,6 +114,9 @@ def fingerprint(path):
 
 def root_identity(path):
     s = checked(path).stat()
+    config_path = Path(Config().get_config_path()).resolve()
+    if path.is_relative_to(config_path) or config_path.is_relative_to(path):
+        raise Review("禁止授权配置目录或其上级")
     if not stat.S_ISDIR(s.st_mode) or any(lib.is_relative_to(path) for lib in libraries()):
         raise Review("来源必须是独立目录，不能包含整个媒体库")
     return f"{s.st_dev}:{s.st_ino}"
@@ -220,12 +250,24 @@ def begin(client, root_id, folder):
     return dict(plan_id=plan, state="scanning")
 
 
+def plans(client, before):
+    with store() as db:
+        rows = db.execute("""SELECT p.rowid AS cursor,p.id AS plan_id,p.state,p.version,p.created,r.label
+            FROM mcp_plans p JOIN mcp_roots r ON r.id=p.root
+            WHERE r.owner=? AND (?=0 OR p.rowid<?) ORDER BY p.rowid DESC LIMIT 51""",
+            (client["key"], before, before)).fetchall()
+        return dict(plans=[dict(r) for r in rows[:50]], next_cursor=rows[49]["cursor"] if len(rows) > 50 else None)
+
+
 def page(client, plan, after, limit):
     if not 1 <= limit <= 100 or after < 0:
         raise Review("每页仅支持 1 至 100 项")
     with store() as db:
         row = access(db, client, plan)
         result = {k: row[k] for k in ("state", "version", "skipped", "other", "errors")}
+        result["batches"] = [dict(b) for b in db.execute(
+            "SELECT id,state,scope FROM mcp_batches WHERE plan=? ORDER BY rowid DESC LIMIT 10", (plan,))
+            if b["scope"] in client["scopes"]]
         if row["state"] == "scanning":
             return result
         result["counts"] = dict(db.execute("SELECT status,count(*) FROM mcp_files WHERE plan=? GROUP BY status",
@@ -235,7 +277,15 @@ def page(client, plan, after, limit):
         result["items"] = [dict(file_id=r["id"], name=Path(r["path"]).name,
                                 parents=Path(r["path"]).parts[:-1][-2:], size=r["size"],
                                 status=r["status"], review=json.loads(r["evidence"] or "null")) for r in rows[:limit]]
-        result["next_cursor"] = rows[limit-1]["seq"] if len(rows) > limit else None
+        # 控制模型上下文，跨页始终使用最后实际返回的条目标识。
+        used = 0
+        for index, item in enumerate(result["items"]):
+            used += len(json.dumps(item, ensure_ascii=False).encode())
+            if index and used > 63000:
+                result["items"] = result["items"][:index]
+                break
+        count = len(result["items"])
+        result["next_cursor"] = rows[count-1]["seq"] if len(rows) > count else None
         return result
 
 
@@ -293,9 +343,16 @@ def extract(relative, item, rule):
     if item.kind != "MOVIE" and (season is None or not episodes or min(episodes) < 0
                                  or episodes != sorted(set(episodes))):
         raise Review("请提供明确季号及有序集号")
-    match = re.search(r"(?i)S(\d{1,4})[._ -]*E(\d+)", relative.stem)
-    if match and (int(match[1]) != item.season or not item.episodes or int(match[2]) != item.episodes[0]):
-        raise Review("文件名季集与提取结果冲突")
+    # 显式传给 V3 的覆盖值会取代解析结果，先独立核对原始坐标。
+    from app.media.recognition.episode_resolver import resolve_episode
+    raw = resolve_episode(relative.name, parent_title=relative.parent.name)
+    if raw.season_source in ("file", "parent") and raw.season != item.season:
+        raise Review("文件名或父目录季号与提取结果冲突")
+    numeric_movie = item.kind == "MOVIE" and relative.stem.isdecimal() and title == relative.stem
+    if raw.episodes and list(raw.episodes) != item.episodes and not numeric_movie:
+        raise Review("文件名集号或连集范围与提取结果冲突")
+    if raw.review_reason and not (raw.review_reason == "absolute_mapping_required" and rule and rule.season is not None):
+        raise Review("季集存在歧义，请明确映射规则")
     return title, season, episodes
 
 
@@ -336,6 +393,12 @@ def verify(source, relative, item, rule, execution=False):
     if meta.type.name != item.kind or str(meta.year) != str(item.year):
         raise Review("类型或作品年份不一致")
     if not movie:
+        season_year = next(((r.get("air_date") or "")[:4] for r in info.get("seasons") or []
+                            if r.get("season_number") == season), "")
+        from app.media.recognition.release_year import explicit_release_year
+        for year in re.findall(r"(?<!\d)((?:19|20)\d{2})(?!\d)", relative.stem):
+            if year not in (str(meta.year), season_year) and year not in title and explicit_release_year(int(year), [relative.stem]):
+                raise Review("文件中的年份与首播年及该季播出年均不一致")
         numbers = {ep.get("episode_number") for ep in media.get_tmdb_season_episodes(meta.tmdb_id, season)
                    if ep.get("season_number") == season}
         if (not set(episodes) <= numbers or meta.begin_season != season or meta.get_episode_list() != episodes):
@@ -380,9 +443,13 @@ def review(client, plan, items, rule):
             file = db.execute("SELECT * FROM mcp_files WHERE plan=? AND id=?", (plan, item.file_id)).fetchone()
             if not file or row["state"] != "scanned":
                 raise Review("文件无效或扫描尚未完整结束")
+            duplicate = db.execute("SELECT 1 FROM mcp_files WHERE plan=? AND stamp=? AND id!=? LIMIT 1",
+                                   (plan, file["stamp"], item.file_id)).fetchone()
         root = Path(row["path"])
         key = None
         try:
+            if duplicate:
+                raise Review("清单内有多个路径指向同一文件")
             source = checked(root / file["path"], root)
             if fingerprint(source) != file["stamp"] or time.time() - source.stat().st_mtime < 60:
                 raise Review("源文件发生变化或尚未稳定")
@@ -443,6 +510,11 @@ def register(server, current):
     async def organize_scan(root_id: str, folder: str = "") -> dict:
         """只读扫描授权根下的相对目录，创建持久清单。不写媒体。"""
         return await invoke(begin, root_id, folder)
+
+    @server.tool(annotations=readonly)
+    async def organize_plans(before: StrictInt = 0) -> dict:
+        """列出当前令牌的历史清单，按 next_cursor 继续，恢复任务时不重新扫描。"""
+        return await invoke(plans, before)
 
     @server.tool(annotations=readonly)
     async def organize_page(plan_id: str, after: StrictInt = 0, limit: StrictInt = 50) -> dict:

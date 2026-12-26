@@ -57,9 +57,10 @@ def manage():
             if action in ("enable", "disable"):
                 db.merge(McpService(id=1, origin=origin, enabled=int(action == "enable")))
                 audit(db, "启用服务" if action == "enable" else "停用服务", "成功")
-            elif action in ("approve_batch", "cancel_batch"):
-                mcp_batch.decide(data.get("id"), action == "approve_batch")
-                audit(db, "批准整理批次" if action == "approve_batch" else "取消整理批次", "成功")
+            elif action in ("approve_batch", "cancel_batch", "pause_batch"):
+                owner = mcp_batch.decide(data.get("id"), action)
+                verb = {"approve_batch": "批准", "cancel_batch": "取消", "pause_batch": "暂停"}[action]
+                audit(db, verb + "整理批次", "成功", owner)
             elif action == "grant_root":
                 key = data.get("owner")
                 token = db.get(McpToken, key) if isinstance(key, str) else None
