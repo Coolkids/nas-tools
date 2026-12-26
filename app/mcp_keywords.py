@@ -50,7 +50,7 @@ def sample_info(filename):
     groups = "|".join([*matcher.RELEASE_GROUPS["anime"], *([custom.replace(";", "|")] if custom else [])])
     trusted = bool(team and all(matcher.match(title=f"[{part}]", groups=groups) == part
                                 or "字幕" in part for part in team.split("@")))
-    season = re.search(r"(?i)(?<![a-z])S(\d{1,4})(?=E\d|\W|$)|第(\d{1,4})季", filename)
+    season = re.search(r"(?i)(?<![a-z])S(\d{1,4})(?=E(?:P)?\d|[\W_]|$)|第(\d{1,4})季", filename)
     return dict(team=team, team_verified=trusted, title=meta.get_name() if meta else None,
                 season=int(season[1] or season[2]) if season else None,
                 episode=bool(re.search(r"(?i)(?<![a-z])E(?:P)?\d+|第\d+[集话話]", filename)))
@@ -131,17 +131,19 @@ def make_word(spec, info, movie, season, sample, sample_hint):
     lang = fields["subtitle_language"]
     title = fields["title_part"]
     if "subtitle_language" not in spec.overrides and (not re.search(
-            r"(?i)简|繁|簡|中字|中英|双语|雙語|CH[ST]|GB|BIG5|ZH|ENG|JPN|字幕", lang)
+            r"(?i)简|繁|簡|中字|中英|双语|雙語|(?<![a-z0-9])(?:CH[ST]|GB|BIG5|ZH|ENG|JPN)+(?![a-z0-9])", lang)
             or re.search(r"配音|音轨|音軌|\d{3,4}p|AAC|DTS", lang, re.I)):
         raise Review("无法核实字幕语言，请用户指定")
     if "title_part" not in spec.overrides and (re.search(
-            r"(?i)\b(?:S\d{1,3}(?:E\d+)?|E(?:P)?\d+|\d{3,4}p|[hx]\.?26[45]|HEVC|AV1)\b| - \d+$|\.(mkv|mp4)$", title)
+            r"(?i)(?<![a-z0-9])(?:S\d{1,4}(?:E(?:P)?\d+)?|E(?:P)?\d+|\d{3,4}p|[hx]\.?26[45]|HEVC|AV1)(?![a-z0-9])| - \d+$|\.(mkv|mp4)$", title)
             or (lang and title.endswith(lang)) or (hint["team"] and title.startswith(hint["team"] + "]"))):
         raise Review("标题仍含发布标签或集号，请重新提取")
     field, aliases, translations = names(info, movie)
     candidates = [info.get(field), info.get("original_"+field)]
     candidates.extend(a.get("title") for a in aliases or [])
     candidates.extend((t.get("data") or {}).get(field) for t in translations or [])
+    if spec.title_part and spec.title_part not in filename:
+        raise Review("请提供样本中的标题原文，用户指定的标题放入 overrides")
     sample_name = spec.title_part or hint["title"]
     if not sample_name or normalized(sample_name) not in {normalized(n) for n in candidates if n}:
         raise Review("样本标题无法与 TMDB 作品对应，请核实原文片段或使用完整指定模式")

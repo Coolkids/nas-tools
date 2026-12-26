@@ -3,7 +3,7 @@ import re
 import secrets
 import time
 from flask import Blueprint, request, session
-from app.mcp_access import SCOPES, audit, issue, public, transaction, validate_scopes
+from app.mcp_access import SCOPES, TOOL_SCOPES, audit, issue, public, transaction, validate_scopes
 from app.db.models import McpService, McpToken, McpAudit
 from web.browser_security import BrowserAPIError, session_route
 
@@ -40,7 +40,7 @@ def manage():
             logs = db.query(McpAudit).order_by(McpAudit.id.desc()).limit(50)
             return dict(enabled=bool(service and service.enabled), running=running(),
                         origin=service.origin if service else origin, current=origin,
-                        csrf=csrf, scopes=SCOPES, tokens=[public(t) for t in tokens],
+                        csrf=csrf, scopes=SCOPES, tools=TOOL_SCOPES, tokens=[public(t) for t in tokens],
                         logs=[dict(id=e.request_id, token=e.token_id, action=e.action,
                                    result=e.result, time=e.created) for e in logs])
     if not session.get("mcp_csrf") or not secrets.compare_digest(
@@ -66,7 +66,7 @@ def manage():
                 if not isinstance(key, str):
                     raise ValueError("令牌编号无效")
                 token = db.get(McpToken, key, with_for_update=True)
-                if not token or token.revoked or token.expires <= now:
+                if not token or token.owner != "0" or token.revoked or token.expires <= now:
                     raise ValueError("该令牌已失效")
                 scopes = token.scopes.split(",")
                 if action == "restrict":

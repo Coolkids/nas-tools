@@ -13,6 +13,14 @@ from app.db.models import McpService, McpToken, McpAudit
 SCOPES = {"status:read": "查看服务状态", "subscriptions:read": "查询作品及订阅、预览搜索词",
           "subscriptions:add": "添加电影和剧集订阅"}
 
+TOOL_SCOPES = {
+    "service_status": "status:read",
+    "subscription_stale": "subscriptions:read",
+    "media_search": "subscriptions:read",
+    "subscription_preview": "subscriptions:read",
+    "subscription_add": "subscriptions:add",
+}
+
 
 @contextmanager
 def transaction():
@@ -61,14 +69,24 @@ def issue(session, name, scopes, expires):
 
 def authorize(origin, credential):
     with transaction() as session:
-        service = session.get(McpService, 1)
-        if not service or not service.enabled:
-            return 404, None, ()
-        if service.origin != origin:
-            return 403, None, ()
-        match = re.fullmatch(r"Bearer (nt_([a-f0-9]{20})\.[a-zA-Z0-9_-]{43})", credential)
-        token = session.get(McpToken, match[2]) if match else None
-        if not token or token.owner != "0" or token.revoked or token.expires <= time.time() or not hmac.compare_digest(
-                token.digest, hashlib.sha256(match[1].encode()).hexdigest()):
-            return 401, None, ()
-        return 200, token.id, token.scopes.split(",")
+        return authorize_in_session(session, origin, credential)
+
+
+def authorize_in_session(session, origin, credential, lock=False):
+    """写入时在同一事务内复核服务、令牌及权限，避免嵌套事务。"""
+    service = session.get(McpService, 1)
+    if not service or not service.enabled:
+        return 404, None, ()
+    if service.origin != origin:
+        return 403, None, ()
+    match = re.fullmatch(r"Bearer (nt_([a-f0-9]{20})\.[a-zA-Z0-9_-]{43})", credential)
+    token = session.get(McpToken, match[2], with_for_update=lock) if match else None
+    if not token or token.owner != "0" or token.revoked or token.expires <= time.time() or not hmac.compare_digest(
+            token.digest, hashlib.sha256(match[1].encode()).hexdigest()):
+        return 401, None, ()
+    scopes = (token.scopes or "").split(",")
+    try:
+        validate_scopes(scopes)
+    except ValueError:
+        return 403, None, ()
+    return 200, token.id, scopes

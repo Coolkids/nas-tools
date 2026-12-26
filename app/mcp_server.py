@@ -1,4 +1,4 @@
-"""容器内回环监听的MCP 服务和订阅观测工作线程。"""
+"""容器内回环监听的 MCP 服务和订阅观测工作线程。"""
 import asyncio
 import logging
 import threading
@@ -8,7 +8,7 @@ from collections import deque
 from contextvars import ContextVar
 from typing import Literal
 
-from app.mcp_access import audit, authorize, transaction
+from app.mcp_access import TOOL_SCOPES, audit, authorize, transaction
 from app.db.models import McpToken
 
 logger = logging.getLogger(__name__)
@@ -17,13 +17,6 @@ _stop = threading.Event()
 _wake = threading.Event()
 _force = threading.Event()
 _client = ContextVar("mcp_client")
-_permissions = {
-    "service_status": "status:read",
-    "subscription_stale": "subscriptions:read",
-    "media_search": "subscriptions:read",
-    "subscription_preview": "subscriptions:read",
-    "subscription_add": "subscriptions:add",
-}
 
 
 def running():
@@ -57,41 +50,55 @@ def _log(key, action, result, request_id):
 
 
 def application():
-    from mcp.server.fastmcp import FastMCP
+    from mcp.server import MCPServer, CacheHint
     from mcp.server.transport_security import TransportSecuritySettings
-    from mcp.types import ToolAnnotations
+    from mcp_types import ToolAnnotations, CallToolResult, TextContent
     from starlette.datastructures import Headers
     from starlette.responses import Response
     from app.subscription_watch import report
 
-    class NasServer(FastMCP):
+    async def permitted():
+        client = _client.get()
+        status, key, scopes = await asyncio.to_thread(authorize, client["origin"], client["credential"])
+        if status != 200 or key != client["key"]:
+            client["result"] = "拒绝"
+            return ()
+        # 请求进入后如果权限发生变化，本次只保留两次鉴权共有的范围。
+        client["scopes"] = [scope for scope in scopes if scope in client["scopes"]]
+        return client["scopes"]
+
+    class NasServer(MCPServer):
         async def list_tools(self):
-            scopes = _client.get()["scopes"]
-            return [tool for tool in await super().list_tools() if _permissions.get(tool.name) in scopes]
+            _client.get()["action"] = "tools/list"
+            scopes = await permitted()
+            return [tool for tool in await super().list_tools() if TOOL_SCOPES.get(tool.name) in scopes]
 
-        async def call_tool(self, name, arguments):
+        async def call_tool(self, name, arguments, context=None):
             client = _client.get()
-            client["action"] = name if name in _permissions else "未知工具"
-            status, key, scopes = await asyncio.to_thread(authorize, client["origin"], client["credential"])
-            if status != 200 or key != client["key"] or _permissions.get(name) not in scopes:
-                client["result"] = "拒绝"
-                raise ValueError("当前令牌无此权限")
-            tool = self._tool_manager.get_tool(name)
-            if not tool or set(arguments or {}) - tool.parameters.get("properties", {}).keys():
-                client["result"] = "拒绝"
-                raise ValueError("存在不支持的参数")
-            client["scopes"] = scopes
-            try:
-                return await super().call_tool(name, arguments)
-            except Exception:
-                client["result"] = "失败"
-                raise ValueError("请检查工具参数或稍后重试") from None
+            client["action"] = name if name in TOOL_SCOPES else "未知工具"
 
-    # 动态站点白名单在进入 SDK 前严格校验。
-    server = NasServer("NAS-Tools", stateless_http=True, json_response=True,
-                        max_request_body_size=65536,
-                        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
-    readonly = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
+            def reject(message, result="拒绝"):
+                client["result"] = result
+                return CallToolResult(is_error=True, content=[TextContent(type="text", text=message)])
+
+            # 客户端可绕过工具列表直接调用，因此执行前独立鉴权。
+            scopes = await permitted()
+            if TOOL_SCOPES.get(name) not in scopes:
+                return reject("当前令牌没有此工具的权限")
+            tool = next((t for t in await super().list_tools() if t.name == name), None)
+            if not tool or set(arguments or {}) - tool.input_schema.get("properties", {}).keys():
+                return reject("存在不支持的参数")
+            try:
+                result = await super().call_tool(name, arguments, context=context)
+            except Exception:
+                return reject("请检查工具参数或稍后重试", "失败")
+            if isinstance(result, CallToolResult) and result.is_error:
+                client["result"] = "失败"
+            return result
+
+    server = NasServer("NAS-Tools", subscriptions=False,
+                       cache_hints={"tools/list": CacheHint(scope="private", ttl_ms=0)})
+    readonly = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
 
     @server.tool(annotations=readonly)
     async def service_status() -> dict:
@@ -120,7 +127,12 @@ def application():
 
     from app.mcp_subscriptions import register
     register(server, _client)
-    sdk = server.streamable_http_app()
+    # 网关按管理页绑定的站点动态校验 Host 和 Origin，传输层继续限制请求体。
+    sdk = server.streamable_http_app(
+        streamable_http_path="/mcp", stateless_http=True, json_response=True,
+        max_request_body_size=65536,
+        transport_security=TransportSecuritySettings(validate_host=False, validate_origin=False),
+    )
     recent, active = {}, {}
     attempts = deque()
 
@@ -134,6 +146,7 @@ def application():
             return await Response(status_code=404)(scope, receive, send)
         if (len(headers.getlist("authorization")) > 1 or len(headers.getlist("host")) != 1
                 or len(headers.getlist("x-forwarded-proto")) != 1
+                or len(headers.getlist("origin")) > 1
                 or any(value != origin for value in headers.getlist("origin"))):
             return await Response(status_code=403)(scope, receive, send)
         now = time.monotonic()
