@@ -41,6 +41,3 @@ TmdbTrendingCache = PersistentCache('TmdbTrendingCache', ttl=43200, timer=time.t
 
 # T11: TMDB季详情缓存 3600s (1小时)
 TmdbSeasonDetailCache = PersistentCache('TmdbSeasonDetailCache', ttl=3600, timer=time.time, default=None)
-
-# 字幕搜索结果缓存 3600s (替代opensubtitles.py __parse_opensubtitles_results的lru_cache)
-SubtitleCache = PersistentCache('SubtitleCache', ttl=3600, timer=time.time, default=None)

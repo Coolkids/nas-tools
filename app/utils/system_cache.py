@@ -19,7 +19,7 @@ LABELS = {
     "TmdbHotMoviesCache": "TMDB 热门电影", "TmdbHotTvsCache": "TMDB 热门电视剧",
     "TmdbNewMoviesCache": "TMDB 最新电影", "TmdbNewTvsCache": "TMDB 最新电视剧",
     "TmdbUpcomingMoviesCache": "TMDB 即将上映", "TmdbTrendingCache": "TMDB 趋势",
-    "TmdbSeasonDetailCache": "TMDB 季详情", "SubtitleCache": "字幕搜索",
+    "TmdbSeasonDetailCache": "TMDB 季详情",
     "bangumi": "Bangumi 番剧", "douban_api": "豆瓣 API",
     "douban_detail": "豆瓣详情", "douban_user": "豆瓣用户信息",
     "fanart": "Fanart 图片", "web_request": "图片与网页请求",

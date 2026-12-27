@@ -17,12 +17,10 @@ from time import sleep
 import log
 from app.conf import ModuleConf
 from app.helper import DbHelper, ProgressHelper
-from app.helper import ThreadHelper
 from app.media import Media, Category, Scraper
 from app.media.meta import MetaInfo
 from app.mediaserver import MediaServer
 from app.message import Message
-from app.subtitle import Subtitle
 from app.utils import EpisodeFormat, PathUtils, StringUtils, SystemUtils, ExceptionUtils
 from app.utils.types import MediaType, SyncType, RmtMode
 from config import RMT_SUBEXT, RMT_MEDIAEXT, RMT_FAVTYPE, RMT_MIN_FILESIZE, DEFAULT_MOVIE_FORMAT, \
@@ -37,7 +35,6 @@ class FileTransfer:
     category = None
     mediaserver = None
     scraper = None
-    threadhelper = None
     dbhelper = None
     progress = None
 
@@ -69,7 +66,6 @@ class FileTransfer:
         self.category = Category()
         self.mediaserver = MediaServer()
         self.scraper = Scraper()
-        self.threadhelper = ThreadHelper()
         self.dbhelper = DbHelper()
         self.progress = ProgressHelper()
         self.init_config()
@@ -752,8 +748,6 @@ class FileTransfer:
         message_medias = {}
         # 需要刷新媒体库的清单
         refresh_library_items = []
-        # 需要下载字段的清单
-        download_subtitle_items = []
         # 仅文件管理中指定 TMDB ID 的手动目录任务使用附带文件规则
         task = active_task.get()
         attachment_dir = None
@@ -991,20 +985,6 @@ class FileTransfer:
                 media.set_tmdb_info(self.media.get_tmdb_info(mtype=media.type,
                                                              tmdbid=media.tmdb_id,
                                                              append_to_response="all"))
-                # 下载字幕条目
-                subtitle_item = {"type": media.type,
-                                 "file": ret_file_path,
-                                 "file_ext": os.path.splitext(file_item)[-1],
-                                 "name": media.en_name if media.en_name else media.cn_name,
-                                 "title": media.title,
-                                 "year": media.year,
-                                 "season": media.begin_season,
-                                 "episode": media.begin_episode,
-                                 "bluray": True if bluray_disk_dir else False,
-                                 "imdbid": media.imdb_id}
-                # 登记字幕下载
-                if subtitle_item not in download_subtitle_items:
-                    download_subtitle_items.append(subtitle_item)
                 # 转移历史记录
                 self.dbhelper.insert_transfer_history(
                     in_from=in_from,
@@ -1074,9 +1054,6 @@ class FileTransfer:
         # 刷新媒体库
         if refresh_library_items and self._refresh_mediaserver:
             self.mediaserver.refresh_library_by_items(refresh_library_items)
-        # 启新进程下载字幕
-        if download_subtitle_items:
-            self.threadhelper.start_thread(Subtitle().download_subtitle, (download_subtitle_items,))
         # 总结
         log.info("【Rmt】%s 处理完成，总数：%s，失败：%s" % (in_path, total_count, failed_count))
         if alert_count > 0:

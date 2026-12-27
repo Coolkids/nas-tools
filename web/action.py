@@ -42,7 +42,6 @@ from app.network import NetworkTest
 from app.rsschecker import RssChecker
 from app.scheduler import Scheduler, restart_scheduler
 from app.subscribe import Subscribe
-from app.subtitle import Subtitle
 from app.sync import Sync
 from app.torrentremover import TorrentRemover
 from app.speedlimiter import SpeedLimiter
@@ -226,7 +225,6 @@ class WebAction:
             "restore_transfer_history": self.__restore_transfer_history,
             "rename_file": self.__rename_file,
             "delete_files": self.__delete_files,
-            "download_subtitle": self.__download_subtitle,
             "get_download_setting": self.__get_download_setting,
             "update_download_setting": self.__update_download_setting,
             "delete_download_setting": self.__delete_download_setting,
@@ -4618,35 +4616,6 @@ class WebAction:
             ok, message = self.delete_media_file(os.path.dirname(path), os.path.basename(path))
             results.append({"path": path, "ok": ok, "message": message})
         return self._deletion_result(results)
-
-    @staticmethod
-    def __download_subtitle(data):
-        """
-        从配置的字幕服务下载单个文件的字幕
-        """
-        path = data.get("path")
-        name = data.get("name")
-        media = Media().get_media_info(title=name)
-        if not media or not media.tmdb_info:
-            return {"code": -1, "msg": f"{name} 无法从TMDB查询到媒体信息"}
-        if not media.imdb_id:
-            media.set_tmdb_info(Media().get_tmdb_info(mtype=media.type,
-                                                      tmdbid=media.tmdb_id))
-        subtitle_item = [{"type": media.type,
-                          "file": os.path.splitext(path)[0],
-                          "file_ext": os.path.splitext(name)[-1],
-                          "name": media.en_name if media.en_name else media.cn_name,
-                          "title": media.title,
-                          "year": media.year,
-                          "season": media.begin_season,
-                          "episode": media.begin_episode,
-                          "bluray": False,
-                          "imdbid": media.imdb_id}]
-        success, retmsg = Subtitle().download_subtitle(items=subtitle_item)
-        if success:
-            return {"code": 0, "msg": retmsg}
-        else:
-            return {"code": -1, "msg": retmsg}
 
     @staticmethod
     def __get_download_setting(data):

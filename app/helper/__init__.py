@@ -8,7 +8,6 @@ from .db_helper import DbHelper
 from .dict_helper import DictHelper
 from .display_helper import DisplayHelper
 from .ocr_helper import OcrHelper
-from .opensubtitles import OpenSubtitles
 from .words_helper import WordsHelper
 from .submodule_helper import SubmoduleHelper
 from .ffmpeg_helper import FfmpegHelper

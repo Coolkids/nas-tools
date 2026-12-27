@@ -36,7 +36,7 @@ CACHE_NAMESPACE_REGISTRY = (
     "tmdb_supply", "TmdbWebSearchCache", "TorznabCache", "WebSearchCache",
     "WebMediaInfoCache", "TmdbEnTitleCache", "TmdbHotMoviesCache", "TmdbHotTvsCache",
     "TmdbNewMoviesCache", "TmdbNewTvsCache", "TmdbUpcomingMoviesCache", "TmdbTrendingCache",
-    "TmdbSeasonDetailCache", "SubtitleCache", "tmdb_metadata", "bangumi", "douban_api",
+    "TmdbSeasonDetailCache", "tmdb_metadata", "bangumi", "douban_api",
     "douban_detail", "douban_user", "fanart", "web_request", "wallpaper", "tmdb_request",
     "recognition_tmdb", "recognition_decision", "recognition_parse",
 ) + V3_NAMESPACES

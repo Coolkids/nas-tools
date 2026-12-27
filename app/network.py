@@ -26,7 +26,6 @@ _TARGETS = (
     _Target("webservice.fanart.tv", FANART_MOVIE_API_URL % "550", True, "tmdb_id"),
     _Target("api.telegram.org", "https://api.telegram.org", True),
     _Target("qyapi.weixin.qq.com", "https://qyapi.weixin.qq.com/cgi-bin/gettoken"),
-    _Target("www.opensubtitles.org", "https://www.opensubtitles.org"),
 )
 
 
