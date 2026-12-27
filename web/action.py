@@ -1199,7 +1199,10 @@ class WebAction:
                 value = StringUtils.to_bool(value, False)
             elif key in boolean_fields:
                 value = StringUtils.to_bool(value, False)
-            if key in numeric_fields:
+            if key in ("pt.search_rss_interval", "media.mediasync_interval") and (
+                    value is None or isinstance(value, str) and not value.strip()):
+                value = ""
+            elif key in numeric_fields:
                 try:
                     value = numeric_fields[key](value)
                 except (TypeError, ValueError):
@@ -1288,6 +1291,7 @@ class WebAction:
                 return {"code": 1, "msg": "保存配置失败，旧配置保持不变"}
             if any(key in data for key in (
                     "pt.search_rss_interval",
+                    "media.mediasync_interval",
                     "recognition.records.cleanup.enabled",
                     "recognition.records.cleanup.interval_hours",
                     "recognition.records.cleanup.retention_days",
