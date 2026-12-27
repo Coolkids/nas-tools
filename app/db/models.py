@@ -4,8 +4,7 @@ import hashlib
 import json
 
 from sqlalchemy import BigInteger, Column, Float, ForeignKey, Index, Integer, LargeBinary, String, Table, Text, event, text
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import deferred
+from sqlalchemy.orm import declarative_base, deferred
 from sqlalchemy.dialects.mysql import LONGBLOB, LONGTEXT
 
 MEDIA_SYNC_LEGACY_GENERATION = "legacy"
