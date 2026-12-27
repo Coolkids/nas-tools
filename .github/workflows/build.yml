@@ -7,6 +7,7 @@ on:
       - main
     paths:
       - version.py
+      - .dockerignore
       - docker/Dockerfile
       - docker/nginx.conf
       - docker/supervisord.conf
@@ -32,6 +33,12 @@ jobs:
           app_version=$(cat version.py |sed -ne "s/APP_VERSION\s=\s'v\(.*\)'/\1/gp")
           echo "app_version=$app_version" >> $GITHUB_ENV
 
+      - name: Resolve frontend revision
+        id: frontend
+        run: |
+          revision=$(git ls-remote --exit-code https://github.com/Coolkids/nas-tools-web.git refs/heads/main)
+          echo "sha=${revision%%[[:space:]]*}" >> "$GITHUB_OUTPUT"
+
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
 
@@ -49,6 +56,10 @@ jobs:
         with:
           context: .
           file: docker/Dockerfile
+          build-args: |
+            REPO_URL=${{ github.server_url }}/${{ github.repository }}.git
+            BACKEND_REF=${{ github.sha }}
+            FRONTEND_REF=${{ steps.frontend.outputs.sha }}
           platforms: |
             linux/amd64
             linux/arm64

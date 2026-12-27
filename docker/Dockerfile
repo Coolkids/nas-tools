@@ -6,9 +6,12 @@ FROM node:26-slim AS frontend-builder
 RUN apt-get update && apt-get install -y git && rm -rf /var/lib/apt/lists/*
 
 ARG FRONTEND_REPO=https://github.com/Coolkids/nas-tools-web.git
-RUN git clone --depth=1 ${FRONTEND_REPO} /frontend \
+ARG FRONTEND_REF=main
+RUN git init /frontend \
     && cd /frontend \
-    && npm install \
+    && git fetch --depth=1 "$FRONTEND_REPO" "$FRONTEND_REF" \
+    && git checkout --detach FETCH_HEAD \
+    && npm ci \
     && npm run build
 
 # ============================================================
@@ -22,7 +25,7 @@ ARG TARGETPLATFORM
 ARG REPO_URL=https://github.com/Coolkids/nas-tools.git
 ARG RUSTFS_CLI_VERSION=0.1.37
 
-# 系统运行时依赖 + 编译工具（部分包在 Python 3.14 下可能无预编译 wheel）
+# 系统运行时依赖 + 编译工具（部分包在 Python 3.15 下可能无预编译 wheel）
 RUN apt-get update && apt-get install -y \
     build-essential \
     libssl-dev \
@@ -83,7 +86,8 @@ RUN groupadd -r nastool && useradd -r -g nastool -d /app -s /usr/sbin/nologin na
 
 # nginx 配置
 COPY docker/nginx.conf /etc/nginx/conf.d/default.conf
-RUN sed -i 's/^user /# user /; s|pid /run/nginx.pid|pid /tmp/nginx.pid|' /etc/nginx/nginx.conf
+RUN rm -f /etc/nginx/sites-enabled/default \
+    && sed -i 's/^user /# user /; s|pid /run/nginx.pid|pid /tmp/nginx.pid|' /etc/nginx/nginx.conf
 
 # supervisor 配置
 RUN mkdir -p /var/run/supervisor
@@ -93,10 +97,14 @@ COPY docker/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 RUN mkdir -p /etc/logrotate.d
 COPY docker/nastool /etc/logrotate.d/nastool
 
-# 克隆后端代码并安装依赖（使用 uv 加速）
-RUN git clone -b main ${REPO_URL} /app/nas-tools --depth=1 --recurse-submodule \
+ARG BACKEND_REF=main
+# 发布时取触发构建的提交，避免构建期间主分支更新导致版本不一致。
+RUN git init /app/nas-tools \
     && cd /app/nas-tools \
-    && uv lock \
+    && git remote add origin "$REPO_URL" \
+    && git fetch --depth=1 origin "$BACKEND_REF" \
+    && git checkout --detach FETCH_HEAD \
+    && git submodule update --init --recursive \
     && uv sync --locked --no-dev --inexact \
     && rm -rf /tmp/* /root/.cache
 

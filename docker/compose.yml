@@ -2,10 +2,12 @@ services:
   nas-tools:
     image: coolkid903/nas-tools:latest
     ports:
-      - 3010:3010
+      # 网页、API 和 MCP 共用此端口。仅供本机反代时可改为 127.0.0.1:3010:3010。
+      - "3010:3010"
     volumes:
       - ./config:/config
-      - /你的媒体目录:/你想设置的容器内能见到的目录
+      # 将下载目录与媒体库的共同父目录一次挂载，按实际路径修改。
+      - /你的媒体目录:/data
     user: "1000:1000"
     environment:
       - UMASK=000

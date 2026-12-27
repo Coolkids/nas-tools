@@ -1,0 +1,8 @@
+# 源码由镜像构建阶段按提交获取，本地配置、数据库和密钥不发送到构建器。
+**
+!docker/
+docker/**
+!docker/Dockerfile
+!docker/nginx.conf
+!docker/supervisord.conf
+!docker/nastool
