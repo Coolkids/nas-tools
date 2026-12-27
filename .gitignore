@@ -18,6 +18,9 @@ venv
 out/
 gen/
 .DS_Store
+# 本地运行配置和备份可能包含密钥，只提交默认模板。
+config.yaml
+config.yaml.*
 config/tmdb.dat
 /config/system.sqlite3*
 /config/transfer-tasks.sqlite3*

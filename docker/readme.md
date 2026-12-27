@@ -14,6 +14,8 @@
 
 持久挂载整个 `/config`。默认 SQLite 部署中的服务配置、令牌记录及整理审批数据依赖此目录，包括 `db/nastools.db` 和 `transfer-tasks.sqlite3`。
 
+首次启动时，若挂载目录中没有 `config.yaml`，NAS-Tools 会从镜像内的 `config/config.example.yaml` 创建 `/config/config.yaml`。重启和升级不会覆盖已有配置。请勿将模板直接挂载为运行配置。
+
 **docker cli**
 
 ```

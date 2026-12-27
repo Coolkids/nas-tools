@@ -54,6 +54,8 @@ export NASTOOL_CONFIG="/xxx/config/config.yaml"
 nohup uv run python run.py &
 ```
 
+仓库只提供 [默认配置模板](config/config.example.yaml)。启动时若 `NASTOOL_CONFIG` 指向的文件不存在，程序会复制模板生成配置。已有文件会保留。请将密码和 API 密钥写入本地 `config.yaml`，不要写入模板。
+
 缓存选择“内存 + 本地持久化”时，缓存数据库固定保存在配置目录的 `cache/system.sqlite3`；业务数据库使用配置目录下的 `db/nastools.db`。部署时应将整个配置目录持久挂载，缓存与业务数据库文件不会随应用备份接口打包。更改缓存保存方式请在“设置 → 缓存”执行目标检查和迁移，迁移校验完成后应用会保存配置并重启。数据库检查、迁移、完整备份和恢复流程见[数据库与存储维护说明](docs/database-storage.md)。
 
 ## 配置

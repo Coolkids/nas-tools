@@ -112,10 +112,19 @@ class Config(object):
                 print("【Config】NASTOOL_CONFIG 环境变量未设置，程序无法工作，正在退出...")
                 quit()
             if not os.path.exists(self._config_path):
-                cfg_tp_path = os.path.join(self.get_inner_config_path(), "config.yaml")
-                cfg_tp_path = cfg_tp_path.replace("\\", "/")
-                shutil.copy(cfg_tp_path, self._config_path)
-                print("【Config】config.yaml 配置文件不存在，已将配置文件模板复制到配置目录...")
+                template = os.path.join(self.get_inner_config_path(), "config.example.yaml")
+                os.makedirs(os.path.dirname(os.path.abspath(self._config_path)), exist_ok=True)
+                # 独占创建，避免覆盖已有配置。容器即使使用 UMASK=000 也只允许所有者读写。
+                def open_private(path, flags):
+                    return os.open(path, flags, 0o600)
+
+                try:
+                    with open(template, "rb") as src, open(self._config_path, "xb", opener=open_private) as dst:
+                        shutil.copyfileobj(src, dst)
+                except FileExistsError:
+                    pass
+                else:
+                    print("【Config】已从 config.example.yaml 创建初始配置")
             with open(self._config_path, mode='r', encoding='utf-8') as cf:
                 try:
                     # 读取配置

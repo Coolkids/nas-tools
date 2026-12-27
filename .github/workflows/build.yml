@@ -7,6 +7,7 @@ on:
       - main
     paths:
       - version.py
+      - config/config.example.yaml
       - .dockerignore
       - docker/Dockerfile
       - docker/nginx.conf
