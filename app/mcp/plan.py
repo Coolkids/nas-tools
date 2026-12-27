@@ -63,7 +63,7 @@ def recover():
                 checked(target)
                 # 系统改名保留文件实体和修改时间，元数据变化时间会更新。
                 if source.exists() and fingerprint(source) == action["stamp"] and not os.path.lexists(target):
-                    status, message = "queued", "原件未变，需重新批准"
+                    status, message = "queued", "原件未变，已暂停"
                 elif (action["mode"] in ("MOVE", "QUARANTINE", "RESTORE") and not os.path.lexists(source)
                       and target.is_file() and fingerprint(target).rsplit(":", 1)[0] == action["stamp"].rsplit(":", 1)[0]):
                     status, message, after = "done", "已核实系统移动，历史记录需核对", fingerprint(target)
@@ -79,7 +79,7 @@ def recover():
             WHEN EXISTS(SELECT 1 FROM mcp_actions WHERE batch=mcp_batches.id AND state IN ('failed','uncertain'))
                 THEN 'stopped'
             WHEN EXISTS(SELECT 1 FROM mcp_actions WHERE batch=mcp_batches.id AND state='queued') THEN 'paused'
-            ELSE 'done' END WHERE state IN ('running','pausing','cancelling','approved')""")
+            ELSE 'done' END WHERE state IN ('running','pausing','cancelling') OR (state='approved' AND approved IS NOT NULL)""")
 
 
 def libraries():
@@ -95,7 +95,7 @@ def checked(path, base=None):
     if any(unicodedata.category(c) in ("Cc", "Cf", "Cs") for c in str(path)):
         raise Review("路径含不可见控制字符，需人工核对")
     if not path.is_absolute() or path.anchor != "/" or ".." in path.parts or path == Path("/"):
-        raise Review("请指定容器内的绝对目录，禁止根目录和上跳")
+        raise Review("请指定程序可访问的绝对目录，禁止根目录和上跳")
     if base and not path.is_relative_to(base):
         raise Review("路径超出授权范围")
     current = Path("/")
@@ -122,17 +122,41 @@ def root_identity(path):
     return f"{s.st_dev}:{s.st_ino}"
 
 
-def grant(owner, label, path):
-    if not isinstance(label, str) or not 1 <= len(label.strip()) <= 60 or not isinstance(path, str):
-        raise Review("请填写目录名称和容器路径")
-    try:
-        folder = Path(path)
-        identity = root_identity(folder)
-        with store(True) as db:
-            db.execute("INSERT INTO mcp_roots VALUES(?,?,?,?,?)",
-                       (uuid4().hex, owner, label.strip(), str(folder), identity))
-    except (OSError, sqlite3.IntegrityError):
-        raise Review("目录不可访问或已授权")
+def grant_paths(owner, paths, writable):
+    if not isinstance(paths, list) or not paths:
+        raise Review("请至少填写一个整理来源目录")
+    with store(True) as db:
+        for path in paths:
+            if not isinstance(path, str) or not path.strip():
+                raise Review("请填写有效的绝对路径")
+            folder = Path(path.strip())
+            try:
+                identity = root_identity(folder)
+                if not os.access(folder, os.R_OK | os.X_OK | (os.W_OK if writable else 0)):
+                    raise Review(f"程序对目录缺少所需的访问权限：{folder}")
+                db.execute("INSERT INTO mcp_roots VALUES(?,?,?,?,?)",
+                           (uuid4().hex, owner, str(folder), str(folder), identity))
+            except (OSError, sqlite3.IntegrityError):
+                raise Review(f"目录不可访问或重复：{folder}")
+
+
+def check_writable(owner):
+    with store() as db:
+        for row in db.execute("SELECT path,identity FROM mcp_roots WHERE owner=?", (owner,)):
+            path = Path(row["path"])
+            try:
+                if root_identity(path) == row["identity"] and os.access(path, os.R_OK | os.W_OK | os.X_OK):
+                    continue
+            except OSError:
+                pass
+            raise Review(f"目录已变化或不可读写：{path}")
+
+
+def copy_roots(owner, new_owner):
+    # 保留原目录身份，避免轮换时授权被替换的目录。
+    with store(True) as db:
+        db.execute("""INSERT INTO mcp_roots SELECT lower(hex(randomblob(16))),?,label,path,identity
+                      FROM mcp_roots WHERE owner=?""", (new_owner, owner))
 
 
 def roots(owner=None):

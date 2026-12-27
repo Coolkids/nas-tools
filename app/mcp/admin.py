@@ -3,11 +3,17 @@ import re
 import secrets
 import time
 from flask import Blueprint, request, session
-from app.mcp.access import SCOPES, TOOL_SCOPES, audit, issue, public, transaction, validate_scopes
+from app.mcp.access import SCOPES, TOOL_SCOPES, active, audit, issue, public, transaction, validate_scopes
 from app.db.models import McpService, McpToken, McpAudit
 from web.browser_security import BrowserAPIError, session_route
 
 routes = Blueprint("mcp_admin", __name__)
+
+
+def expiration(days, now):
+    if type(days) is not int or not 0 <= days <= 365:
+        raise ValueError("有效期为 1 至 365 天或长期（0）")
+    return now + days * 86400 if days else 0
 
 
 @routes.after_request
@@ -64,45 +70,63 @@ def manage():
             elif action == "grant_root":
                 key = data.get("owner")
                 token = db.get(McpToken, key) if isinstance(key, str) else None
-                if (not token or token.owner != "0" or token.revoked or token.expires <= now
+                if (not active(token)
                         or "organize:preview" not in token.scopes.split(",")):
                     raise ValueError("请选择有整理预览权限的有效令牌")
-                mcp_plan.grant(key, data.get("label"), data.get("path"))
+                mcp_plan.grant_paths(key, [data.get("path")], "organize:write" in token.scopes.split(","))
                 audit(db, "授权整理来源", "成功", key)
             elif action == "revoke_root":
                 with mcp_plan.store(True) as plans:
                     plans.execute("DELETE FROM mcp_roots WHERE id=?", (data.get("id"),))
                 audit(db, "取消目录授权", "成功")
             elif action == "create":
-                days = data.get("days", 30)
-                if type(days) is not int or not 1 <= days <= 365:
-                    raise ValueError("有效期限定为 1 至 365 天")
-                return {"secret": issue(db, data.get("name"), data.get("scopes"), now + days*86400)}
-            elif action in ("rotate", "revoke", "restrict"):
+                scopes = data.get("scopes")
+                expires = expiration(data.get("days", 30), now)
+                key, secret = issue(db, data.get("name"), scopes, expires)
+                if "organize:preview" in scopes:
+                    mcp_plan.grant_paths(key, data.get("paths"), "organize:write" in scopes)
+                return {"secret": secret}
+            elif action in ("rotate", "revoke", "restrict", "update"):
                 key = data.get("id")
                 if not isinstance(key, str):
                     raise ValueError("令牌编号无效")
                 token = db.get(McpToken, key, with_for_update=True)
-                if not token or token.owner != "0" or token.revoked or token.expires <= now:
+                if not token or token.owner != "0" or token.revoked:
+                    raise ValueError("该令牌已撤销或不存在")
+                if not active(token) and action != "revoke" and not (action == "update" and "days" in data):
                     raise ValueError("该令牌已失效")
                 scopes = token.scopes.split(",")
-                if action == "restrict":
-                    new = data.get("scopes")
+                if action in ("update", "restrict"):
+                    new = data.get("scopes", scopes)
                     validate_scopes(new)
-                    if not all(s in scopes for s in new):
-                        raise ValueError("只能收窄权限，至少保留一项")
-                    changed = db.query(McpToken).filter_by(id=key, revoked=None, scopes=token.scopes).update(
-                        {"scopes": ",".join(sorted(set(new)))})
+                    if action == "restrict" and not set(new).issubset(scopes):
+                        raise ValueError("旧版接口只能收窄权限")
+                    expires = token.expires
+                    if action == "update" and "days" in data:
+                        expires = expiration(data["days"], now)
+                    changed = db.query(McpToken).filter_by(
+                        id=key, revoked=None, scopes=token.scopes, expires=token.expires
+                    ).update({"scopes": ",".join(sorted(set(new))), "expires": expires})
                     if not changed:
-                        raise ValueError("权限已变化，请刷新页面")
-                    audit(db, "收窄权限", "成功", key)
+                        raise ValueError("令牌已变化，请刷新页面")
+                    if "organize:preview" in new:
+                        roots = mcp_plan.roots(key)
+                        writable = "organize:write" in new
+                        if not roots and ("organize:preview" not in scopes or data.get("paths") or writable):
+                            mcp_plan.grant_paths(key, data.get("paths"), writable)
+                        elif roots and writable and "organize:write" not in scopes:
+                            mcp_plan.check_writable(key)
+                    audit(db, "修改令牌", "成功", key)
                 else:
                     changed = db.query(McpToken).filter_by(id=key, revoked=None, scopes=token.scopes).update({"revoked": now})
                     if not changed:
                         raise ValueError("令牌已失效")
                     audit(db, "轮换令牌" if action == "rotate" else "撤销令牌", "成功", key)
                     if action == "rotate":
-                        return {"secret": issue(db, token.name, scopes, token.expires)}
+                        new_key, secret = issue(db, token.name, scopes, token.expires)
+                        if "organize:preview" in scopes:
+                            mcp_plan.copy_roots(key, new_key)
+                        return {"secret": secret}
             elif action == "refresh":
                 refresh_now()
             elif action == "report":

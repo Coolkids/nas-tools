@@ -12,7 +12,7 @@
 
 宿主机先准备好可写的配置目录和媒体目录，按实际情况替换示例中的路径与 UID/GID。假设下载目录为 `/srv/media/downloads`、媒体库为 `/srv/media/library`，将 `/srv/media` 整体映射至 `/data`。在 NAS-Tools 中分别填写 `/data/downloads` 和 `/data/library`。已有部署请沿用原容器路径，避免使历史记录、目录授权和下载器路径失效。
 
-持久挂载整个 `/config`。默认 SQLite 部署中的服务配置、令牌记录及整理审批数据依赖此目录，包括 `db/nastools.db` 和 `transfer-tasks.sqlite3`。
+持久挂载整个 `/config`。默认 SQLite 部署中的服务配置、令牌记录及整理批次数据依赖此目录，包括 `db/nastools.db` 和 `transfer-tasks.sqlite3`。
 
 首次启动时，若挂载目录中没有 `config.yaml`，NAS-Tools 会从镜像内的 `config/config.example.yaml` 创建 `/config/config.yaml`。重启和升级不会覆盖已有配置。请勿将模板直接挂载为运行配置。
 
@@ -73,7 +73,7 @@ location / {
 }
 ```
 
-从最终访问地址登录，按 [MCP 配置说明](../README.md#内置-mcp-服务codex) 创建令牌并连接。整理目录授权使用容器路径，例如 `/data/downloads`。硬链接要求来源和目标在同一文件系统、同一挂载内，且容器用户具备相应权限。
+从最终访问地址登录，按 [MCP 配置说明](../README.md#内置-mcp-服务codex) 创建令牌并连接。创建令牌时填写程序可访问的来源目录绝对路径，例如 `/data/downloads`。硬链接要求来源和目标在同一文件系统、同一挂载内，且容器用户具备相应权限。
 
 ## 后续如何更新
 

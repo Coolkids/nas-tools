@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from app.db import DATABASE, close_db
 from app.db.models import McpService, McpToken, McpAudit
 
-SCOPES = {"organize:write": "执行已批准的整理批次", "organize:attachments": "申请处理指定附件",
+SCOPES = {"organize:write": "执行媒体整理", "organize:attachments": "处理同名附件",
           "organize:preview": "扫描授权目录和审核整理清单", "status:read": "查看服务状态", "subscriptions:read": "查询作品及订阅、预览搜索词",
           "subscriptions:add": "添加电影和剧集订阅"}
 
@@ -53,6 +53,12 @@ def audit(session, action, result, token_id=None, request_id=None):
             session.query(McpAudit).filter(McpAudit.id < oldest[0]).delete()
 
 
+def active(token):
+    # 到期时间为 0 表示长期有效，撤销和轮换仍立即生效。
+    return bool(token and token.owner == "0" and not token.revoked
+                and (token.expires == 0 or token.expires > time.time()))
+
+
 def public(token):
     return dict(id=token.id, name=token.name, scopes=token.scopes.split(","),
                 expires=token.expires, created=token.created, last_used=token.last_used,
@@ -80,7 +86,7 @@ def issue(session, name, scopes, expires):
                      scopes=",".join(sorted(set(scopes))), digest=hashlib.sha256(value.encode()).hexdigest())
     session.add(token)
     audit(session, "签发令牌", "成功", key)
-    return value
+    return key, value
 
 
 def authorize(origin, credential):
@@ -97,7 +103,7 @@ def authorize_in_session(session, origin, credential, lock=False):
         return 403, None, ()
     match = re.fullmatch(r"Bearer (nt_([a-f0-9]{20})\.[a-zA-Z0-9_-]{43})", credential)
     token = session.get(McpToken, match[2], with_for_update=lock) if match else None
-    if not token or token.owner != "0" or token.revoked or token.expires <= time.time() or not hmac.compare_digest(
+    if not active(token) or not hmac.compare_digest(
             token.digest, hashlib.sha256(match[1].encode()).hexdigest()):
         return 401, None, ()
     scopes = (token.scopes or "").split(",")

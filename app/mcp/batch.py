@@ -1,4 +1,4 @@
-"""锁定清单后按管理员批准的具体文件执行，任何未决操作都不自动重试。"""
+"""锁定清单后按令牌权限执行，任何未决操作都不自动重试。"""
 import hashlib
 import json
 import os
@@ -170,7 +170,7 @@ def propose(client, plan, version, ids, nonce, attachment=None):
             if not ids:
                 raise Review("没有可执行的剩余条目，请查看清单状态")
         if len(ids) > (1 if attachment else count_limit):
-            raise Review(f"本批最多 {count_limit} 个主媒体，附件须单独授权")
+            raise Review(f"本批最多 {count_limit} 个主媒体，附件须使用附件工具")
         for fid in ids:
             f = db.execute("SELECT * FROM mcp_files WHERE plan=? AND id=?", (plan, fid)).fetchone()
             if not f or f["status"] != ("done" if attachment else "ready"):
@@ -192,8 +192,9 @@ def propose(client, plan, version, ids, nonce, attachment=None):
         if total > size_limit * 1024**3 and len(ids) > 1:
             raise Review(f"本批超过 {size_limit} GiB，大件请单独提交")
         db.execute("UPDATE mcp_plans SET state='sealed' WHERE id=?", (plan,))
+        # 令牌直接授权的批次不填批准时间，网页恢复的批次仍保留启动时限。
         db.execute("""INSERT INTO mcp_batches(id,plan,version,owner,nonce,digest,scope,state)
-                      VALUES(?,?,?,?,?,?,?,'waiting')""", (batch, plan, version, client["key"], nonce, digest, scope))
+                      VALUES(?,?,?,?,?,?,?,'approved')""", (batch, plan, version, client["key"], nonce, digest, scope))
         return receipt(db, batch)
 
 
@@ -320,7 +321,7 @@ def execute(client, batch, start):
             raise Review("无此批次权限")
         access(db, client, row["plan"])
         if start and row["state"] == "approved":
-            if time.time() - row["approved"] > 3600:
+            if row["approved"] is not None and time.time() - row["approved"] > 3600:
                 raise Review("授权已超时，请取消后重新申请")
             db.execute("UPDATE mcp_batches SET state='running' WHERE id=?", (batch,))
             launch = True
@@ -341,12 +342,12 @@ def register(server, invoke):
     @server.tool(annotations=write)
     async def organize_next(plan_id: str, version: StrictInt, request_id: str) -> dict:
         """用户明确要求批量整理时，申请下一批。首批最多 10 项或 50 GiB，后续 100 项或 200 GiB。
-        大件单列。每批独立批准，核对回执后再申请下一批。重试沿用原请求号。"""
+        大件单列。核对回执后再申请下一批。重试沿用原请求号。"""
         return await invoke(propose, plan_id, version, None, request_id)
 
     @server.tool(annotations=write)
     async def organize_request(plan_id: str, version: StrictInt, file_ids: list[str], request_id: str) -> dict:
-        """用户明确要求整理时指定文件申请批次，首批最多 10 个主媒体或 50 GiB，超大单文件独立。等待管理员网页批准。"""
+        """用户明确要求整理时指定文件申请批次，首批最多 10 个主媒体或 50 GiB，超大单文件独立。按令牌权限启动。"""
         return await invoke(propose, plan_id, version, file_ids, request_id)
 
     @server.tool(annotations=write)
@@ -358,5 +359,5 @@ def register(server, invoke):
 
     @server.tool(annotations=write)
     async def organize_execute(batch_id: str, start: StrictBool = False) -> dict:
-        """默认仅查批次回执。取得网页批准后显式传 start=true 启动该批。未决项严禁自动重试。"""
+        """默认仅查批次回执。批次处于 approved 时显式传 start=true 启动该批。未决项严禁自动重试。"""
         return await invoke(execute, batch_id, start)
