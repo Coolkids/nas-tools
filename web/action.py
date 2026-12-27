@@ -4147,6 +4147,10 @@ class WebAction:
             if torrents is None:
                 return {"code": -1, "msg": "无法读取下载任务"}
             return {"code": 0, "total": len(torrents), "result": torrents[:3]}
+        return WebAction.describe_downloads(torrents)
+
+    @staticmethod
+    def describe_downloads(torrents):
         MediaHander = Media()
         for torrent in torrents:
             # 识别

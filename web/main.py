@@ -242,6 +242,9 @@ from web.recognition import register_recognition
 register_recognition(App)
 from app.mcp.admin import routes as mcp_admin_routes
 App.register_blueprint(mcp_admin_routes, url_prefix="/api/v1/mcp-admin")
+from web.download_stream import routes as download_routes
+App.register_blueprint(download_routes, url_prefix="/api/v1/downloads")
+
 from web.transfer_tasks import routes as transfer_task_routes
 App.register_blueprint(transfer_task_routes, url_prefix="/api/v1/transfer-tasks")
 
