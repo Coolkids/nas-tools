@@ -1122,19 +1122,36 @@ class DbHelper:
             return ""
 
     @DbPersist(_db, retry_safe=True)
-    def update_rss_tv_tmdb(self, rid, tmdbid, title, year, total, lack, image, desc, note):
-        """
-        更新订阅电影的TMDBID
-        """
+    def update_rss_tv_tmdb(self, rid, tmdbid, title, year, total, image, desc, note):
+        """在同一事务内更新电视剧信息、缺集明细及数量。"""
         if not tmdbid:
-            return
-        self._db.query(RSSTVS).filter(RSSTVS.ID == int(rid)).update(
+            return False
+        query = self._db.query(RSSTVS).filter(RSSTVS.ID == int(rid))
+        row = query.first()
+        if not row:
+            return False
+        if row.TOTAL_EP and row.TOTAL_EP != int(total):
+            # 检索期间用户可能已改为手动指定集数。
+            return False
+        total = int(total)
+        old_total = row.TOTAL or 0
+        start = row.CURRENT_EP or 1
+        missing = self.get_rss_tv_episodes(rid)
+        if missing is None:
+            # 旧订阅只有缺集数量时，从已完成的集数之后开始推算。
+            first = max(start, old_total - (row.LACK if row.LACK is not None else old_total) + 1)
+            missing = range(first, old_total + 1)
+        # 保留季中缺集，新增集默认未下载，缩短季长时移除越界集。
+        episodes = {ep for ep in missing if start <= ep <= total}
+        episodes.update(range(max(start, old_total + 1), total + 1))
+        self.update_rss_tv_episodes(rid, sorted(episodes))
+        query.update(
             {
                 "TMDBID": self._identifier_string(tmdbid),
                 "NAME": title,
                 "YEAR": str(year) if year is not None else None,
                 "TOTAL": total,
-                "LACK": lack,
+                "LACK": len(episodes),
                 "IMAGE": image,
                 "DESC": desc,
                 "NOTE": note
@@ -1324,7 +1341,7 @@ class DbHelper:
         ret = self._db.query(RSSTVEPISODES.EPISODES).filter(
             RSSTVEPISODES.RSSID == self._identifier_string(rid)).first()
         if ret:
-            return [int(epi) for epi in str(ret[0]).split(',')]
+            return [int(epi) for epi in (ret[0] or '').split(',') if epi.strip()]
         else:
             return None
 

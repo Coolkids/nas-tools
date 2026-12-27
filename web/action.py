@@ -1470,6 +1470,8 @@ class WebAction:
                                                                      filter_rule=filter_rule,
                                                                      save_path=save_path,
                                                                      download_setting=download_setting,
+                                                                     total_ep=total_ep,
+                                                                     current_ep=current_ep,
                                                                      rssid=rssid)
                 if code != 0:
                     break

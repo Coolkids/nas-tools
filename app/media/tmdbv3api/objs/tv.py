@@ -33,7 +33,7 @@ class TV(TMDb):
     }
 
     def details(
-            self, show_id, append_to_response=""
+            self, show_id, append_to_response="", *, cache=True
     ):
         """
         Get the primary TV show details by id.
@@ -49,6 +49,7 @@ class TV(TMDb):
             **self._call(
                 self._urls["details"] % str(show_id),
                 "append_to_response=" + append_to_response,
+                call_cached=cache,
             )
         )
 

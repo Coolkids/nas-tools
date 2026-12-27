@@ -82,7 +82,7 @@ class Media:
                       tmdbid,
                       language=None,
                       append_to_response=None,
-                      chinese=True):
+                      chinese=True, *, cache=True):
         """
         给定TMDB号，查询一条媒体信息
         :param mtype: 类型：电影、电视剧、动漫，为空时都查（此时用不上年份）
@@ -103,7 +103,7 @@ class Media:
             if tmdb_info:
                 tmdb_info['media_type'] = MediaType.MOVIE
         else:
-            tmdb_info = self.__get_tmdb_tv_detail(tmdbid, append_to_response)
+            tmdb_info = self.__get_tmdb_tv_detail(tmdbid, append_to_response, cache=cache)
             if tmdb_info:
                 tmdb_info['media_type'] = MediaType.TV
         if tmdb_info:
@@ -572,7 +572,7 @@ class Media:
             print(str(e))
             return None
 
-    def __get_tmdb_tv_detail(self, tmdbid, append_to_response=None):
+    def __get_tmdb_tv_detail(self, tmdbid, append_to_response=None, *, cache=True):
         """
         获取电视剧的详情
         :param tmdbid: TMDB ID
@@ -741,7 +741,7 @@ class Media:
             return {}
         try:
             log.info("【Meta】正在查询TMDB电视剧：%s ..." % tmdbid)
-            tmdbinfo = self.tv.details(tmdbid, append_to_response)
+            tmdbinfo = self.tv.details(tmdbid, append_to_response, cache=cache)
             return tmdbinfo or {}
         except Exception as e:
             print(str(e))
@@ -918,7 +918,7 @@ class Media:
             return 0
         for sea in seasons:
             if sea.get("season_number") == int(season):
-                return int(sea.get("episode_count"))
+                return int(sea.get("episode_count") or 0)
         return 0
 
     @staticmethod
