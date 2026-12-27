@@ -19,6 +19,9 @@ def cache_ttl(name, default):
 
     settings = Config().get_config("cache") or {}
     policies = settings.get("ttl_seconds") or {}
-    value = policies.get(cache_category(name)) if isinstance(policies, dict) else None
+    if not isinstance(policies, dict):
+        return default
+    # 未单独设置的榜单沿用旧版分组有效期，零表示永久。
+    value = policies.get(name, policies.get(cache_category(name)))
     return value if isinstance(value, int) and not isinstance(value, bool) \
         and 0 <= value <= MAX_TTL_SECONDS else default

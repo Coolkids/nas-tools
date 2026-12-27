@@ -32,6 +32,7 @@ DEFAULT_SETTINGS = {"backend": "memory_disk", "host": "127.0.0.1", "port": 6379,
 BACKENDS = {"memory", "memory_disk", "redis", "valkey"}
 PREFIX = "nastool:cache:v2:"
 _LEGACY_SOURCE_RETENTION_SECONDS = 30 * 24 * 60 * 60
+# 迁移清单按命名空间全集校验，保留已停用的旧名称以兼容历史数据。
 CACHE_NAMESPACE_REGISTRY = (
     "tmdb_supply", "TmdbWebSearchCache", "TorznabCache", "WebSearchCache",
     "WebMediaInfoCache", "TmdbEnTitleCache", "TmdbHotMoviesCache", "TmdbHotTvsCache",

@@ -6,16 +6,15 @@ from copy import deepcopy
 
 from app.utils import cache_manager
 from app.utils.cache_memory import cache_memory_info
-from app.utils.cache_policy import CACHE_GROUPS, MAX_TTL_SECONDS, cache_category
+from app.utils.cache_policy import CACHE_GROUPS, MAX_TTL_SECONDS
 from app.utils.persistent_cache import FUNCTION_CACHES, STORE
 from app.utils.storage_jobs import STORAGE_JOBS
 
 
 LABELS = {
-    "tmdb_supply": "TMDB 补充信息", "TmdbWebSearchCache": "TMDB 网站搜索",
     "TokenCache": "API 认证令牌", "ConfigLoadCache": "配置加载",
-    "TorznabCache": "Torznab 搜索", "WebSearchCache": "媒体搜索",
-    "WebMediaInfoCache": "媒体详情", "TmdbEnTitleCache": "TMDB 英文标题",
+    "TorznabCache": "Torznab 搜索",
+    "TmdbEnTitleCache": "TMDB 英文标题",
     "TmdbHotMoviesCache": "TMDB 热门电影", "TmdbHotTvsCache": "TMDB 热门电视剧",
     "TmdbNewMoviesCache": "TMDB 最新电影", "TmdbNewTvsCache": "TMDB 最新电视剧",
     "TmdbUpcomingMoviesCache": "TMDB 即将上映", "TmdbTrendingCache": "TMDB 趋势",
@@ -25,7 +24,6 @@ LABELS = {
     "fanart": "Fanart 图片", "web_request": "图片与网页请求",
     "wallpaper": "登录壁纸", "tmdb_request": "TMDB API 请求",
 }
-GROUP_LABELS = {"tmdb_discover": "TMDB 榜单"}
 
 
 def _caches():
@@ -37,7 +35,6 @@ def _caches():
 
     caches = {name: getattr(cache_manager, name) for name in LABELS
               if hasattr(cache_manager, name)}
-    caches.update(dict(cache_manager.cacheman))
     caches.update(FUNCTION_CACHES)
     caches["tmdb_request"] = TMDb._parsed_cache
     return caches
@@ -53,11 +50,9 @@ def cache_info():
                        **cache_memory_info(instance), "max_entries": instance.maxsize,
                        "max_bytes": None, "ttl_seconds": instance.ttl,
                        "stats_at": time.time(), "stats_estimated": True})
-    for namespace, label in [("parse", "AI 解析"), ("tmdb", "识别 TMDB 查询"),
-                             ("decision", "识别名称证据")]:
-        result.append({"name": f"recognition_{namespace}", "label": label,
-                       **cache.info(namespace, include_memory=True),
-                       "stats_at": time.time(), "stats_estimated": namespace == "parse"})
+    result.append({"name": "recognition_parse", "label": "AI 解析",
+                   **cache.info("parse", include_memory=True),
+                   "stats_at": time.time(), "stats_estimated": True})
     result.append({"name": "tmdb_metadata", "label": "TMDB 媒体识别",
                    **MetaHelper().cache_info(include_memory=True),
                    "max_entries": None, "max_bytes": None,
@@ -81,25 +76,6 @@ def cache_info():
                                        "enabled": refresh_enabled, "reason": refresh_reason},
                        "max_entries": None, "max_bytes": None,
                        "stats_at": time.time(), "stats_estimated": True})
-    for group, members in CACHE_GROUPS.items():
-        items = [item for item in result if item["name"] in members]
-        if not items:
-            continue
-        combined = {**items[0], "name": group, "label": GROUP_LABELS[group],
-                    "description": "热门电影/电视剧、最新电影/电视剧、即将上映、趋势",
-                    "members": [item["name"] for item in items],
-                    "entries": sum(item["entries"] for item in items),
-                    "stats_at": max(item["stats_at"] for item in items)}
-        for field in ("memory_bytes", "bytes"):
-            values = [item.get(field) for item in items]
-            combined[field] = sum(values) if all(isinstance(value, (int, float))
-                                                for value in values) else None
-        # 本地文件由多个命名空间共用，文件大小只计一次。
-        sizes = [item["store_bytes"] for item in items
-                 if isinstance(item.get("store_bytes"), (int, float))]
-        combined["store_bytes"] = max(sizes) if sizes else None
-        result = [item for item in result if item["name"] not in members]
-        result.append(combined)
     for item in result:
         if item.get("name") == "wallpaper":
             item["max_entries"] = 1
@@ -115,7 +91,7 @@ def update_cache_ttl(name, value, unit, expected_version=None):
 
     from app.media.recognition.cache_repository import LAYERS
     valid = set(_caches()) | set(CACHE_GROUPS) | {"recognition_" + layer for layer in LAYERS} | {
-        "recognition_parse", "recognition_tmdb", "recognition_decision", "tmdb_metadata"}
+        "recognition_parse", "tmdb_metadata"}
     if not isinstance(name, str) or name not in valid:
         raise ValueError("缓存类型无效")
     factors = {"second": 1, "minute": 60, "hour": 3600, "day": 86400}
@@ -139,18 +115,20 @@ def update_cache_ttl(name, value, unit, expected_version=None):
             seconds = int(duration)
         except (InvalidOperation, TypeError, ValueError, OverflowError):
             raise ValueError("有效期必须精确为正整数秒，且不超过 36500 天") from None
+    # 兼容旧客户端按组设置，新客户端只更新指定子项。
+    updates = {key: seconds for key in (name, *CACHE_GROUPS.get(name, ()))}
     with STORAGE_JOBS.maintenance_lock(exclusive=False):
         if STORE.status().get("maintenance"):
             raise ValueError("缓存迁移期间不能修改有效期")
         if expected_version is not None:
             from app.media.recognition.settings_service import save_settings
-            save_settings({"cache": {"ttl_seconds": {cache_category(name): seconds}}}, expected_version)
+            save_settings({"cache": {"ttl_seconds": updates}}, expected_version)
             return seconds
         with CONFIG_LOCK:
             config = deepcopy(Config().get_config())
             settings = config.get("cache") or {}
             policies = dict(settings.get("ttl_seconds") or {})
-            policies[cache_category(name)] = seconds
+            policies.update(updates)
             config["cache"] = {**settings, "ttl_seconds": policies}
             Config().save_config(config)
     return seconds
@@ -189,8 +167,7 @@ def clear_cache(name):
         caches = _caches()
         from app.media.recognition.cache_repository import LAYERS
         layers = {"recognition_" + layer for layer in LAYERS}
-        valid = set(caches) | layers | {"recognition_parse", "recognition_tmdb",
-                               "recognition_decision", "tmdb_metadata"}
+        valid = set(caches) | layers | {"recognition_parse", "tmdb_metadata"}
         if not isinstance(name, str) or name not in valid | set(CACHE_GROUPS) | {"all"}:
             raise ValueError("缓存类型无效")
         names = sorted(valid) if name == "all" else (

@@ -8,12 +8,11 @@ from .string_utils import StringUtils
 from .system_utils import SystemUtils
 from .tokens import Tokens
 from .torrent import Torrent
-from .cache_manager import cacheman, TokenCache, ConfigLoadCache, \
-    TorznabCache, WebSearchCache, WebMediaInfoCache, \
+from .cache_manager import TokenCache, ConfigLoadCache, \
+    TorznabCache, \
     TmdbEnTitleCache, \
     TmdbHotMoviesCache, TmdbHotTvsCache, TmdbNewMoviesCache, TmdbNewTvsCache, \
     TmdbUpcomingMoviesCache, TmdbTrendingCache, \
-    TmdbSeasonDetailCache, \
-    TmdbWebSearchCache
+    TmdbSeasonDetailCache
 from .exception_utils import ExceptionUtils
 from .rsstitle_utils import RssTitleUtils

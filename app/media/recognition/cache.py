@@ -1,4 +1,4 @@
-"""为解析器结果和识别证据提供 TTL 缓存。"""
+"""为解析器结果提供 TTL 缓存。"""
 
 import copy
 import hashlib
@@ -7,7 +7,6 @@ import time
 from threading import RLock
 
 from app.utils.persistent_cache import PersistentCache, STORE
-from app.utils.cache_memory import cache_memory_info
 from app.utils.cache_policy import cache_ttl
 
 from app.media.recognition.records import (
@@ -18,12 +17,6 @@ from app.media.recognition.records import (
 CACHE_MISS = object()
 _DEFAULTS = {
     "parse": {"ttl_seconds": 86400, "singleflight": True},
-    "tmdb": {"ttl_seconds": 3600},
-    "decision": {"ttl_seconds": 3600},
-}
-_CACHES = {
-    "tmdb": PersistentCache("recognition_tmdb", ttl=3600, default=CACHE_MISS),
-    "decision": PersistentCache("recognition_decision", ttl=3600, default=CACHE_MISS),
 }
 
 
@@ -201,65 +194,30 @@ def get(namespace, key, *, settings=None):
     settings = _cache_settings() if settings is None else settings
     if namespace == "parse":
         return _PARSE_CACHE.get(key, settings)
-    if not settings.get("enabled", True):
-        return CACHE_MISS
-    cache = _CACHES.get(namespace)
-    if cache is None:
-        return CACHE_MISS
-    value = cache.get(key, CACHE_MISS)
-    return CACHE_MISS if value is CACHE_MISS else copy.deepcopy(value)
+    return CACHE_MISS
 
 
-def put(namespace, key, value, negative=False, generation=None, *, settings=None):
+def put(namespace, key, value, generation=None, *, settings=None):
     remaining = recognition_remaining_seconds()
     if recognition_abort_reason() or remaining is not None and remaining <= 0:
         return False
     settings = _cache_settings() if settings is None else settings
     if namespace == "parse":
         return _PARSE_CACHE.put(key, value, settings, generation=generation)
-    if not settings.get("enabled", True) or namespace not in _CACHES:
-        return False
-    ttl_name = "negative_ttl_seconds" if negative else f"{namespace}_ttl_seconds"
-    default_ttl = _DEFAULTS.get(namespace, {}).get("ttl_seconds", 3600)
-    try:
-        ttl = max(1, int(settings.get(ttl_name, default_ttl)))
-    except (TypeError, ValueError):
-        ttl = default_ttl
-    _CACHES[namespace].set(key, copy.deepcopy(value), ttl=ttl)
-    return True
+    return False
 
 
 def clear(namespace=None):
-    """清除指定缓存层，或清除所有识别专用缓存层。"""
-    if namespace == "parse":
+    """清除解析缓存。"""
+    if namespace in (None, "parse"):
         _PARSE_CACHE.clear(_cache_settings())
-    elif namespace in _CACHES:
-        _CACHES[namespace].clear()
-    elif namespace is None:
-        _PARSE_CACHE.clear(_cache_settings())
-        for cache in _CACHES.values():
-            cache.clear()
 
 
 def info(namespace="parse", include_memory=False):
     """返回缓存占用概要，便于受保护的运维入口展示与检查。"""
     if namespace == "parse":
         return _PARSE_CACHE.info(_cache_settings(), include_memory=include_memory)
-    cache = _CACHES.get(namespace)
-    if cache is None:
-        return None
-    settings = _cache_settings()
-    try:
-        ttl = max(1, int(settings.get(f"{namespace}_ttl_seconds", _DEFAULTS[namespace]["ttl_seconds"])))
-    except (TypeError, ValueError):
-        ttl = _DEFAULTS[namespace]["ttl_seconds"]
-    ttl = cache_ttl(f"recognition_{namespace}", ttl)
-    if include_memory:
-        return {**cache_memory_info(cache), "max_entries": cache.maxsize or None,
-                "max_bytes": None, "ttl_seconds": ttl}
-    cache.delete_expired()
-    return {"entries": len(cache), "max_entries": cache.maxsize or None,
-            "max_bytes": None, "ttl_seconds": ttl}
+    return None
 
 
 def config_version():
