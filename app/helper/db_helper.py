@@ -1487,34 +1487,26 @@ class DbHelper:
             return
         if not media_info.title or not media_info.tmdb_id:
             return
-        if self.is_exists_download_history(media_info.title, media_info.tmdb_id, media_info.type.value):
-            self._db.query(DOWNLOADHISTORY).filter(DOWNLOADHISTORY.TITLE == media_info.title,
-                                                   DOWNLOADHISTORY.TMDBID == self._identifier_string(
-                                                       media_info.tmdb_id),
-                                                   DOWNLOADHISTORY.TYPE == media_info.type.value).update(
-                {
-                    "TORRENT": media_info.org_string,
-                    "ENCLOSURE": media_info.enclosure,
-                    "DESC": media_info.description,
-                    "DATE": time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.time())),
-                    "SITE": media_info.site
-                }
-            )
-        else:
-            self._db.insert(DOWNLOADHISTORY(
-                TITLE=media_info.title,
-                YEAR=self._identifier_string(media_info.year),
-                TYPE=media_info.type.value,
-                TMDBID=self._identifier_string(media_info.tmdb_id),
-                VOTE=media_info.vote_average,
-                POSTER=media_info.get_poster_image(),
-                OVERVIEW=media_info.overview,
-                TORRENT=media_info.org_string,
-                ENCLOSURE=media_info.enclosure,
-                DESC=media_info.description,
-                DATE=time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.time())),
-                SITE=media_info.site
-            ))
+        # 按类型和 TMDB ID 区分同名作品，标题变更时同步更新。
+        values = dict(
+            TITLE=media_info.title,
+            YEAR=self._identifier_string(media_info.year),
+            TYPE=media_info.type.value,
+            TMDBID=self._identifier_string(media_info.tmdb_id),
+            VOTE=media_info.vote_average,
+            POSTER=media_info.get_poster_image(),
+            OVERVIEW=media_info.overview,
+            TORRENT=media_info.org_string,
+            ENCLOSURE=media_info.enclosure,
+            DESC=media_info.description,
+            DATE=time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.time())),
+            SITE=media_info.site
+        )
+        updated = self._db.query(DOWNLOADHISTORY).filter(
+            DOWNLOADHISTORY.TMDBID == values["TMDBID"], DOWNLOADHISTORY.TYPE == values["TYPE"]
+        ).update(values)
+        if not updated:
+            self._db.insert(DOWNLOADHISTORY(**values))
 
     def get_download_history(self, date=None, hid=None, num=30, page=1):
         """

@@ -2723,9 +2723,10 @@ class WebAction:
             res_list = [media.to_dict() for media in medias]
         elif Type == "DOWNLOADED":
             # 近期下载
-            res_list = self.get_downloaded({
-                "page": CurrentPage
-            }).get("Items")
+            history = self.get_downloaded(data if "cursor" in data else {"page": CurrentPage})
+            if history["code"] != 0:
+                return history
+            res_list = history["Items"]
         elif Type == "TRENDING":
             # TMDB流行趋势
             res_list = Media().get_tmdb_trending_all_week(page=CurrentPage)
@@ -2763,6 +2764,8 @@ class WebAction:
                 'fav': fav,
                 'rssid': rssid
             })
+        if Type == "DOWNLOADED":
+            return history
         return {"code": 0, "Items": res_list}
 
     def get_downloaded(self, data):
