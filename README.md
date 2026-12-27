@@ -42,12 +42,12 @@ Docker：https://hub.docker.com/r/coolkid903/nas-tools
 ```
 docker pull coolkid903/nas-tools:latest
 ```
-教程见 [这里](docker/readme.md) 。
+参阅 [Docker 部署说明](docker/readme.md) 和 [MCP 配置说明](#内置-mcp-服务codex)。
 
 ### 2、本地运行
-推荐使用 uv 管理虚拟环境和项目依赖（需要 Python 3.14）：
+推荐使用 uv 管理虚拟环境和项目依赖（需要 Python 3.14 或更高版本）：
 ```
-git clone -b master https://github.com/coolkid903/nas-tools --recurse-submodule 
+git clone -b main https://github.com/Coolkids/nas-tools.git --recurse-submodules
 cd nas-tools
 uv sync
 export NASTOOL_CONFIG="/xxx/config/config.yaml"
@@ -81,7 +81,54 @@ nohup uv run python run.py &
   5) RustFS只针对S3/云原生场景，**注意，使用RustFS，媒体库应当设置为/bucket名/类别名**，例如,bucket的名字叫cloud,电影的分类文件夹名叫movie，则媒体库电影路径为：/cloud/movie,最好母集用s3fs挂载到/cloud/movie，只读就行。使用前请以运行NASTool的用户配置`NASTOOL`别名，例如：`rc alias set NASTOOL http://RustFS地址:9000 access_key secret_key`。
 
 
-* 启动程序并配置：Docker默认使用3000端口启动，默认用户密码：admin/password（docker需要参考教程提前映射好端口、下载目录、媒体库目录）。登录管理界面后，在设置中根据每个配置项的提示在WEB页面修改好配置（基础设置中有标红星的是必须要配置的，如TMDB APIKEY等），每一个配置项后都有小问号，点击会有详细的配置说明，推荐阅读。需要重启生效的配置，请通过运行进程或容器管理工具重启。
+* 启动程序并配置：Docker 默认通过 3010 端口访问，默认用户密码：admin/password（docker需要参考教程提前映射好端口、下载目录、媒体库目录）。登录管理界面后，在设置中根据每个配置项的提示在WEB页面修改好配置（基础设置中有标红星的是必须要配置的，如TMDB APIKEY等），每一个配置项后都有小问号，点击会有详细的配置说明，推荐阅读。需要重启生效的配置，请通过运行进程或容器管理工具重启。
+
+### 内置 MCP 服务（Codex）
+
+NAS-Tools 提供 Streamable HTTP 接口，可查询媒体和订阅、添加订阅、预览文件整理，并在管理员批准后执行整理。Docker 版的网页、管理 API 和 MCP 共用 **3010** 端口，无需额外启动服务或映射 3001。部署与反向代理示例见 [Docker 部署说明](docker/readme.md#mcp-访问与反向代理)。
+
+#### 启用与连接
+
+1. 使用管理员账号从客户端将要访问的站点登录。浏览器和 NAS-Tools 在同一台机器上时，可用 `http://localhost:3010`。从其他机器访问请使用 HTTPS，例如 `https://nas.example.com`。通过局域网 IP 直接访问的 HTTP 地址无法管理 MCP。
+2. 打开 **设置 → MCP 管理**，点击 **启用服务**。启用时会绑定当前站点的协议、主机名和端口。切换域名、端口或协议后，请在新地址停用并重新启用服务，再更新客户端地址。
+3. 在 **访问令牌** 中为每个客户端单独创建令牌，选择权限和有效期（1 至 365 天）。首次连接建议只选 `status:read` 和 `subscriptions:read`。立即保存生成的令牌，页面关闭后无法再次查看明文。
+4. 点击 **复制 Codex 配置**，将内容写入 `~/.codex/config.toml`。已有同名配置时替换该段。将占位符换成专用令牌，保留 `Bearer` 后面的空格，切勿将真实令牌提交到仓库。
+
+```toml
+[mcp_servers.nas_tools]
+url = "https://nas.example.com/mcp"
+http_headers = { Authorization = "Bearer <替换为专用Token>" }
+```
+
+重新加载客户端的 MCP 连接，向 Codex 发送「调用 nas_tools 的 service_status，显示服务状态、当前权限和可用工具」。管理页的 **调用记录** 可用于确认请求是否到达。连接地址必须以 `/mcp` 结尾，不能加尾斜杠或查询参数。
+
+#### 权限与使用示例
+
+| 权限 | 可执行操作 | 依赖权限 |
+| --- | --- | --- |
+| `status:read` | 查看服务状态及当前令牌权限 | 无 |
+| `subscriptions:read` | 查询 TMDB、索引器和长期未更新订阅，预览搜索词 | 无 |
+| `subscriptions:add` | 提交已确认的订阅，可能触发自动下载 | `subscriptions:read` |
+| `organize:preview` | 扫描已授权的来源目录，核对作品、季集与目标路径 | 无 |
+| `organize:write` | 申请整理批次，执行网页已批准的批次 | `organize:preview` |
+| `organize:attachments` | 查看同名附件，单独申请附件操作 | `organize:write` |
+
+- **检查订阅**：「检查超过 30 天未更新的电视剧订阅，区分待播、观测期不足和长期无进展。」首次启用时观测历史可能不足，缺集不一定意味着长期停更。
+- **添加订阅**：「预览《碧蓝之海》第二季，列出所有索引器，等我确认后再添加。」必须明确选择至少一个索引器。按排除方式选择时，最终保存的是当时选中的索引器，新索引器不会自动加入。
+- **整理入库**：先在 **整理目录** 中为该令牌授权来源目录，例如 `/data/downloads`。然后发送「整理 /data/downloads/Grand Blue S02，按默认转移方式预览，核对 TMDB 编号、季集和目标路径后申请批次」。如识别有歧义，先确认作品和 TMDB 编号。管理员在 **整理审批** 中核对文件及转移方式，点击 **核准本批 → 批准本批**，再让原客户端于一小时内启动执行。每批独立审批。
+
+令牌权限只能收窄。需要更多权限时请新建令牌。轮换令牌后，旧令牌立即失效，需更新客户端配置并重新授权整理目录。
+
+#### 连接排查
+
+| 现象 | 检查方法 |
+| --- | --- |
+| 401 | 检查专用令牌是否过期、已撤销或已轮换，确认代理保留了 Authorization 请求头。 |
+| 403 | 对照管理页的授权地址，检查协议、域名、端口及代理转发头。 |
+| 404 或返回网页 | 确认已启用服务、使用精确路径 `/mcp`，且代理指向容器的 3010 端口。 |
+| 502 或服务未运行 | 检查容器日志中是否有「内置 MCP 启动失败」，确认已更新完整镜像。 |
+| 缺少工具或提示无权限 | 查看当前令牌的授权范围，更新配置后重新连接客户端。 |
+| 整理目录为空 | 确认授权给了当前令牌，并且填写的是容器内可访问的路径。 |
 
 ### AI 推理与 anitopy-ml
 
