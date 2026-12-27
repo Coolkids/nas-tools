@@ -1893,7 +1893,8 @@ class DbHelper:
             return False
 
     @DbPersist(_db, retry_safe=True)
-    def insert_rss_history(self, rssid, rtype, name, year, tmdbid, image, desc, season=None, total=None, start=None):
+    def insert_rss_history(self, rssid, rtype, name, year, tmdbid, image, desc,
+                           season=None, total=None, start=None, keyword=None):
         """
         登记RSS历史
         """
@@ -1902,6 +1903,7 @@ class DbHelper:
                 TYPE=rtype,
                 RSSID=self._identifier_string(rssid),
                 NAME=name,
+                KEYWORD=keyword,
                 YEAR=self._identifier_string(year),
                 TMDBID=self._identifier_string(tmdbid),
                 SEASON=season,

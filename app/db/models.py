@@ -256,6 +256,7 @@ class RSSHISTORY(Base):
     TYPE = Column(Text)
     RSSID = Column(String(128), index=True)
     NAME = Column(Text)
+    KEYWORD = Column(Text)
     YEAR = Column(Text)
     TMDBID = Column(String(64))
     SEASON = Column(Text)
