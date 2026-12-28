@@ -16,6 +16,8 @@ def upgrade():
     usage = RECOGNITIONUSAGE.__table__
     trace = RECOGNITIONTRACE.__table__.c
     usage.create(connection, checkfirst=True)
+    if not sa.inspect(connection).has_table(RECOGNITIONTRACE.__tablename__):
+        return
     # 按主键分批导入，升级中断后可跳过已写入的历史请求。
     cursor = ""
     while True:
