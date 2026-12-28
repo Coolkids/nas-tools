@@ -8,7 +8,7 @@ from sqlalchemy import String, Float, BigInteger, cast, func, select, case
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql.functions import FunctionElement
 
-from app.db.models import RECOGNITIONTRACE as TraceRow, RECOGNITIONEVENT as EventRow, RECOGNITIONCANDIDATE as CandidateRow
+from app.db.models import RECOGNITIONTRACE as TraceRow, RECOGNITIONUSAGE as UsageRow, RECOGNITIONEVENT as EventRow, RECOGNITIONCANDIDATE as CandidateRow
 from app.media.recognition.repository import RecognitionRepository, TERMINAL
 from app.media.recognition.llm_usage import TOKEN_FIELDS
 
@@ -169,16 +169,18 @@ class HistoryQuery:
             durations = session.execute(select(func.count()).select_from(TraceRow).where(*conditions, duration.is_not(None))).scalar_one()
             p95 = session.execute(select(duration).where(*conditions, duration.is_not(None)).order_by(duration, TraceRow.REQUEST_ID)
                 .offset(max(0, math.ceil(durations*.95)-1)).limit(1)).scalar_one_or_none() if mode == "all" and durations else None
-            # 令牌覆盖率会纳入已保存的纯解析结果，并使用与
-            # 列表和统计完全相同的归属判断与筛选条件。列表或统计时绝不读取事件正文。
-            usage_conditions = [*self.conditions(actor, filters), TraceRow.STATUS.in_(TERMINAL),
-                TraceRow.SOURCE.not_in({"cache_refresh", "recognition_refresh", "cache_invalidate"})]
-            usage_columns = [func.sum(cast(JSONField(TraceRow.OUTCOME, "llm_usage", name), BigInteger)).label(name)
+            # 用量独立于识别历史，只按用户权限和日期筛选。
+            usage_conditions = [] if str(actor) == "0" else [UsageRow.ACTOR_ID == str(actor)]
+            if filters and "date_from" in filters:
+                usage_conditions.append(UsageRow.RECORDED_AT >= date_value(filters["date_from"]))
+            if filters and "date_to" in filters:
+                usage_conditions.append(UsageRow.RECORDED_AT < date_value(filters["date_to"], end=True))
+            usage_columns = [func.sum(cast(JSONField(UsageRow.USAGE_DATA, name), BigInteger)).label(name)
                 for name in (*TOKEN_FIELDS, "api_calls", "unknown_calls")]
-            complete = cast(JSONField(TraceRow.OUTCOME, "llm_usage", "usage_complete"), String).in_(("1", "true"))
+            complete = cast(JSONField(UsageRow.USAGE_DATA, "usage_complete"), String).in_(("1", "true"))
             usage_row = session.execute(select(*usage_columns, func.count().label("samples"),
                 func.sum(case((complete, 0), else_=1)).label("incomplete_records"))
-                .select_from(TraceRow).where(*usage_conditions)).mappings().one()
+                .select_from(UsageRow).where(*usage_conditions)).mappings().one()
             usage = {name: usage_row[name] if usage_row["samples"] else 0
                 for name in (*TOKEN_FIELDS, "api_calls", "unknown_calls")}
             usage["usage_complete"] = not usage_row["incomplete_records"]
@@ -188,4 +190,4 @@ class HistoryQuery:
                 "success_rate": counts.get("MATCHED", 0)/decisions if mode == "all" and decisions else None,
                 "p95_duration_ms": p95,
                 "llm_usage": usage, "llm_usage_incomplete_records": usage_row["incomplete_records"] or 0,
-                "coverage_description": "仅统计实际保留的识别记录；不包含未保留、已清理记录及缓存维护任务"}
+                "coverage_description": "以下识别指标仅统计已保存的记录，排除缓存维护任务"}

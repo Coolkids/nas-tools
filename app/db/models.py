@@ -421,6 +421,14 @@ class SEARCHTASK(Base):
     MESSAGE = Column(Text)
 
 
+class RECOGNITIONUSAGE(Base):
+    __tablename__ = "RECOGNITION_USAGE"
+    CALL_ID = Column(String(160), primary_key=True)
+    ACTOR_ID = Column(String(128), nullable=False, index=True)
+    RECORDED_AT = Column(String(32), nullable=False, index=True)
+    USAGE_DATA = Column(Text, nullable=False)
+
+
 class RECOGNITIONTRACE(Base):
     __tablename__ = "RECOGNITION_TRACE"
     REQUEST_ID = Column(String(128), primary_key=True)

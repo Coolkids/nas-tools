@@ -38,7 +38,7 @@ def _merge_query_rounds(plan, searches, later_plan, later):
 class RecognitionService:
     def analyze_v3(self, prepared, settings, *, runtime=None, budget=None,
                    api_key=None, tmdb_base_url=None, network_allowed=True, cache=True, episode=None,
-                   lookup_overrides=None, client=None, emit=None, relax_year=False):
+                   lookup_overrides=None, client=None, emit=None, relax_year=False, actor_id="0"):
         """S12–S15 分析 API；业务身份提交属于 S16。"""
         from app.media.recognition.budget import RecognitionBudget
         from app.media.recognition.parser_manager import ParserManager
@@ -60,7 +60,7 @@ class RecognitionService:
                 query_count=len(plan.items), skipped_count=len(plan.skipped), suppressed_count=len(plan.suppressed),
                 deferred_count=len(plan.deferred), complete=plan.complete, phase=phase, reason=None)
         budget = budget or RecognitionBudget(rec["timeouts"].get("total_ms"))
-        parsers = ParserManager(settings, runtime=runtime, budget=budget, emit=emit).run(prepared, network_allowed=network_allowed, cache=cache)
+        parsers = ParserManager(settings, runtime=runtime, budget=budget, emit=emit, actor_id=actor_id).run(prepared, network_allowed=network_allowed, cache=cache)
         episode = merge_episode_context(episode or resolve_episode(prepared.clean_title,
             secondary_title=prepared.clean_secondary_title), parsers.results)
         lookup = parsers.results

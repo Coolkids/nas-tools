@@ -75,3 +75,18 @@ def parser_metadata(options, raw=None, *, cached=False, skipped=False):
         "model": str(options.get("model", ""))[:512], "extraction_mode": mode, "prompt_version": prompt_version(mode),
         "usage": usage, "attempts": attempts, "cache_hit": cached,
         **{name: deepcopy(raw[name]) for name in ("format", "token_parameter", "downgrades", "metadata_warnings") if name in raw}}
+
+
+def record_usage(usage, actor_id="0", call_id=None):
+    """独立保存调用用量，缓存命中和未发起的请求不写入。"""
+    if not usage or usage.get("api_calls") == 0:
+        return
+    try:
+        from app.db.models import RECOGNITIONUSAGE
+        from app.media.recognition.repository import RecognitionRepository, encode, utc_now
+        with RecognitionRepository().transaction(lock=False) as (session, _):
+            session.add(RECOGNITIONUSAGE(CALL_ID=call_id or uuid.uuid4().hex,
+                ACTOR_ID=str(actor_id), RECORDED_AT=utc_now(), USAGE_DATA=encode(usage)))
+    except Exception as error:
+        import log
+        log.warn(f"【Recognition】写入 Token 用量失败：{type(error).__name__}")

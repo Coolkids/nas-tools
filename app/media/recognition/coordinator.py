@@ -409,6 +409,7 @@ class RecognitionCoordinator:
                         node = payload.pop("node_id", payload.get("provider_id", "parser"))
                         trace.emit(node, event, payload.get("status", "success"), payload)
                     analysis = recognition_service.analyze_v3(lookup, self.settings, runtime=self._runtime(), budget=budget,
+                        actor_id=trace.input.get("actor_id", "0"),
                         network_allowed=True, cache=cache and not revalidate, episode=episode_input, lookup_overrides=overrides, client=client, emit=emit,
                         relax_year=not strict and str(self.settings.get("app", {}).get("rmt_match_mode") or "normal").lower() == "normal")
                     ranked = analysis["ranking"]

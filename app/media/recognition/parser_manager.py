@@ -10,7 +10,7 @@ from app.media.recognition.provider_schema import normalized, signature
 from app.media.recognition.registry import registry
 from app.media.recognition.runtime import WorkItem, ResourceBusy, get_runtime
 from app.media.recognition import cache as parse_cache
-from app.media.recognition.llm_usage import parser_metadata
+from app.media.recognition.llm_usage import parser_metadata, record_usage
 from app.media.recognition.llm_protocol import RELEASE_FIELDS
 
 
@@ -26,7 +26,8 @@ class ParserBatch:
 
 
 class ParserManager:
-    def __init__(self, settings, *, runtime=None, budget=None, emit=None):
+    def __init__(self, settings, *, runtime=None, budget=None, emit=None, actor_id="0"):
+        self.actor_id = actor_id
         self.settings = settings.get("recognition", settings)
         self.runtime = runtime
         self.budget = budget or RecognitionBudget((self.settings.get("timeouts") or {}).get("total_ms"))
@@ -161,6 +162,8 @@ class ParserManager:
         if "openai" in results and results["openai"].llm is None:
             results["openai"] = replace(results["openai"], llm=parser_metadata(config["openai"], provider_raw.get("openai"),
                                                                             skipped="openai" not in pending))
+            llm = results["openai"].llm
+            record_usage(llm["usage"], self.actor_id, llm["call_id"])
         ordered = tuple(results[key] for key in selected)
         for result in ordered:
             self.emit("parser_finished", provider_id=result.provider_id, status=result.status,

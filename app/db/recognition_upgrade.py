@@ -188,7 +188,7 @@ def upgrade_engine(engine, root, settings, *, target="head", active=True, checkp
     if len(versions) != 1 or scripts.get_revision(versions[0]) is None:
         raise RuntimeError("数据库结构版本无效，拒绝升级")
     # 新增表之前先完成原有识别迁移，包括备份验证和中断恢复。
-    additive = {"fd3a4b5c6d7e", "fe4b5c6d7e8f", "ff5c6d7e8f90"}
+    additive = {"fd3a4b5c6d7e", "fe4b5c6d7e8f", "ff5c6d7e8f90", "a1607e8f9012"}
     if head in additive and versions[0] not in additive:
         upgrade_engine(engine, root, settings, target=REVISION, active=active, checkpoint=checkpoint)
         versions = _versions(engine)
