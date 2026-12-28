@@ -42,7 +42,10 @@ def recognition_v3_defaults():
     return {
         "recognition": {
             "schema_version": 3,
-            "pricing": dict.fromkeys(RATE_NAMES),
+            "pricing": {
+                "idle_hit": "0.02", "idle_miss": "1", "idle_output": "4",
+                "peak_hit": "0.04", "peak_miss": "2", "peak_output": "8",
+            },
             "execution": {
                 "mode": "complete_parallel",
                 "progressive_early_stop": False,
