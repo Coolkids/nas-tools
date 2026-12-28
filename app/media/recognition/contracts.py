@@ -237,6 +237,7 @@ class Candidate:
     score: float | None = None
     rank: int | None = None
     gap: float | None = None
+    has_competitor: bool | None = None
 
     def __post_init__(self):
         _positive_identity(self.media_type, self.tmdb_id)

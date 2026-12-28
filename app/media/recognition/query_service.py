@@ -9,7 +9,7 @@ from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql.functions import FunctionElement
 
 from app.db.models import RECOGNITIONTRACE as TraceRow, RECOGNITIONUSAGE as UsageRow, RECOGNITIONEVENT as EventRow, RECOGNITIONCANDIDATE as CandidateRow
-from app.media.recognition.repository import RecognitionRepository, TERMINAL
+from app.media.recognition.repository import RecognitionRepository, TERMINAL, restore_trace_scope
 from app.media.recognition.llm_usage import TOKEN_FIELDS
 from app.media.recognition.billing import BEIJING, amount
 
@@ -138,8 +138,14 @@ class HistoryQuery:
             states = {}
             for node_id, status, seq in nodes:
                 states[node_id] = {"status": status, "seq": seq}
+            trace_input = json.loads(row[7])
+            if trace_input.get("scope") is None and "identity" in states:
+                events = session.execute(select(EventRow.PAYLOAD).where(
+                    EventRow.REQUEST_ID == request_id, EventRow.NODE_ID == "identity",
+                    EventRow.SEQ <= row[9]).order_by(EventRow.SEQ)).scalars()
+                restore_trace_scope(request_id, trace_input, (json.loads(raw) for raw in events))
             return {"request_id": row[0], "started_at": row[1], "finished_at": row[2], "status": row[3],
-                "retention": row[4], "source": row[5], "version": row[6], "input": json.loads(row[7]),
+                "retention": row[4], "source": row[5], "version": row[6], "input": trace_input,
                 "outcome": json.loads(row[8]), "last_seq": row[9] or 0, "nodes": states, "durability": "persistent"}
 
     def events(self, request_id, after_seq=0, limit=100):

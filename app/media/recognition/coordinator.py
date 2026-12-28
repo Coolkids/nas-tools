@@ -421,7 +421,7 @@ class RecognitionCoordinator:
                     if ranked.status == RecognitionStatus.MATCHED:
                         adopt_episode(ranked.episode)
                     trace.candidates = [{"media_type": c.media_type, "tmdb_id": c.tmdb_id, "title": c.title[:512],
-                        "rank": c.rank, "score": c.score, "gap": c.gap, "scores": c.scores,
+                        "rank": c.rank, "score": c.score, "gap": c.gap, "has_competitor": c.has_competitor, "scores": c.scores,
                         "available_weights": c.available_weights, "hard_reject": c.hard_reject,
                         "title_checks": c.search_fields.get("_title_checks", []),
                         "episode_context": c.search_fields.get("_episode_context"),

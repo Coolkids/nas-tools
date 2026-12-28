@@ -1,13 +1,14 @@
 """为 V3 历史记录和运维控制提供简短、可移植的事务。"""
 
 from contextlib import contextmanager
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 import json
 import re
 import time
 
 from sqlalchemy import delete, exists, func, select, update
-from sqlalchemy.orm import Session, aliased
+from sqlalchemy.orm import Session, aliased, undefer
 
 from app.db.manager import DATABASE
 from app.db.models import (
@@ -31,6 +32,32 @@ def encode(value):
     if len(wire.encode()) > 2 * 1024 * 1024:
         raise ValueError("recognition payload exceeds 2 MiB")
     return wire
+
+
+def _fill_missing_scope(trace_input, scope):
+    if trace_input.get("scope") is not None or not isinstance(scope, dict):
+        return False
+    from app.media.recognition.identity import IdentityScope
+    try:
+        if asdict(IdentityScope(**scope)) != scope:
+            return False
+    except (TypeError, ValueError):
+        return False
+    trace_input["scope"] = scope
+    return True
+
+
+def restore_trace_scope(request_id, trace_input, events):
+    """旧记录只在同一请求的身份事件中保存了确认范围，读取时补全。"""
+    if trace_input.get("scope") is not None:
+        return
+    for event in events:
+        if (event.get("request_id") != request_id or event.get("node_id") != "identity"
+                or event.get("event_type") != "identity_scope" or event.get("status") != "success"):
+            continue
+        payload = event.get("payload")
+        if isinstance(payload, dict) and _fill_missing_scope(trace_input, payload.get("scope")):
+            return
 
 
 def live_task_reservation(now=None):
@@ -90,7 +117,8 @@ class RecognitionRepository:
                 if (task is None or task.OWNER_ID != task_fence["owner"] or task.LEASE_UNTIL <= time.time()
                         or control.get("generation") != task_fence["generation"] or control.get("schema_version") != 3):
                     return False
-            existing = session.get(TraceRow, trace["request_id"])
+            trace_input = trace.get("input", {})
+            existing = session.get(TraceRow, trace["request_id"], options=[undefer(TraceRow.INPUT)])
             finished = trace.get("finished_at")
             if (finished and state.CLEAR_FINISHED_BEFORE and finished <= state.CLEAR_FINISHED_BEFORE
                     and (existing is None or not self._protected(session, existing))):
@@ -103,13 +131,18 @@ class RecognitionRepository:
                 existing = TraceRow(REQUEST_ID=trace["request_id"], STARTED_AT=trace["started_at"],
                     STARTED_MONOTONIC_NS=trace["started_monotonic_ns"], STATUS=status, RECORD_MODE=mode,
                     SOURCE=trace.get("source", "unknown"), VERSION=0, EXPORT_UNTIL=0,
-                    INPUT=encode(trace.get("input", {})))
+                    INPUT=encode(trace_input))
                 session.add(existing)
                 session.flush()
             elif existing.STARTED_AT != trace["started_at"]:
                 raise ValueError("trace start time is immutable")
             elif existing.STATUS in TERMINAL and existing.STATUS != status:
                 raise ValueError("terminal trace cannot transition backwards")
+            elif trace_input.get("scope") is not None:
+                # “记录全部”会在解析作品前建档，后续只补入确认范围，保留原始请求和归属。
+                saved_input = json.loads(existing.INPUT)
+                if _fill_missing_scope(saved_input, trace_input["scope"]):
+                    existing.INPUT = encode(saved_input)
             existing.STATUS, existing.FINISHED_AT = status, finished
             existing.OUTCOME = encode(trace.get("outcome"))
             existing.VERSION += 1
@@ -145,13 +178,16 @@ class RecognitionRepository:
             row = session.get(TraceRow, request_id)
             if row is None:
                 return None
-            events = session.execute(select(EventRow).where(EventRow.REQUEST_ID == request_id).order_by(EventRow.SEQ)).scalars()
+            events = [json.loads(raw) for raw in session.execute(select(EventRow.PAYLOAD).where(
+                EventRow.REQUEST_ID == request_id).order_by(EventRow.SEQ)).scalars()]
+            trace_input = json.loads(row.INPUT)
+            restore_trace_scope(request_id, trace_input, events)
             candidates = session.execute(select(CandidateRow).where(CandidateRow.REQUEST_ID == request_id).order_by(CandidateRow.RANK)).scalars()
             return {"request_id": request_id, "started_at": row.STARTED_AT, "finished_at": row.FINISHED_AT,
                     "started_monotonic_ns": row.STARTED_MONOTONIC_NS, "status": row.STATUS,
                     "mode": row.RECORD_MODE, "source": row.SOURCE, "version": row.VERSION,
-                    "input": json.loads(row.INPUT), "outcome": json.loads(row.OUTCOME),
-                    "events": [json.loads(item.PAYLOAD) for item in events],
+                    "input": trace_input, "outcome": json.loads(row.OUTCOME),
+                    "events": events,
                     "candidates": [json.loads(item.PAYLOAD) for item in candidates]}
 
     def export_lease(self, request_ids, seconds=60):

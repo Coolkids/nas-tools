@@ -192,7 +192,8 @@ class CandidateRanker:
         details.extend({"code": "parser_names_mismatch", **check}
             for check in top.search_fields["_title_checks"] if check["similarity"] < check["threshold"])
         group = [c for c in allowed if ordering(c)[1] == ordering(top)[1]]
-        top.gap = top.score-group[1].score if len(group) > 1 else 1
+        top.has_competitor = len(group) > 1
+        top.gap = top.score-group[1].score if top.has_competitor else 1
         if top.scores["name_similarity"] < settings["min_name_similarity"]:
             reason = "insufficient_title_similarity"
         elif top.scores["title_conflict"] or conflicts or top_episode and top_episode.review_reason:
