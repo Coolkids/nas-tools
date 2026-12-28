@@ -9,7 +9,7 @@ from app.media.recognition.records import current_recorder, recognition_config, 
 from app.media.tmdbv3api import TMDb, Search, Movie, TV, Person, Find, Discover, Trending, Episode, Genre
 from app.utils import EpisodeFormat, StringUtils
 from app.utils.types import MediaType
-from config import Config, TMDB_IMAGE_ORIGINAL_URL, DEFAULT_TMDB_PROXY, \
+from config import Config, TMDB_IMAGE_ORIGINAL_URL, TMDB_IMAGE_W1280_URL, DEFAULT_TMDB_PROXY, \
     TMDB_IMAGE_FACE_URL, TMDB_PEOPLE_PROFILE_URL, TMDB_IMAGE_W500_URL
 
 
@@ -351,7 +351,7 @@ class Media:
                 typestr = 'MOV' if info.get("media_type") == "movie" else 'TV'
                 title = info.get("title") if info.get("media_type") == "movie" else info.get("name")
 
-            ret_infos.append({
+            item = {
                 'id': tmdbid,
                 'orgid': tmdbid,
                 'tmdbid': tmdbid,
@@ -362,7 +362,13 @@ class Media:
                 'vote': vote,
                 'image': image,
                 'overview': overview
-            })
+            }
+            if not mtype:
+                # 混合趋势列表使用横图展示精选，动画类型不改变原有搜索和订阅类型。
+                path = info.get("backdrop_path")
+                item['backdrop'] = TMDB_IMAGE_W1280_URL % path if path else ""
+                item['animated'] = 16 in (info.get("genre_ids") or [])
+            ret_infos.append(item)
 
         return ret_infos
 
@@ -460,7 +466,7 @@ class Media:
         if not self.movie:
             return []
         from app.utils import TmdbTrendingCache
-        cache_key = f"trending_week:{page}"
+        cache_key = f"trending_week:v2:{page}"
         cached = TmdbTrendingCache.get(cache_key)
         if cached is not None:
             return cached

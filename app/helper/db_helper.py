@@ -1502,16 +1502,14 @@ class DbHelper:
         """
         if not media_info:
             return
-        if not media_info.title or not media_info.tmdb_id:
-            return
-        # 按类型和 TMDB ID 区分同名作品，标题变更时同步更新。
+        # 每次成功添加任务都保留独立记录，同一作品的不同集或版本不能相互覆盖。
         values = dict(
-            TITLE=media_info.title,
+            TITLE=media_info.title or media_info.org_string or "未命名资源",
             YEAR=self._identifier_string(media_info.year),
-            TYPE=media_info.type.value,
+            TYPE=(media_info.type or MediaType.UNKNOWN).value,
             TMDBID=self._identifier_string(media_info.tmdb_id),
             VOTE=media_info.vote_average,
-            POSTER=media_info.get_poster_image(),
+            POSTER=media_info.get_poster_image() if media_info.tmdb_id else "",
             OVERVIEW=media_info.overview,
             TORRENT=media_info.org_string,
             ENCLOSURE=media_info.enclosure,
@@ -1519,11 +1517,7 @@ class DbHelper:
             DATE=time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.time())),
             SITE=media_info.site
         )
-        updated = self._db.query(DOWNLOADHISTORY).filter(
-            DOWNLOADHISTORY.TMDBID == values["TMDBID"], DOWNLOADHISTORY.TYPE == values["TYPE"]
-        ).update(values)
-        if not updated:
-            self._db.insert(DOWNLOADHISTORY(**values))
+        self._db.insert(DOWNLOADHISTORY(**values))
 
     def get_download_history(self, date=None, hid=None, num=30, page=1):
         """
@@ -1543,8 +1537,8 @@ class DbHelper:
                 DOWNLOADHISTORY.DATE.desc(), DOWNLOADHISTORY.ID.desc()
             ).limit(num).offset(offset).all()
 
-    def get_download_history_page(self, page_size=30, cursor=None):
-        """Read a stable keyset page without counting the full download history."""
+    def get_download_history_page(self, page_size=30, cursor=None, keyword=None):
+        """先筛选下载历史，再按下载时间和记录编号倒序翻页。"""
         try:
             page_size = int(page_size)
         except (TypeError, ValueError) as error:
@@ -1553,6 +1547,13 @@ class DbHelper:
             raise ValueError("下载历史分页大小必须介于 1 和 200 之间")
 
         query = self._db.query(DOWNLOADHISTORY)
+        term = str(keyword or "").strip()
+        if term:
+            query = query.filter(or_(
+                DOWNLOADHISTORY.TITLE.contains(term, autoescape=True),
+                DOWNLOADHISTORY.SITE.contains(term, autoescape=True),
+                DOWNLOADHISTORY.TORRENT.contains(term, autoescape=True),
+            ))
         if cursor is not None:
             if not isinstance(cursor, dict) or set(cursor) != {"date", "id"}:
                 raise ValueError("下载历史游标格式无效")

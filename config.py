@@ -55,6 +55,7 @@ DEFAULT_OCR_SERVER = 'https://nastool.cn'
 DEFAULT_TMDB_PROXY = 'https://tmdb.nastool.cn'
 # TMDB图片地址
 TMDB_IMAGE_W500_URL = 'https://image.tmdb.org/t/p/w500%s'
+TMDB_IMAGE_W1280_URL = 'https://image.tmdb.org/t/p/w1280%s'
 TMDB_IMAGE_ORIGINAL_URL = 'https://image.tmdb.org/t/p/original%s'
 TMDB_IMAGE_FACE_URL = 'https://image.tmdb.org/t/p/h632%s'
 TMDB_PEOPLE_PROFILE_URL = 'https://www.themoviedb.org/person/%s'

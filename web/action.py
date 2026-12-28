@@ -2759,13 +2759,14 @@ class WebAction:
 
         # 补充存在与订阅状态
         filetransfer = FileTransfer()
+        flags = {}
         for res in res_list:
-            fav, rssid = filetransfer.get_media_exists_flag(mtype=res.get("type") or Type,
-                                                            title=res.get(
-                                                                "title"),
-                                                            year=res.get(
-                                                                "year"),
-                                                            mediaid=res.get("id"))
+            key = (res.get("type") or Type, res.get("title"), res.get("year"), res.get("id"))
+            if Type == "DOWNLOADED" and not res.get("id"):
+                continue
+            if key not in flags:
+                flags[key] = filetransfer.get_media_exists_flag(*key)
+            fav, rssid = flags[key]
             res.update({
                 'fav': fav,
                 'rssid': rssid
@@ -2780,7 +2781,8 @@ class WebAction:
         if cursor_mode:
             try:
                 Items, next_cursor = self.dbhelper.get_download_history_page(
-                    page_size=data.get("page_size", 30), cursor=data.get("cursor"))
+                    page_size=data.get("page_size", 30), cursor=data.get("cursor"),
+                    keyword=data.get("keyword"))
             except ValueError as error:
                 return {"code": 1, "msg": str(error), "Items": []}
         else:
@@ -2789,6 +2791,8 @@ class WebAction:
             next_cursor = None
         if Items:
             response = {"code": 0, "Items": [{
+                'history_id': item.ID,
+                'resource': item.TORRENT or "",
                 'id': item.TMDBID,
                 'orgid': item.TMDBID,
                 'tmdbid': item.TMDBID,
