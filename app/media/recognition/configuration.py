@@ -8,6 +8,8 @@ from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import math
+import re
+from app.media.recognition.billing import RATE_NAMES
 from urllib.parse import urlsplit
 
 from app.media.recognition.settings import (
@@ -40,6 +42,7 @@ def recognition_v3_defaults():
     return {
         "recognition": {
             "schema_version": 3,
+            "pricing": dict.fromkeys(RATE_NAMES),
             "execution": {
                 "mode": "complete_parallel",
                 "progressive_early_stop": False,
@@ -155,6 +158,11 @@ def validate_recognition_v3(config):
     for section in ("execution", "timeouts", "providers", "query", "matching", "cache",
                     "cache_v3", "records", "tracing"):
         _object(rec.get(section), f"recognition.{section}")
+    pricing = _object(rec.get("pricing", {}), "recognition.pricing")
+    for name, value in pricing.items():
+        if name not in RATE_NAMES or (value is not None and (
+                not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,9}(?:[.][0-9]{1,7})?", value))):
+            raise RecognitionConfigurationError(f"recognition.pricing.{name}", "单价须为非负数，整数最多9位，小数最多7位")
     execution = rec["execution"]
     if "implementation" in execution:
         raise RecognitionConfigurationError("recognition.execution.implementation", "已移除此选项，统一使用多引擎识别")

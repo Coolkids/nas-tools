@@ -205,7 +205,8 @@ def test_openai_connection(options=None, api_key=None, expected_version=None):
     parsed = work.value if work.status == "success" else None
     raw = parsed.raw_result if parsed is not None and isinstance(parsed.raw_result, dict) else {}
     from app.media.recognition.llm_usage import record_usage
-    record_usage(raw.get("usage"))
+    record_usage(raw.get("usage"), attempts=raw.get("attempts", []),
+                 prices=settings["recognition"]["pricing"], source="probe")
     return {"status": parsed.status if parsed is not None else work.status,
             "error": parsed.error if parsed is not None else work.reason,
             "duration_ms": parsed.elapsed_ms if parsed is not None else None,

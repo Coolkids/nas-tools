@@ -81,6 +81,8 @@ def paging():
 def filters(paged=True):
     allowed = {"title", "status", "type", "cache_hit", "duration_min_ms", "duration_max_ms", "date_from", "date_to",
                "source", "provider_id", "action_type", "reason"}
+    if not paged:
+        allowed.add("usage_source")
     if set(request.args)-allowed-({"page", "page_size"} if paged else set()):
         raise ValueError("invalid_query_fields")
     value = {key: request.args[key] for key in allowed if key in request.args}

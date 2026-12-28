@@ -4,13 +4,14 @@ from datetime import datetime, timedelta, timezone
 import json
 import math
 
-from sqlalchemy import String, Float, BigInteger, cast, func, select, case
+from sqlalchemy import String, Float, cast, func, select
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql.functions import FunctionElement
 
 from app.db.models import RECOGNITIONTRACE as TraceRow, RECOGNITIONUSAGE as UsageRow, RECOGNITIONEVENT as EventRow, RECOGNITIONCANDIDATE as CandidateRow
 from app.media.recognition.repository import RecognitionRepository, TERMINAL
 from app.media.recognition.llm_usage import TOKEN_FIELDS
+from app.media.recognition.billing import BEIJING, amount
 
 
 class JSONField(FunctionElement):
@@ -169,25 +170,65 @@ class HistoryQuery:
             durations = session.execute(select(func.count()).select_from(TraceRow).where(*conditions, duration.is_not(None))).scalar_one()
             p95 = session.execute(select(duration).where(*conditions, duration.is_not(None)).order_by(duration, TraceRow.REQUEST_ID)
                 .offset(max(0, math.ceil(durations*.95)-1)).limit(1)).scalar_one_or_none() if mode == "all" and durations else None
-            # 用量独立于识别历史，只按用户权限和日期筛选。
+            # 用量独立于识别历史，按用户权限、日期和可选调用来源筛选。
             usage_conditions = [] if str(actor) == "0" else [UsageRow.ACTOR_ID == str(actor)]
             if filters and "date_from" in filters:
                 usage_conditions.append(UsageRow.RECORDED_AT >= date_value(filters["date_from"]))
             if filters and "date_to" in filters:
                 usage_conditions.append(UsageRow.RECORDED_AT < date_value(filters["date_to"], end=True))
-            usage_columns = [func.sum(cast(JSONField(UsageRow.USAGE_DATA, name), BigInteger)).label(name)
-                for name in (*TOKEN_FIELDS, "api_calls", "unknown_calls")]
-            complete = cast(JSONField(UsageRow.USAGE_DATA, "usage_complete"), String).in_(("1", "true"))
-            usage_row = session.execute(select(*usage_columns, func.count().label("samples"),
-                func.sum(case((complete, 0), else_=1)).label("incomplete_records"))
-                .select_from(UsageRow).where(*usage_conditions)).mappings().one()
-            usage = {name: usage_row[name] if usage_row["samples"] else 0
-                for name in (*TOKEN_FIELDS, "api_calls", "unknown_calls")}
-            usage["usage_complete"] = not usage_row["incomplete_records"]
+            usage, trend, incomplete = usage_summary(session, usage_conditions, filters or {})
         decisions = sum(counts.get(key, 0) for key in ("MATCHED", "FAILED", "TIMEOUT", "REVIEW_REQUIRED"))
         return {"counts": counts, "saved_count": total, "record_mode": mode, "coverage": "saved_records",
                 "population_complete": False, "metrics_scope": "saved_records_only",
                 "success_rate": counts.get("MATCHED", 0)/decisions if mode == "all" and decisions else None,
                 "p95_duration_ms": p95,
-                "llm_usage": usage, "llm_usage_incomplete_records": usage_row["incomplete_records"] or 0,
+                "llm_usage": usage, "llm_usage_incomplete_records": incomplete, "usage_trend": trend,
                 "coverage_description": "以下识别指标仅统计已保存的记录，排除缓存维护任务"}
+
+
+def usage_summary(session, conditions, filters):
+    """流式合计，兼容没有价格、来源或缓存字段的历史用量。"""
+    source = filters.get("usage_source")
+    if source:
+        if source not in {"resolve", "parse_only", "probe"}:
+            raise ValueError("invalid_usage_source")
+        conditions.append(JSONField(UsageRow.USAGE_DATA, "source") == source)
+    start, end = filters.get("date_from"), filters.get("date_to")
+    pattern = "%Y-%m"
+    if start and end:
+        span = datetime.fromisoformat(date_value(end, True)) - datetime.fromisoformat(date_value(start))
+        if span <= timedelta(days=1):
+            pattern = "%Y-%m-%d %H:00"
+        elif span <= timedelta(days=93):
+            pattern = "%Y-%m-%d"
+    keys = (*TOKEN_FIELDS, "api_calls", "unknown_calls")
+    total, groups = {}, {}
+    incomplete = 0
+    query = select(UsageRow.RECORDED_AT, UsageRow.USAGE_DATA).where(*conditions).execution_options(yield_per=512)
+    for stamp, raw in session.execute(query):
+        item = json.loads(raw)
+        label = datetime.fromisoformat(stamp).astimezone(BEIJING).strftime(pattern)
+        group = groups.setdefault(label, {})
+        incomplete += int(not item.get("usage_complete"))
+        for target in (total, group):
+            for key in keys:
+                if item.get(key) is not None:
+                    target[key] = target.get(key, 0) + item[key]
+            if item.get("cost_units") is None:
+                target["unpriced"] = target.get("unpriced", 0) + (item.get("api_calls") or 1)
+            else:
+                key = item["period"]
+                target[key] = target.get(key, 0) + item["cost_units"]
+            if item.get("cache_estimated"):
+                target["cache_estimated"] = True
+
+    def finish(data):
+        priced = "peak" in data or "idle" in data or not data
+        peak, idle = data.get("peak", 0), data.get("idle", 0)
+        return {**{key: data.get(key, None if data else 0) for key in keys},
+                "peak": amount(peak) if priced else None, "idle": amount(idle) if priced else None,
+                "cost": amount(peak + idle) if priced else None, "unpriced": data.get("unpriced", 0),
+                "cache_estimated": data.get("cache_estimated", False)}
+
+    return {**finish(total), "usage_complete": not incomplete}, [
+        {"label": label, **finish(data)} for label, data in sorted(groups.items())], incomplete

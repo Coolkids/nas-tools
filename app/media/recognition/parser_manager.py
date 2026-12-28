@@ -26,7 +26,8 @@ class ParserBatch:
 
 
 class ParserManager:
-    def __init__(self, settings, *, runtime=None, budget=None, emit=None, actor_id="0"):
+    def __init__(self, settings, *, runtime=None, budget=None, emit=None, actor_id="0", usage_source="resolve"):
+        self.usage_source = usage_source
         self.actor_id = actor_id
         self.settings = settings.get("recognition", settings)
         self.runtime = runtime
@@ -163,7 +164,8 @@ class ParserManager:
             results["openai"] = replace(results["openai"], llm=parser_metadata(config["openai"], provider_raw.get("openai"),
                                                                             skipped="openai" not in pending))
             llm = results["openai"].llm
-            record_usage(llm["usage"], self.actor_id, llm["call_id"])
+            record_usage(llm["usage"], self.actor_id, llm["call_id"], attempts=llm["attempts"],
+                         prices=self.settings.get("pricing"), source=self.usage_source)
         ordered = tuple(results[key] for key in selected)
         for result in ordered:
             self.emit("parser_finished", provider_id=result.provider_id, status=result.status,

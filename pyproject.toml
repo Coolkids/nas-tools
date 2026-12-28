@@ -59,6 +59,7 @@ dependencies = [
     "transmission-rpc==7.0.13",
     "mcp==2.4.1",
     "uvicorn==0.58.0",
+    "chinese-calendar==1.12.1",
 ]
 
 [dependency-groups]

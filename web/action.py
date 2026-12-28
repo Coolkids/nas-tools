@@ -5318,10 +5318,10 @@ class WebAction:
         helper = DbHelper()
         if created_from:
             datetime.datetime.strptime(created_from, "%Y-%m-%d")
-            created_from += " 00:00:00.000000"
+            created_from += " 00:00:00.000000+08:00"
         if created_to:
             datetime.datetime.strptime(created_to, "%Y-%m-%d")
-            created_to += " 23:59:59.999999"
+            created_to += " 23:59:59.999999+08:00"
         yield from LegacyHistory(RecognitionRepository(helper._db.database_manager)).export(
             title=(title or "").strip(), source=(source or "").strip(), status=(status or "").strip(),
             provider_id=(provider_id or "").strip(), action_type=(action_type or "").strip(), reason=(reason or "").strip(),

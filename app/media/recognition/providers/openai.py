@@ -1,6 +1,7 @@
 """使用 Chat Completions 提取信息，并进行明确且有界的兼容性协商。"""
 
 from collections import OrderedDict
+from datetime import datetime, timezone
 import hashlib
 import json
 from threading import RLock
@@ -147,7 +148,8 @@ class OpenAIRecognizer(MediaNameRecognizer):
                         # 输出预算内，而不是把预算消耗在思考令牌上。
                         payload["thinking"] = {"type": "disabled"}
                     attempt_started = time.monotonic()
-                    attempt = {"attempt_index": len(attempts)+1, "http_status": None, "finish_reason": None,
+                    attempt = {"started_at": datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z"),
+                        "attempt_index": len(attempts)+1, "http_status": None, "finish_reason": None,
                         "latency_ms": 0, "usage": extract_usage(None)}
                     attempts.append(attempt)
                     with session.post(url, headers=headers, json=payload, timeout=timeout, stream=True,

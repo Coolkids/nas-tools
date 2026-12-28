@@ -296,7 +296,7 @@ def _record_meta_parse(recorder, title, subtitle, mtype, apply_custom_words,
         def emit(event, provider_id=None, status=None, **payload):
             if recorder is not None:
                 recorder.action(event, provider_id=provider_id, status=status, output=payload)
-        batch = ParserManager(settings, budget=budget, emit=emit,
+        batch = ParserManager(settings, budget=budget, emit=emit, usage_source="parse_only",
                               actor_id=recorder.actor_id if recorder is not None else "0").run(prepared,
             network_allowed=profile_network_allowed("parse_only", settings["recognition"]))
         episode_context = merge_episode_context(resolve_episode(title, secondary_title=subtitle), batch.results)

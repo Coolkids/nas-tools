@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 import uuid
+from app.media.recognition.billing import charge, totals
 
 TOKEN_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens", "prompt_cache_hit_tokens",
                 "prompt_cache_miss_tokens", "reasoning_tokens")
@@ -28,6 +29,14 @@ def extract_usage(response):
             nested = data.get(container)
             if result[name] is None and isinstance(nested, dict):
                 result[name] = token_count(nested.get(field))
+    prompt = result["prompt_tokens"]
+    if prompt is not None:
+        if result["completion_tokens"] is not None and result["total_tokens"] is None:
+            result["total_tokens"] = prompt + result["completion_tokens"]
+        for key, other in (("prompt_cache_hit_tokens", "prompt_cache_miss_tokens"),
+                           ("prompt_cache_miss_tokens", "prompt_cache_hit_tokens")):
+            if result[key] is None and result[other] is not None and result[other] <= prompt:
+                result[key] = prompt - result[other]
     return result
 
 
@@ -52,6 +61,7 @@ def combine_usage(items):
     result = sum_usage(items)
     result["api_calls"] = None if any(item.get("api_calls") is None for item in items) else sum(item["api_calls"] for item in items)
     result["unknown_calls"] = sum(item.get("unknown_calls", 0) for item in items)
+    result.update(totals(items))
     result["usage_complete"] = all(item.get("usage_complete") is True for item in items)
     return result
 
@@ -65,7 +75,7 @@ def parser_metadata(options, raw=None, *, cached=False, skipped=False):
     for item in (raw.get("attempts") or [])[:4]:
         if not isinstance(item, dict):
             continue
-        attempts.append({"attempt_index": len(attempts)+1, "http_status": token_count(item.get("http_status")),
+        attempts.append({"started_at": item.get("started_at"), "attempt_index": len(attempts)+1, "http_status": token_count(item.get("http_status")),
             "finish_reason": item.get("finish_reason") if item.get("finish_reason") in {"stop", "length", "content_filter", "tool_calls", "insufficient_system_resource"} else None,
             "latency_ms": token_count(item.get("latency_ms")), "usage": extract_usage({"usage": item.get("usage")})})
     usage = attempt_usage(attempts)
@@ -77,16 +87,29 @@ def parser_metadata(options, raw=None, *, cached=False, skipped=False):
         **{name: deepcopy(raw[name]) for name in ("format", "token_parameter", "downgrades", "metadata_warnings") if name in raw}}
 
 
-def record_usage(usage, actor_id="0", call_id=None):
+def record_usage(usage, actor_id="0", call_id=None, *, attempts=(), prices=None, source="resolve"):
     """独立保存调用用量，缓存命中和未发起的请求不写入。"""
     if not usage or usage.get("api_calls") == 0:
         return
     try:
         from app.db.models import RECOGNITIONUSAGE
         from app.media.recognition.repository import RecognitionRepository, encode, utc_now
+        call_id = call_id or uuid.uuid4().hex
+        rows = []
+        for attempt in attempts:
+            part = attempt_usage([attempt])
+            started = attempt.get("started_at")
+            if started:
+                charge(part, started, prices or {})
+            part["unpriced"] = int("cost" not in part)
+            attempt["usage"] = part
+            rows.append((started or utc_now(), part))
+        if rows:
+            usage.update(totals([part for _, part in rows]))
         with RecognitionRepository().transaction(lock=False) as (session, _):
-            session.add(RECOGNITIONUSAGE(CALL_ID=call_id or uuid.uuid4().hex,
-                ACTOR_ID=str(actor_id), RECORDED_AT=utc_now(), USAGE_DATA=encode(usage)))
+            for index, (timestamp, part) in enumerate(rows or [(utc_now(), usage)]):
+                session.add(RECOGNITIONUSAGE(CALL_ID=f"{call_id}:{index}" if index else call_id,
+                    ACTOR_ID=str(actor_id), RECORDED_AT=timestamp, USAGE_DATA=encode({**part, "source": source})))
     except Exception as error:
         import log
         log.warn(f"【Recognition】写入 Token 用量失败：{type(error).__name__}")
