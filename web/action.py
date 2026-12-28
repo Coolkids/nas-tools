@@ -5448,8 +5448,29 @@ class WebAction:
             "type") in MovieTypes else MediaType.TV
         if not tmdbid:
             return {"code": 1, "msg": "未指定媒体ID"}
-        media_info = WebUtils.get_mediainfo_from_id(
-            mtype=mtype, mediaid=tmdbid)
+        if mtype == MediaType.MOVIE and str(tmdbid).startswith("DB:"):
+            doubanid = tmdbid[3:]
+            info = DouBan().get_douban_detail(doubanid=doubanid, mtype=mtype)
+            if not info:
+                return {"code": 1, "msg": "无法查询到豆瓣电影详情"}
+            media_info = WebUtils.match_douban_media(info, doubanid, mtype)
+            if not media_info or not media_info.tmdb_info:
+                media_info = WebUtils.search_douban_movie(info, doubanid)
+            if not media_info or not media_info.tmdb_info:
+                # 尚未匹配到 TMDB 时保留豆瓣详情，避免把豆瓣编号用于 TMDB 查询。
+                return {"code": 0, "data": {
+                    "tmdbid": "",
+                    "douban_id": doubanid,
+                    "title": info.get("title"),
+                    "year": info.get("year"),
+                    "image": info.get("cover_url") or (info.get("pic") or {}).get("large"),
+                    "vote": (info.get("rating") or {}).get("value"),
+                    "genres": " / ".join(info.get("genres") or []),
+                    "overview": info.get("intro") or info.get("summary"),
+                    "douban_link": Media.get_detail_url(mtype, tmdbid)
+                }}
+        else:
+            media_info = WebUtils.get_mediainfo_from_id(mtype=mtype, mediaid=tmdbid)
         # 检查TMDB信息
         if not media_info or not media_info.tmdb_info:
             return {

@@ -41,6 +41,48 @@ class WebUtils:
         return "%s" % APP_VERSION
 
     @staticmethod
+    def match_douban_media(info, doubanid, mtype):
+        """依次用豆瓣原名和中文名匹配 TMDB。"""
+        year = info.get("year") or ""
+        media_info = None
+        for title in dict.fromkeys([info.get("original_title"), info.get("title")]):
+            if not title:
+                continue
+            media_info = Media().get_media_info(title=f"{title} {year}".strip(),
+                                                mtype=mtype, append_to_response="all")
+            if media_info:
+                media_info.douban_id = doubanid
+                if media_info.tmdb_info:
+                    break
+        return media_info
+
+    @staticmethod
+    def search_douban_movie(info, doubanid):
+        """跳过文件名识别，直接按豆瓣片名搜索 TMDB 电影。"""
+        titles = dict.fromkeys(name.strip() for name in (info.get("title"), info.get("original_title"))
+                               if name and name.strip())
+        names = {name.casefold() for name in titles}
+        year = str(info.get("year") or "").strip()
+        candidates = set()
+        for title in titles:
+            for movie in Media().get_tmdb_infos(title=title, mtype=MediaType.MOVIE):
+                if not movie.get("id"):
+                    continue
+                if year and (movie.get("release_date") or "")[:4] != year:
+                    continue
+                if any((movie.get(key) or "").strip().casefold() in names
+                       for key in ("title", "original_title")):
+                    candidates.add(movie["id"])
+
+        # 同名电影无法唯一确定时保留豆瓣详情。
+        if len(candidates) != 1:
+            return None
+        media = WebUtils.get_mediainfo_from_id(MediaType.MOVIE, candidates.pop())
+        if media:
+            media.douban_id = doubanid
+        return media
+
+    @staticmethod
     def get_mediainfo_from_id(mtype, mediaid):
         """
         根据TMDB/豆瓣/BANGUMI获取媒体信息
@@ -54,18 +96,7 @@ class WebUtils:
             info = DouBan().get_douban_detail(doubanid=doubanid, mtype=mtype)
             if not info:
                 return None
-            title = info.get("title")
-            original_title = info.get("original_title")
-            year = info.get("year")
-            if original_title:
-                media_info = Media().get_media_info(title=f"{original_title} {year}",
-                                                    mtype=mtype,
-                                                    append_to_response="all")
-            if not media_info or not media_info.tmdb_info:
-                media_info = Media().get_media_info(title=f"{title} {year}",
-                                                    mtype=mtype,
-                                                    append_to_response="all")
-            media_info.douban_id = doubanid
+            return WebUtils.match_douban_media(info, doubanid, mtype)
         elif str(mediaid).startswith("BG:"):
             # BANGUMI
             bangumiid = str(mediaid)[3:]
