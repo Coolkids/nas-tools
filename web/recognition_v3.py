@@ -80,9 +80,14 @@ def register_recognition_foundation(app, same_origin):
     @routes.route("/recognition-settings/openai/credential", methods=["PUT"])
     @administrator
     def credential():
-        from app.media.recognition.settings_service import save_openai_secret
+        from app.media.recognition.settings_service import CredentialWriteError, save_openai_secret
         data = body()
-        return {"code": 0, **save_openai_secret(data.get("api_key"), data.get("clear_api_key", False), data.get("expected_version"))}
+        try:
+            result = save_openai_secret(data.get("api_key"), data.get("clear_api_key", False),
+                                        data.get("expected_version"), data.get("patch"))
+        except CredentialWriteError as error:
+            return {"code": "CREDENTIAL_WRITE_FAILED", "message": str(error), "msg": str(error)}, 503
+        return {"code": 0, **result}
 
     @routes.route("/recognition-settings/openai/test", methods=["POST"])
     @administrator

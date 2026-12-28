@@ -74,7 +74,10 @@ def get_settings():
         return _public(_read(config))
 
 
-def save_settings(patch, expected_version):
+_CREDENTIAL_FIELDS = {"secret_revision", "api_key_set", "clear_api_key", "credential_status", "credential_message"}
+
+
+def save_settings(patch, expected_version, *, openai_key=None):
     config = Config()
     if not isinstance(patch, dict):
         raise ValueError("settings patch must be an object")
@@ -83,13 +86,16 @@ def save_settings(patch, expected_version):
     if not isinstance(recognition_patch, dict) or not isinstance(recognition_patch.get("providers", {}), dict):
         raise ValueError("invalid recognition provider settings")
     for options in recognition_patch.get("providers", {}).values():
-        if isinstance(options, dict) and set(options) & {"secret_revision", "api_key_set", "clear_api_key",
-                                                      "credential_status", "credential_message"}:
+        if isinstance(options, dict) and set(options) & _CREDENTIAL_FIELDS:
             raise ValueError("credential control fields require credential endpoint")
         if isinstance(options, dict) and options.get("api_key") in ("", None):
             options.pop("api_key", None)
     with _configuration_lock(config):
         value = prepare_recognition_settings_update(_read(config), patch, expected_version)
+        # 凭据状态只从业务数据库读取，避免把过期状态写入配置文件。
+        provider = value["recognition"]["providers"]["openai"]
+        for field in _CREDENTIAL_FIELDS:
+            provider.pop(field, None)
         config.save_config(value)
         from app.media.recognition.refresh_worker import cancel_refreshes
         cancel_refreshes()
@@ -98,26 +104,79 @@ def save_settings(patch, expected_version):
             scheduler = Scheduler().SCHEDULER
             if scheduler is not None and scheduler.running:
                 restart_scheduler()
-        return _public(value)
+        if openai_key is not None:
+            _store_openai_key(openai_key, settings_saved=True)
+        return _public(_read(config))
 
 
-def save_openai_secret(value, clear, expected_version):
+class CredentialWriteError(RuntimeError):
+    def __init__(self, message, settings_saved=False):
+        prefix = "普通设置已保存。" if settings_saved else ""
+        super().__init__(prefix + message)
+
+
+def _store_openai_key(value, settings_saved=False):
+    from app.media.recognition.secrets import SecretManager, SecretUnavailable
+    from sqlalchemy.exc import SQLAlchemyError
+    manager = SecretManager()
+    # 只返回预定义提示，数据库异常可能包含绑定参数。
+    try:
+        manager.set(value)
+        if manager.get() == value.strip():
+            return
+    except SecretUnavailable as error:
+        message = {
+            "unsafe_recognition_master_key_permissions":
+                "识别主密钥文件权限不安全。请确认 .recognition-master.key 不是符号链接，且仅运行用户可读写（权限 600）。",
+            "invalid_recognition_master_key":
+                "识别主密钥格式无效。请检查 NASTOOL_RECOGNITION_MASTER_KEY 或 .recognition-master.key 文件。",
+            "recognition_master_key_missing":
+                "其他凭据仍依赖缺失的识别主密钥，请先恢复原 .recognition-master.key 文件。",
+        }.get(str(error), "密钥写入后无法解密，请检查识别主密钥是否发生变化。")
+    except PermissionError:
+        message = "没有权限读写识别主密钥，请检查配置目录及 .recognition-master.key 的所属用户和权限。"
+    except OSError:
+        message = "识别主密钥文件读写失败，请检查配置目录是否只读、磁盘空间及文件系统是否支持硬链接。"
+    except SQLAlchemyError:
+        message = "数据库写入或回读失败，请检查数据库写权限、只读状态和剩余空间。使用 SQLite 时还需检查数据库目录的写权限。"
+    except RuntimeError:
+        message = "凭据存储暂不可用，请检查数据库维护状态后重试。"
+    else:
+        message = "数据库回读的密钥与提交值不一致，请重新读取设置后再保存。"
+    raise CredentialWriteError(message, settings_saved)
+
+
+def save_openai_secret(value, clear, expected_version, patch=None):
+    from sqlalchemy.exc import SQLAlchemyError
+    # 获取配置锁、检查版本和最终回读也可能在密钥写入流程之外失败。
+    try:
+        return _save_openai_secret(value, clear, expected_version, patch)
+    except SQLAlchemyError as error:
+        raise CredentialWriteError("无法访问凭据数据库，请检查连接和数据库读写权限。") from error
+    except OSError as error:
+        raise CredentialWriteError("无法读写配置文件或配置锁，请检查配置目录权限和剩余空间。") from error
+
+
+def _save_openai_secret(value, clear, expected_version, patch):
     from app.media.recognition.secrets import SecretManager
     from app.media.recognition.configuration import recognition_settings_version, RecognitionConfigurationConflict
     if type(clear) is not bool or value is not None and not isinstance(value, str):
         raise ValueError("invalid_credential_update")
-    if clear and value and value.strip():
+    if clear and (patch is not None or value and value.strip()):
         raise ValueError("conflicting_credential_update")
+    if not clear:
+        SecretManager.validate_value(value)
+    if patch is not None:
+        return save_settings(patch, expected_version, openai_key=value)
     config = Config()
     with _configuration_lock(config):
         current = _read(config)
         if expected_version != recognition_settings_version(current):
             raise RecognitionConfigurationConflict("识别配置已变化，请重新读取后保存")
-        manager = SecretManager()
         if clear:
-            manager.clear()
-        elif value and value.strip():
-            manager.set(value)
+            SecretManager().clear()
+        else:
+            _store_openai_key(value)
         return _public(_read(config))
 
 

@@ -140,6 +140,9 @@ def operation_error(error):
         if key == "task_not_found":
             return {"code": "REQUEST_NOT_FOUND", "message": "识别请求不存在"}, 404
         return {"code": "SERVICE_UNAVAILABLE", "message": "识别服务正在维护或关闭"}, 503
+    from app.media.recognition.settings_service import CredentialWriteError
+    if isinstance(error, CredentialWriteError):
+        return {"code": "CREDENTIAL_WRITE_FAILED", "message": str(error)}, 503
     if isinstance(error, RecognitionConfigurationError):
         return {"code": "INVALID_ARGUMENT", "message": str(error), "field": error.field}, 400
     if isinstance(error, (ValueError, TypeError)):
@@ -350,15 +353,16 @@ def settings():
     else:
         data = body({"patch", "expected_version"})
         result = save_settings(data.get("patch", {}), data.get("expected_version"))
-    return {"code": 0, **result}
+    return {"code": 0, **result}, 200, {"Cache-Control": "private, no-store"}
 
 
 @routes.route("/recognition-settings/openai/credential", methods=["PUT"])
 @session_route(administrator=True)
 def credential():
     from app.media.recognition.settings_service import save_openai_secret
-    data = body({"api_key", "clear_api_key", "expected_version"})
-    return {"code": 0, **save_openai_secret(data.get("api_key"), data.get("clear_api_key", False), data.get("expected_version"))}
+    data = body({"api_key", "clear_api_key", "expected_version", "patch"})
+    return {"code": 0, **save_openai_secret(data.get("api_key"), data.get("clear_api_key", False),
+                                           data.get("expected_version"), data.get("patch"))}
 
 
 @routes.route("/recognition-settings/openai/test", methods=["POST"])

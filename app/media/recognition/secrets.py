@@ -62,28 +62,45 @@ class SecretManager:
     def metadata(self, name=OPENAI_SECRET):
         with self.repository.transaction(lock=False) as (session, _state):
             row = session.get(SecretRow, name)
-            result = {"api_key_set": row is not None, "secret_revision":
-                      hashlib.sha256(row.CIPHERTEXT).hexdigest() if row is not None else "unset",
-                      "credential_status": "unset" if row is None else "ready", "credential_message": None}
-        if row is not None:
-            try:
-                self.get(name)
-            except SecretUnavailable as error:
-                result.update(credential_status=str(error), credential_message=
-                              "请恢复原识别主密钥；无法恢复时，先清除现有 API Key 再重新配置。数据库备份不包含环境变量主密钥。")
+            if row is None:
+                return {"api_key_set": False, "secret_revision": "unset",
+                        "credential_status": "unset", "credential_message": None}
+            wire, key_id = row.CIPHERTEXT, row.KEY_ID
+        # SQLite 中损坏的旧记录可能是文本，仍需允许进入设置页覆盖。
+        revision = hashlib.sha256(wire).hexdigest() if isinstance(wire, bytes) else "invalid"
+        result = {"api_key_set": True, "secret_revision": revision,
+                  "credential_status": "ready", "credential_message": None}
+        try:
+            self._decrypt(name, wire, key_id)
+        except (SecretUnavailable, OSError) as error:
+            status = str(error) if isinstance(error, SecretUnavailable) else "recognition_master_key_unreadable"
+            message = "无法读取已保存的密钥。请恢复原识别主密钥，或直接输入新 API 密钥并保存。"
+            if status in {"invalid_recognition_master_key", "unsafe_recognition_master_key_permissions",
+                          "recognition_master_key_unreadable"}:
+                message = "识别主密钥无效或无法安全读取，请检查主密钥配置和文件权限后重新保存。"
+            result.update(credential_status=status, credential_message=message)
         return result
 
-    def set(self, value, name=OPENAI_SECRET):
+    @staticmethod
+    def validate_value(value):
         if not isinstance(value, str) or not value.strip() or len(value) > 8192 or any(x in value for x in ("\r", "\n")):
             raise ValueError("invalid_api_key")
-        with self.repository.transaction(lock=False) as (session, _state):
-            has_credentials = session.execute(select(SecretRow.NAME).limit(1)).first() is not None
-        # 只要密文仍存在，就绝不能悄悄替换丢失的密钥。
-        key = self._key(create=not has_credentials)
-        cipher = AES.new(key, AES.MODE_GCM, nonce=os.urandom(12))
-        cipher.update(name.encode())
-        encrypted, tag = cipher.encrypt_and_digest(value.strip().encode())
+
+    def set(self, value, name=OPENAI_SECRET):
+        self.validate_value(value)
         with self.repository.transaction() as (session, _state):
+            # 仅在明确写入新凭据且没有其他凭据依赖旧主密钥时，才允许补建缺失的文件。
+            try:
+                key = self._key()
+            except SecretUnavailable as error:
+                if str(error) != "recognition_master_key_missing":
+                    raise
+                if session.execute(select(SecretRow.NAME).where(SecretRow.NAME != name).limit(1)).first():
+                    raise
+                key = self._key(create=True)
+            cipher = AES.new(key, AES.MODE_GCM, nonce=os.urandom(12))
+            cipher.update(name.encode())
+            encrypted, tag = cipher.encrypt_and_digest(value.strip().encode())
             row = session.get(SecretRow, name)
             if row is None:
                 row = SecretRow(NAME=name)
@@ -98,13 +115,18 @@ class SecretManager:
             if row is None:
                 return None
             wire, key_id = row.CIPHERTEXT, row.KEY_ID
+        return self._decrypt(name, wire, key_id)
+
+    def _decrypt(self, name, wire, key_id):
         key = self._key()
         try:
             if key_id != hashlib.sha256(key).hexdigest() or wire[:2] != b"v1":
                 raise ValueError
             cipher = AES.new(key, AES.MODE_GCM, nonce=wire[2:14])
             cipher.update(name.encode())
-            return cipher.decrypt_and_verify(wire[30:], wire[14:30]).decode()
+            value = cipher.decrypt_and_verify(wire[30:], wire[14:30]).decode()
+            self.validate_value(value)
+            return value
         except Exception:
             raise SecretUnavailable("recognition_secret_decryption_failed") from None
 
