@@ -3,7 +3,7 @@ import re
 import datetime
 import log
 
-from urllib.parse import quote, unquote
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from bencode import bdecode
 
@@ -255,14 +255,28 @@ class Torrent:
         return file_name
 
     @staticmethod
+    def has_media_title(name):
+        """下载器获取元数据前可能只返回磁力链接或 BT 哈希。"""
+        if not isinstance(name, str):
+            return False
+        name = name.strip()
+        if not name or name.lower().startswith("magnet:"):
+            return False
+        # 只匹配完整的哈希占位名，保留带校验码的正常资源标题。
+        return not re.fullmatch(
+            r"(?:(?:urn:)?btih:)?(?:[0-9a-f]{40}|[a-z2-7]{32})"
+            r"|(?:(?:urn:)?btmh:)?(?:1220)?[0-9a-f]{64}",
+            name, re.IGNORECASE | re.ASCII)
+
+    @staticmethod
     def get_magnet_title(url):
         """
         从磁力链接中获取标题
         """
         if not url:
             return ""
-        title = re.findall(r"dn=(.+)&?", url)
-        return unquote(title[0]) if title else ""
+        title = parse_qs(urlsplit(url).query).get("dn", [""])[0].strip()
+        return title if Torrent.has_media_title(title) else ""
 
     @staticmethod
     def get_intersection_episodes(target, source, title):

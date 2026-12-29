@@ -6,6 +6,7 @@ from threading import Lock
 
 import log
 from app.db import close_db
+from app.utils.torrent import Torrent
 
 _lock = Lock()
 _workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="download-info")
@@ -30,7 +31,7 @@ def remember_download(media):
     """复用添加下载时已确认的媒体信息，不在添加路径上发起额外查询。"""
     try:
         name = media.org_string
-        if not name or not media.tmdb_info or name.startswith("magnet:"):
+        if not Torrent.has_media_title(name) or not media.tmdb_info:
             return
         result = _display(media, name, media.poster_path or media.fanart_poster)
         with _lock:
@@ -66,7 +67,8 @@ def download_snapshot(tasks, *, summary=False, wait=False):
     """同一进程内首页和详情页共享全部任务的识别结果，只有旧版同步接口等待识别。"""
     if tasks is None:
         return {"code": -1, "msg": "无法读取下载任务"}
-    names = dict.fromkeys(task["name"] for task in tasks if task.get("name"))
+    # 保留任务和进度，直到下一次快照出现真实标题才提交识别。
+    names = dict.fromkeys(task["name"] for task in tasks if Torrent.has_media_title(task.get("name")))
     pending = []
     with _lock:
         now = time.monotonic()
