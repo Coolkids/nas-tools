@@ -249,47 +249,15 @@ class Subscribe:
         """
         if not rssid or not media:
             return
-        # 电影订阅
         rtype = "MOV" if media.type == MediaType.MOVIE else "TV"
-        if media.type == MediaType.MOVIE:
-            # 查询电影RSS数据
-            rss = self.dbhelper.get_rss_movies(rssid=rssid)
-            if not rss:
-                return
-            # 登记订阅历史
-            self.dbhelper.insert_rss_history(rssid=rssid,
-                                             rtype=rtype,
-                                             name=rss[0].NAME,
-                                             keyword=rss[0].KEYWORD,
-                                             year=rss[0].YEAR,
-                                             tmdbid=rss[0].TMDBID,
-                                             image=media.get_poster_image(),
-                                             desc=media.overview)
-
-            # 删除订阅
-            self.dbhelper.delete_rss_movie(rssid=rssid)
-
-        # 电视剧订阅
-        else:
-            # 查询电视剧RSS数据
-            rss = self.dbhelper.get_rss_tvs(rssid=rssid)
-            if not rss:
-                return
-            total = rss[0].TOTAL_EP
-            # 登记订阅历史
-            self.dbhelper.insert_rss_history(rssid=rssid,
-                                             rtype=rtype,
-                                             name=rss[0].NAME,
-                                             keyword=rss[0].KEYWORD,
-                                             year=rss[0].YEAR,
-                                             season=rss[0].SEASON,
-                                             tmdbid=rss[0].TMDBID,
-                                             image=media.get_poster_image(),
-                                             desc=media.overview,
-                                             total=total if total else rss[0].TOTAL,
-                                             start=rss[0].CURRENT_EP)
-            # 删除订阅
-            self.dbhelper.delete_rss_tv(rssid=rssid)
+        result = self.dbhelper.finish_rss_subscription(
+            rssid=rssid, rtype=rtype, image=media.get_poster_image(), desc=media.overview)
+        if result is False:
+            log.error(f"【Subscribe】{rtype} 订阅 {rssid} 完成写入失败，保留订阅")
+            self.update_rss_state(rtype=media.type, rssid=rssid, state='R')
+            return False
+        if not result:
+            return False
 
         # 发送订阅完成的消息
         log.info("【Rss】%s %s %s 订阅完成，删除订阅..." % (
@@ -298,6 +266,7 @@ class Subscribe:
             media.get_season_string()
         ))
         self.message.send_rss_finished_message(media_info=media)
+        return True
 
     def get_subscribe_movies(self, rid=None, state=None):
         """
@@ -715,6 +684,8 @@ class Subscribe:
             media_info.keyword = keyword
             # 表中记录的剩余订阅集数
             episodes = self.get_subscribe_tv_episodes(rss_info.get("id"))
+            # 缺集已转为普通列表，避免跨媒体库和索引器请求保留读事务。
+            close_db()
             if episodes is None:
                 episodes = list(range(current_ep, total_ep + 1)) if current_ep else []
             rss_no_exists[media_info.tmdb_id] = [
@@ -833,8 +804,7 @@ class Subscribe:
         over_edition_order = self.filter.get_rule_first_order(rulegroup=media.filter_rule)
         if int(media.res_order) >= int(over_edition_order):
             # 完成洗版订阅
-            self.finish_rss_subscribe(rssid=rssid, media=media)
-            return True
+            return self.finish_rss_subscribe(rssid=rssid, media=media)
         else:
             self.update_rss_state(rtype=rtype, rssid=rssid, state='R')
         return False
@@ -856,18 +826,19 @@ class Subscribe:
         """
         更新电视剧订阅缺失集数
         """
-        if not seasoninfo:
-            return
-        self.dbhelper.update_rss_tv_state(rssid=rssid, state='R')
-        for info in seasoninfo:
-            if str(info.get("season")) == media_info.get_season_seq():
-                if info.get("episodes"):
-                    log.info("【Subscribe】更新电视剧 %s %s 缺失集数为 %s" % (
-                        media_info.get_title_string(),
-                        media_info.get_season_string(),
-                        len(info.get("episodes"))))
-                    self.dbhelper.update_rss_tv_lack(rssid=rssid, lack_episodes=info.get("episodes"))
+        for info in seasoninfo or []:
+            if str(info.get("season")) != media_info.get_season_seq():
+                continue
+            episodes = info.get("episodes")
+            if not episodes:
                 break
+            if self.dbhelper.update_rss_tv_lack(rssid=rssid, lack_episodes=episodes):
+                log.info("【Subscribe】更新电视剧 %s %s 缺失集数为 %s" % (
+                    media_info.get_title_string(), media_info.get_season_string(), len(episodes)))
+                return
+            log.error(f"【Subscribe】电视剧订阅 {rssid} 缺集写入失败")
+            break
+        self.dbhelper.update_rss_tv_state(rssid=rssid, state='R')
 
     def get_subscribe_tv_episodes(self, rssid):
         """

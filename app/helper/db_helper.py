@@ -1122,13 +1122,24 @@ class DbHelper:
         else:
             return ""
 
+    def _subscription_for_update(self, model, rssid):
+        """在外层写事务中锁定订阅，再读取最新数据。"""
+        query = self._db.query(model).filter(model.ID == int(rssid))
+        if self._db.database_manager.backend.name == "sqlite":
+            # SQLite 不支持行锁，先执行等值更新，避免读取快照后再竞争写锁。
+            if not query.update({model.STATE: model.STATE}, synchronize_session=False):
+                return None
+        else:
+            query = query.with_for_update()
+        return query.populate_existing().first()
+
     @DbPersist(_db, retry_safe=True)
     def update_rss_tv_tmdb(self, rid, tmdbid, title, year, total, image, desc, note):
         """在同一事务内更新电视剧信息、缺集明细及数量。"""
         if not tmdbid:
             return False
         query = self._db.query(RSSTVS).filter(RSSTVS.ID == int(rid))
-        row = query.first()
+        row = self._subscription_for_update(RSSTVS, rid)
         if not row:
             return False
         if row.TOTAL_EP and row.TOTAL_EP != int(total):
@@ -1267,12 +1278,12 @@ class DbHelper:
         else:
             lack = len(lack_episodes)
         if rssid:
+            # 先写主表，缺集明细与状态一并提交，避免已删除的订阅留下孤立明细。
+            updated = self._db.query(RSSTVS).filter(RSSTVS.ID == int(rssid)).update(
+                {"LACK": lack, "STATE": "R"})
+            if not updated:
+                return False
             self.update_rss_tv_episodes(rssid, lack_episodes)
-            self._db.query(RSSTVS).filter(RSSTVS.ID == int(rssid)).update(
-                {
-                    "LACK": lack
-                }
-            )
         else:
             self._db.query(RSSTVS).filter(RSSTVS.NAME == title,
                                           RSSTVS.YEAR == str(year),
@@ -1496,13 +1507,17 @@ class DbHelper:
         else:
             return False
 
-    @DbPersist(_db)
     def insert_download_history(self, media_info):
         """
         新增下载历史
         """
         if not media_info:
-            return
+            return False
+        try:
+            poster = media_info.get_poster_image() if media_info.tmdb_id else ""
+        except Exception as err:
+            log.warn(f"【Downloader】获取海报失败，继续登记下载历史：{type(err).__name__}")
+            poster = ""
         # 每次成功添加任务都保留独立记录，同一作品的不同集或版本不能相互覆盖。
         values = dict(
             TITLE=media_info.title or media_info.org_string or "未命名资源",
@@ -1510,7 +1525,7 @@ class DbHelper:
             TYPE=(media_info.type or MediaType.UNKNOWN).value,
             TMDBID=self._identifier_string(media_info.tmdb_id),
             VOTE=media_info.vote_average,
-            POSTER=media_info.get_poster_image() if media_info.tmdb_id else "",
+            POSTER=poster,
             OVERVIEW=media_info.overview,
             TORRENT=media_info.org_string,
             ENCLOSURE=media_info.enclosure,
@@ -1518,6 +1533,11 @@ class DbHelper:
             DATE=time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.time())),
             SITE=media_info.site
         )
+        return self._save_download_history(values)
+
+    @DbPersist(_db, retry_safe=True)
+    def _save_download_history(self, values):
+        """锁冲突回滚后只重试写库，不重复获取海报或提交下载任务。"""
         self._db.insert(DOWNLOADHISTORY(**values))
 
     def get_download_history(self, date=None, hid=None, num=30, page=1):
@@ -1896,6 +1916,26 @@ class DbHelper:
             return True
         else:
             return False
+
+    @DbPersist(_db, retry_safe=True)
+    def finish_rss_subscription(self, rssid, rtype, image, desc):
+        """登记历史、结束跟踪和删除订阅必须同时成功。"""
+        movie = rtype == "MOV"
+        row = self._subscription_for_update(RSSMOVIES if movie else RSSTVS, rssid)
+        if row is None:
+            # 其他任务已处理，调用方无需重复通知。
+            return 0
+        self.insert_rss_history(
+            rssid=rssid, rtype=rtype, name=row.NAME, keyword=row.KEYWORD,
+            year=row.YEAR, tmdbid=row.TMDBID, image=image, desc=desc,
+            season=None if movie else row.SEASON,
+            total=None if movie else (row.TOTAL_EP or row.TOTAL),
+            start=None if movie else row.CURRENT_EP)
+        if movie:
+            self.delete_rss_movie(rssid=rssid)
+        else:
+            self.delete_rss_tv(rssid=rssid)
+        return 1
 
     @DbPersist(_db, retry_safe=True)
     def insert_rss_history(self, rssid, rtype, name, year, tmdbid, image, desc,
