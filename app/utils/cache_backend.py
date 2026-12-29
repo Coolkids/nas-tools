@@ -31,6 +31,8 @@ DEFAULT_SETTINGS = {"backend": "memory_disk", "host": "127.0.0.1", "port": 6379,
                     "connect_timeout": 0.5, "retry_interval": 30, "storage_generation": ""}
 BACKENDS = {"memory", "memory_disk", "redis", "valkey"}
 PREFIX = "nastool:cache:v2:"
+# 识别暂存不参与磁盘持久化和缓存迁移。
+RECOGNITION_SPOOL = "recognition_v3_spool"
 _LEGACY_SOURCE_RETENTION_SECONDS = 30 * 24 * 60 * 60
 # 迁移清单按命名空间全集校验，保留已停用的旧名称以兼容历史数据。
 CACHE_NAMESPACE_REGISTRY = (
@@ -490,7 +492,9 @@ class CacheStore(AtomicCacheMixin):
                 for namespace in self._dirty:
                     backend = self._backends.get(namespace)
                     records = list(backend[0].records(strict=True)) if backend else []
-                    self._clear_remote(namespace)
+                    # 其他进程可能仍在写入识别暂存，恢复连接时只补回本地记录。
+                    if namespace != RECOGNITION_SPOOL:
+                        self._clear_remote(namespace)
                     if backend:
                         cache_class = ValkeyCache if self._settings["backend"] == "valkey" else RedisCache
                         remote_cache = cache_class(
@@ -805,6 +809,9 @@ class CacheStore(AtomicCacheMixin):
     def _backend(self, namespace):
         self._sync()
         if namespace not in self._backends:
+            if namespace == RECOGNITION_SPOOL and self._actual not in {"redis", "valkey"}:
+                self._backends[namespace] = (_UnboundedSimpleCache(threshold=0, default_timeout=0), None)
+                return self._backends[namespace]
             with self._backend_layout_guard():
                 memory = _UnboundedSimpleCache(threshold=0, default_timeout=0)
                 disk = None
@@ -1452,6 +1459,12 @@ class CacheStore(AtomicCacheMixin):
         def write(memory, disk):
             if self._is_frozen() and (self._frozen or not STORAGE_JOBS.owns_exclusive_lock()):
                 return False
+            if namespace == RECOGNITION_SPOOL and isinstance(memory, _UnboundedSimpleCache):
+                memory._prune()
+                previous = memory._estimated_sizes.get(wire_key, 0)
+                if ((not previous and len(memory._estimated_sizes) >= 1000)
+                        or memory._estimated_memory - previous + len(value) > 64 * 1024 * 1024):
+                    raise OSError("识别暂存容量已满")
             if namespace == "wallpaper":
                 if self._actual in {"redis", "valkey"}:
                     self._clear_remote(namespace)
@@ -1470,7 +1483,7 @@ class CacheStore(AtomicCacheMixin):
                 self._mark_dirty(namespace)
                 if not memory.set(wire_key, record, timeout=self._timeout(expires)):
                     raise OSError("缓存写入失败")
-        self._call(namespace, write, blocked=False)
+        return self._call(namespace, write, blocked=False)
 
     def put_many(self, namespace, records):
         if namespace in V3_NAMESPACES:

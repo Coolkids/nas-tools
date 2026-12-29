@@ -1,12 +1,10 @@
-"""V3 保留策略、有界事件和独立于缓存的崩溃恢复。"""
+"""V3 保留策略、有界事件和缓存暂存恢复。"""
 
 from dataclasses import asdict
 from copy import deepcopy
 import json
 import os
-from pathlib import Path
 import re
-import tempfile
 from threading import RLock, Thread
 import time
 import uuid
@@ -94,16 +92,14 @@ def _generation():
     return _recognition_generation()
 
 
-def _directory(root=None):
+_SPOOL_TTL_SECONDS = 24 * 60 * 60
+
+
+def _spool_scope(root):
     if root is None:
         from config import Config
         root = Config().get_config_path()
-    path = Path(root) / "recognition_v3_spool"
-    if path.is_symlink():
-        raise ValueError("spool directory cannot be a symlink")
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(path, 0o700)
-    return path
+    return os.path.abspath(root)
 
 
 def write_spool(bundle, root=None, max_bytes=2 * 1024 * 1024):
@@ -113,31 +109,17 @@ def write_spool(bundle, root=None, max_bytes=2 * 1024 * 1024):
     request_id = bundle["trace"]["request_id"]
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", request_id):
         raise ValueError("invalid spool request id")
-    directory = _directory(root)
-    # 磁盘占用有上限，也包括崩溃进程留下的数据。目录达到配额后，
-    # 在接纳更多需保留的请求前先进行恢复。
-    files = list(directory.glob("*.json"))
-    target = directory / f"{request_id}.json"
-    total = sum(p.stat().st_size for p in files if not p.is_symlink())
-    previous = target.stat().st_size if target.exists() and not target.is_symlink() else 0
-    if (not target.exists() and len(files) >= 1000) or total-previous+len(wire) > 64*1024*1024:
-        raise OSError("recognition spool capacity reached")
-    descriptor, temporary = tempfile.mkstemp(prefix=request_id + ".", suffix=".tmp", dir=directory)
-    try:
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(wire)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, target)
-        directory_fd = os.open(directory, os.O_RDONLY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
-    return target
+    from app.utils.cache_backend import STORE, RECOGNITION_SPOOL
+    # 数据库切换后不覆盖其他实例的待恢复记录。
+    key = (_spool_scope(root), bundle["generation"], request_id)
+    if STORE.put(RECOGNITION_SPOOL, key, wire, expires=time.time() + _SPOOL_TTL_SECONDS) is False:
+        raise OSError("识别暂存缓存不可写")
+    return key
+
+
+def remove_spool(key):
+    from app.utils.cache_backend import STORE, RECOGNITION_SPOOL
+    STORE.delete(RECOGNITION_SPOOL, key)
 
 
 class Trace:
@@ -164,7 +146,7 @@ class Trace:
         if len(json.dumps(self.input).encode()) > 65536:
             raise ValueError("trace input exceeds 64 KiB")
         self.persisted, self.spool_error, self.publish_error = False, None, None
-        self._path, self._seq, self._mutex = None, 0, RLock()
+        self._spool_key, self._seq, self._mutex = None, 0, RLock()
         self.managed, self.write_guard, self.finish_transform = managed, write_guard, finish_transform
         self.task_generation = task_generation
         self._task_owner = owner_id or f"pid:{os.getpid()}"
@@ -215,9 +197,9 @@ class Trace:
         try:
             if self.write_guard is not None and not self.write_guard():
                 return False
-            self._path = write_spool(self.bundle(), self.root)
+            self._spool_key = write_spool(self.bundle(), self.root)
             return True
-        except (OSError, ValueError) as error:
+        except Exception as error:
             self.spool_error = type(error).__name__
             return False
 
@@ -321,10 +303,10 @@ class Trace:
                     self.events[-1]["durability"] = "temporary" if spooled else "volatile"
             if publish is not None and self.mode == "failed" and keep and final_event is not None:
                 self._publish(self.events[-1])
-            if self._path is not None and (not keep or self.persisted):
+            if self._spool_key is not None and (not keep or self.persisted):
                 try:
-                    self._path.unlink(missing_ok=True)
-                except OSError as error:
+                    remove_spool(self._spool_key)
+                except Exception as error:
                     self.spool_error = type(error).__name__
             with _lock:
                 _active.discard(self.request_id)
@@ -355,30 +337,39 @@ class Trace:
 def recover_spool(repository=None, root=None, limit=500):
     repository = RecognitionRepository() if repository is None else repository
     counts = {"recovered": 0, "retired": 0, "pending": 0, "invalid": 0}
-    if root is None:
-        from config import Config
-        root = Config().get_config_path()
+    root = _spool_scope(root)
     from app.media.recognition.admission import upgrade_gate
     if upgrade_gate(root):
         raise RuntimeError("recognition schema upgrade in progress; spool recovery refused")
-    if not (Path(root) / "recognition_v3_spool").exists():
+    from app.utils.cache_backend import STORE, RECOGNITION_SPOOL
+    try:
+        records = STORE.load(RECOGNITION_SPOOL)
+    except Exception:
+        counts["pending"] += 1
         return counts
-    path = _directory(root)
+    if not records:
+        return counts
     generation = _generation()
     if not generation:
         raise RuntimeError("recognition database generation unavailable; spool recovery refused")
     with _lock:
         active = set(_active)
-    for file in sorted(path.glob("*.json"))[:limit]:
-        if file.stem in active:
-            continue
-        if file.is_symlink() or file.stat().st_size > 2 * 1024 * 1024:
-            counts["invalid"] += 1
-            continue
+    processed = 0
+    for key, wire, _ in records:
+        if processed >= limit:
+            break
         try:
-            bundle = json.loads(file.read_text())
+            scope, db_generation, request_id = key
+            if scope != root or db_generation != generation or request_id in active:
+                continue
+            processed += 1
+            if not isinstance(wire, bytes) or len(wire) > 2 * 1024 * 1024:
+                raise ValueError("识别暂存格式错误")
+            bundle = json.loads(wire)
+            if bundle["trace"]["request_id"] != request_id:
+                raise ValueError("识别暂存请求不匹配")
             if bundle.get("schema_version") != 3 or bundle.get("generation") != generation:
-                file.rename(file.with_suffix(".retired"))
+                remove_spool(key)
                 counts["retired"] += 1
                 continue
             trace = bundle["trace"]
@@ -386,11 +377,11 @@ def recover_spool(repository=None, root=None, limit=500):
                 task = repository.get_task(trace["request_id"], bundle.get("owner_id", ""))
                 if (task is None or task["control"].get("generation") != bundle.get("task_generation")
                         or task["control"].get("schema_version") != 3):
-                    file.rename(file.with_suffix(".retired"))
+                    remove_spool(key)
                     counts["retired"] += 1
                     continue
             if trace["mode"] == "none":
-                file.unlink()
+                remove_spool(key)
                 counts["retired"] += 1
                 continue
             alive = _owner_alive(bundle)
@@ -430,14 +421,14 @@ def recover_spool(repository=None, root=None, limit=500):
                     "durability": "persistent", "payload": {"failure_code": "service_interrupted"}})
             if trace["mode"] == "failed" and trace["status"] not in FAILED and not (
                     trace["status"] == "CANCELLED" and (trace.get("outcome") or {}).get("failure_code") == "service_shutdown"):
-                file.unlink()
+                remove_spool(key)
                 counts["retired"] += 1
                 continue
             if repository.save(trace, bundle["events"], bundle.get("candidates", ())):
                 counts["recovered"] += 1
             else:
                 counts["retired"] += 1  # 水位或保留策略拒绝了该记录
-            file.unlink()
+            remove_spool(key)
         except (KeyError, ValueError, TypeError):
             counts["invalid"] += 1
         except Exception:

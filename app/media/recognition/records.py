@@ -5,14 +5,13 @@ import copy
 import datetime
 import hashlib
 import json
-import os
 import time
 import uuid
 import requests.exceptions
 from functools import wraps
 from contextlib import contextmanager
 from enum import Enum
-from threading import Condition, Lock
+from threading import Condition
 from app.media.recognition.settings import (
     provider_enabled, profile_tmdb_allowed, recognition_record_mode,
 )
@@ -21,8 +20,6 @@ from app.media.recognition.budget import BudgetExceeded, CancellationToken, Reco
 
 _current = contextvars.ContextVar("media_recognition_recorder", default=None)
 _stage_budget = contextvars.ContextVar("media_recognition_stage_budget", default=None)
-_spool_lock = Lock()
-_active_spool_paths = set()
 _recognition_condition = Condition()
 _recognition_paused = False
 _active_recognitions = 0
@@ -127,22 +124,6 @@ def _recognition_generation():
         return None
 
 
-def _retire_mismatched_spool(path, generation):
-    from config import Config
-    directory = os.path.join(Config().get_config_path(), ".maintenance",
-                             "recognition-spool-retired", str(generation or "unknown"))
-    os.makedirs(directory, mode=0o700, exist_ok=True)
-    try:
-        os.chmod(directory, 0o700)
-    except OSError:
-        pass
-    target = os.path.join(directory, os.path.basename(path))
-    if os.path.exists(target):
-        target = os.path.join(directory, f"{uuid.uuid4().hex}-{os.path.basename(path)}")
-    os.replace(path, target)
-    return target
-
-
 def _acquire_recognition_lease(timeout=120):
     """整个请求期间持有共享的跨进程维护租约。"""
     from app.utils.storage_jobs import STORAGE_JOBS
@@ -175,15 +156,10 @@ def _acquire_recognition_lease(timeout=120):
         return lock
 
 
-def _spool_directory():
-    from config import Config
-    return os.path.join(Config().get_config_path(), "recognition_v3_spool")
-
-
 def _write_spool(payload):
     from app.media.recognition.compatibility import bundle
     from app.media.recognition.trace import write_spool
-    return str(write_spool(bundle(payload)))
+    return write_spool(bundle(payload))
 
 
 def replay_recognition_spool():
@@ -316,7 +292,7 @@ class RecognitionRecorder:
         self._sequence = 0
         self._token = None
         self._delegate = None
-        self._spool_path = None
+        self._spool_key = None
         self._runtime_config = None
         self._record_mode = "failed"
         self.deadline_monotonic = None
@@ -400,9 +376,7 @@ class RecognitionRecorder:
         self.overall_result = {"status": "running", "lifecycle": "running"}
         if self._record_mode != "none":
             try:
-                self._spool_path = _write_spool(self.as_dict())
-                with _spool_lock:
-                    _active_spool_paths.add(self._spool_path)
+                self._spool_key = _write_spool(self.as_dict())
             except Exception as error:
                 try:
                     import log
@@ -434,12 +408,12 @@ class RecognitionRecorder:
                           status in {"failed", "error", "interrupted"})
         try:
             if not should_persist:
-                if self._spool_path:
+                if self._spool_key:
                     self._remove_spool()
             else:
-                if self._spool_path:
+                if self._spool_key:
                     try:
-                        self._spool_path = _write_spool(self.as_dict())
+                        self._spool_key = _write_spool(self.as_dict())
                     except Exception as error:
                         try:
                             import log
@@ -448,13 +422,13 @@ class RecognitionRecorder:
                             pass
                 from app.helper.db_helper import DbHelper
                 saved = DbHelper().insert_recognition_record(self.as_dict())
-                if saved and self._spool_path:
+                if saved and self._spool_key:
                     self._remove_spool()
-                elif not saved and not self._spool_path:
-                    self._spool_path = _write_spool(self.as_dict())
+                elif not saved and not self._spool_key:
+                    self._spool_key = _write_spool(self.as_dict())
                 if not saved:
                     import log
-                    log.warn(f"【Recognition】数据库暂不可写，记录已暂存：{self._spool_path}")
+                    log.warn(f"【Recognition】数据库暂不可写，记录已暂存到缓存：{self.request_id}")
         except Exception as error:
             # 识别记录失败不能影响现有媒体查询行为。
             try:
@@ -462,9 +436,9 @@ class RecognitionRecorder:
                 log.error(f"【Recognition】保存识别记录失败：{error}")
             except Exception:
                 pass
-            if should_persist and not self._spool_path:
+            if should_persist and not self._spool_key:
                 try:
-                    self._spool_path = _write_spool(self.as_dict())
+                    self._spool_key = _write_spool(self.as_dict())
                 except Exception as spool_error:
                     try:
                         import log
@@ -478,9 +452,6 @@ class RecognitionRecorder:
             if self._maintenance_lock is not None:
                 self._maintenance_lock.__exit__(None, None, None)
                 self._maintenance_lock = None
-            if self._spool_path:
-                with _spool_lock:
-                    _active_spool_paths.discard(self._spool_path)
             if self._token is not None:
                 _current.reset(self._token)
             if self._registered:
@@ -492,16 +463,9 @@ class RecognitionRecorder:
         return False
 
     def _remove_spool(self):
-        path = self._spool_path
-        if not path:
-            return
-        try:
-            os.remove(path)
-        except FileNotFoundError:
-            pass
-        with _spool_lock:
-            _active_spool_paths.discard(path)
-        self._spool_path = None
+        from app.media.recognition.trace import remove_spool
+        remove_spool(self._spool_key)
+        self._spool_key = None
 
     def action(self, action_type, status="success", input=None, output=None,
                provider_id=None, attempt_id=None, reason=None):
@@ -536,11 +500,10 @@ class RecognitionRecorder:
                 LegacyHistory().insert(self.as_dict())
             except Exception:
                 pass  # 有界的当前格式暂存记录仍可恢复。
-        # 每完成一个阶段就写入暂存，确保进程意外退出后能保留有效的部分轨迹，
-        # 而不只是 request_start 标记。
-        if self._spool_path:
+        # 每个阶段更新缓存中的识别轨迹，供数据库恢复后重试。
+        if self._spool_key:
             try:
-                self._spool_path = _write_spool(self.as_dict())
+                self._spool_key = _write_spool(self.as_dict())
             except Exception as error:
                 try:
                     import log
