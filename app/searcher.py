@@ -90,8 +90,7 @@ class Searcher:
                        "episode": search_episode,
                        "year": media_info.year,
                        "type": media_info.type,
-                       "site": sites,
-                       "seeders": True}
+                       "site": sites}
         if filters:
             filter_args.update(filters)
         if media_info.keyword:

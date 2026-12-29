@@ -1,3 +1,5 @@
+import time
+
 import requests
 import urllib3
 from urllib3.exceptions import InsecureRequestWarning
@@ -9,6 +11,10 @@ urllib3.disable_warnings(InsecureRequestWarning)
 
 
 logger = logging.getLogger(__name__)
+
+class TorrentNotFound(ValueError):
+    """下载地址明确返回 404。"""
+
 
 class RequestUtils:
     _headers = None
@@ -69,6 +75,38 @@ class RequestUtils:
         """重试失败后的回调函数，返回None而不是抛出异常,避免修改后续逻辑"""
         logger.warning(f"所有重试都失败了，最后异常: {retry_state.outcome.exception()}")
         return None
+
+    def get_limited(self, url, max_size, *, deadline):
+        """限制实际读取的响应大小，重定向只读取响应头。"""
+        def close_redirect(response, **kwargs):
+            # requests 即使关闭自动跳转，也会预读重定向响应体。
+            if response.is_redirect:
+                response.close()
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError("种子下载已超时")
+        with self.session.get(
+            url, verify=True, headers={**self._headers, "Accept-Encoding": "identity"},
+            proxies=self._proxies, cookies=self._cookies, timeout=min(self._timeout, remaining),
+            allow_redirects=False, stream=True, hooks={"response": close_redirect}
+        ) as response:
+            if response.is_redirect:
+                return response.headers["Location"], None
+            if response.status_code == 404:
+                raise TorrentNotFound()
+            if response.status_code != 200:
+                raise ValueError(f"下载失败，状态码 {response.status_code}")
+            if int(response.headers.get("Content-Length", 0)) > max_size:
+                raise ValueError("下载内容超过大小限制")
+            data = bytearray()
+            for chunk in response.iter_content(chunk_size=65536):
+                if time.monotonic() >= deadline:
+                    raise ValueError("种子下载已超时")
+                if len(data) + len(chunk) > max_size:
+                    raise ValueError("下载内容超过大小限制")
+                data.extend(chunk)
+            return None, bytes(data)
 
     @retry(
         stop=stop_after_attempt(1),

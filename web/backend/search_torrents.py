@@ -1,4 +1,3 @@
-import os.path
 import re
 
 import log
@@ -239,11 +238,10 @@ def search_media_by_message(input_str, in_from: SearchType, user_id, user_name=N
 
         # 下载链接
         if SEARCH_MEDIA_TYPE[user_id] == "DOWNLOAD":
+            parsed_torrent = None
             if input_str.startswith("http"):
                 # 直接获取输入的种子链接。
-                filepath, content, retmsg = Torrent().save_torrent_file(
-                    url=input_str
-                )
+                content, retmsg = Torrent.fetch_url(input_str)
                 # 下载种子出错
                 if not content and retmsg:
                     Message().send_channel_msg(channel=in_from,
@@ -258,14 +256,11 @@ def search_media_by_message(input_str, in_from: SearchType, user_id, user_name=N
                     else:
                         meta_info = MetaInfo(title="磁力链接", include_ai=False, record=False)
                         meta_info.org_string = content
-                    meta_info.set_torrent_info(
-                        enclosure=content,
-                        download_volume_factor=0,
-                        upload_volume_factor=1
-                    )
+                    meta_info.set_torrent_info(enclosure=content)
                 else:
                     # 识别文件名
-                    filename = os.path.basename(filepath)
+                    parsed_torrent = content
+                    filename = content.folder or content.files[0]
                     # 识别
                     meta_info = Media().get_media_info(title=filename)
                     meta_info.set_torrent_info(
@@ -273,22 +268,17 @@ def search_media_by_message(input_str, in_from: SearchType, user_id, user_name=N
                     )
             else:
                 # 磁力链
-                filepath = None
                 title = Torrent().get_magnet_title(input_str)
                 if title:
                     meta_info = Media().get_media_info(title=title)
                 else:
                     meta_info = MetaInfo(title="磁力链接", include_ai=False, record=False)
                     meta_info.org_string = input_str
-                meta_info.set_torrent_info(
-                    enclosure=input_str,
-                    download_volume_factor=0,
-                    upload_volume_factor=1
-                )
+                meta_info.set_torrent_info(enclosure=input_str)
             # 开始下载
             meta_info.user_name = user_name
             state, retmsg = Downloader().download(media_info=meta_info,
-                                                  torrent_file=filepath)
+                                                  torrent_file=parsed_torrent)
             if state:
                 Message().send_download_message(in_from=in_from,
                                                 can_item=meta_info)

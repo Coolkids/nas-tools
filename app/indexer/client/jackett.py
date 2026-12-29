@@ -71,8 +71,7 @@ class Jackett(_IIndexClient):
                 return []
             return [IndexerConf({"id": v["id"],
                                  "name": v["name"],
-                                 "domain": f'{self.host}api/v2.0/indexers/{v["id"]}/results/torznab/',
-                                 "public": True if v['type'] == 'public' else False})
+                                 "domain": f'{self.host}api/v2.0/indexers/{v["id"]}/results/torznab/'})
                     for v in ret.json()]
         except Exception as e2:
             ExceptionUtils.exception_traceback(e2)

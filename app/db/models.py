@@ -375,6 +375,7 @@ class TORRENTREMOVETASK(Base):
 
 class SEARCHRESULTINFO(Base):
     __tablename__ = 'SEARCH_RESULT_INFO'
+    INFOHASH = Column(String(40))
 
     ID = Column(Integer, primary_key=True)
     TORRENT_NAME = Column(Text)

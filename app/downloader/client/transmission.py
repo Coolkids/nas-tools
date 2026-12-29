@@ -353,7 +353,7 @@ class Transmission(_IDownloadClient):
             return ret
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
-            return False
+            return None
 
     def start_torrents(self, ids):
         if not self.trc:

@@ -95,12 +95,6 @@ class Filter:
                 "include": rule.INCLUDE.split("\n") if rule.INCLUDE else [],
                 "exclude": rule.EXCLUDE.split("\n") if rule.EXCLUDE else [],
                 "size": rule.SIZE_LIMIT,
-                "free": rule.NOTE,
-                "free_text": {
-                    "1.0 1.0": "普通",
-                    "1.0 0.0": "免费",
-                    "2.0 0.0": "2X免费"
-                }.get(rule.NOTE, "全部") if rule.NOTE else ""
             }
             if str(rule.GROUP_ID) == str(groupid) \
                     and (not ruleid or int(ruleid) == rule.ID):
@@ -186,14 +180,6 @@ class Filter:
                             and not begin_size * 1024 ** 3 <= int(meta_info.size) / int(meta_info.total_episodes) <= end_size * 1024 ** 3:
                         rule_match = False
 
-            # 促销
-            free = filter_info.get("free")
-            if free and meta_info.upload_volume_factor is not None and meta_info.download_volume_factor is not None:
-                ul_factor, dl_factor = free.split()
-                if float(ul_factor) > meta_info.upload_volume_factor \
-                        or float(dl_factor) < meta_info.download_volume_factor:
-                    rule_match = False
-
             if rule_match:
                 return True, order_seq, rulegroup.get("name")
             else:
@@ -201,22 +187,6 @@ class Filter:
         if not group_match:
             return False, 0, rulegroup.get("name")
         return True, order_seq, rulegroup.get("name")
-
-    def is_rule_free(self, rulegroup=None):
-        """
-        判断规则中是否需要Free检测
-        """
-        if not rulegroup:
-            rulegroup = self.get_rule_groups(default=True)
-            if not rulegroup:
-                return True, 0, ""
-        else:
-            rulegroup = self.get_rule_groups(groupid=rulegroup)
-        filters = self.get_rules(groupid=rulegroup.get("id"))
-        for filter_info in filters:
-            if filter_info.get("free"):
-                return True
-        return False
 
     @staticmethod
     def is_torrent_match_sey(media_info, s_num, e_num, year_str):
@@ -298,20 +268,18 @@ class Filter:
         if filter_args.get("rule"):
             # 已设置默认规则
             match_flag, order_seq, rule_name = self.check_rules(meta_info, filter_args.get("rule"))
-            match_msg = "%s 大小：%s 促销：%s 不符合订阅/站点过滤规则 %s 要求" % (
+            match_msg = "%s 大小：%s 不符合订阅/站点过滤规则 %s 要求" % (
                 meta_info.org_string,
                 StringUtils.str_filesize(meta_info.size),
-                meta_info.get_volume_factor_string(),
                 rule_name
             )
             return match_flag, order_seq, match_msg
         else:
             # 默认过滤规则
             match_flag, order_seq, rule_name = self.check_rules(meta_info)
-            match_msg = "%s 大小：%s 促销：%s 不符合默认过滤规则 %s 要求" % (
+            match_msg = "%s 大小：%s 不符合默认过滤规则 %s 要求" % (
                 meta_info.org_string,
                 StringUtils.str_filesize(meta_info.size),
-                meta_info.get_volume_factor_string(),
                 rule_name
             )
             return match_flag, order_seq, match_msg

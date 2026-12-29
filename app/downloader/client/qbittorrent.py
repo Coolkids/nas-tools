@@ -371,14 +371,16 @@ class Qbittorrent(_IDownloadClient):
             elif isinstance(qbc_ret, dict):
                 count = qbc_ret.get("success_count")
                 if isinstance(count, int) and not isinstance(count, bool):
-                    return count > 0
-            # 响应可能包含私有下载链接，不直接记录原文。
-            log.error(f"【qBittorrent】无法识别添加任务的响应（{type(qbc_ret).__name__}），"
-                      "未登记最近下载，请核对下载器中的任务")
-            return False
+                    if count > 0:
+                        return True
+                    if qbc_ret.get("pending_count") or qbc_ret.get("added_torrent_ids"):
+                        return None
+                    return False
+            log.error(f"【qBittorrent】无法识别添加任务的响应（{type(qbc_ret).__name__}），请核对下载器中的任务")
+            return None
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
-            return False
+            return None
 
     def start_torrents(self, ids):
         if not self.qbc:

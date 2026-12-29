@@ -168,6 +168,7 @@ class DbHelper:
                 SEARCHRESULTINFO(
                     TORRENT_NAME=media_item.org_string,
                     ENCLOSURE=media_item.enclosure,
+                    INFOHASH=getattr(media_item, "infohash", None),
                     DESCRIPTION=media_item.description,
                     TYPE=mtype if ident_flag else '',
                     TITLE=media_item.title if ident_flag else title,
@@ -194,8 +195,6 @@ class DbHelper:
                     SITE_ORDER=media_item.site_order,
                     PAGEURL=media_item.page_url,
                     OTHERINFO=media_item.resource_team,
-                    UPLOAD_VOLUME_FACTOR=media_item.upload_volume_factor,
-                    DOWNLOAD_VOLUME_FACTOR=media_item.download_volume_factor,
                     KEYWORD=keyword
                 ))
         self._db.insert(data_list)
@@ -835,7 +834,9 @@ class DbHelper:
         query = self._db.query(CONFIGFILTERRULES)
         if groupid:
             query = query.filter(CONFIGFILTERRULES.GROUP_ID == str(groupid))
-        rules = query.all()
+        # 旧版仅含促销条件的规则不能变成无条件匹配。
+        rules = [rule for rule in query.all()
+                 if not self.is_legacy_promotion_only(rule.NOTE, rule.INCLUDE, rule.EXCLUDE, rule.SIZE_LIMIT)]
 
         def priority_key(value):
             normalized = str(value or "").strip()
@@ -1665,7 +1666,7 @@ class DbHelper:
                         ROLE_NAME=str(rule.get("name") or ""),
                         PRIORITY=str(rule.get("priority") or ""),
                         INCLUDE=rule.get("include"), EXCLUDE=rule.get("exclude"),
-                        SIZE_LIMIT=rule.get("size_limit"), NOTE=rule.get("note")))
+                        SIZE_LIMIT=rule.get("size_limit")))
                 session.add_all(rows)
         return True
 
@@ -1675,6 +1676,10 @@ class DbHelper:
         删除规则
         """
         self._db.query(CONFIGFILTERRULES).filter(CONFIGFILTERRULES.ID == int(ruleid)).delete()
+
+    @staticmethod
+    def is_legacy_promotion_only(legacy, include, exclude, size):
+        return bool(legacy) and not any(str(value or "").strip() for value in (include, exclude, size))
 
     @DbPersist(_db)
     def insert_filter_rule(self, item, ruleid=None):
@@ -1689,7 +1694,7 @@ class DbHelper:
                     "INCLUDE": item.get("include"),
                     "EXCLUDE": item.get("exclude"),
                     "SIZE_LIMIT": item.get("size"),
-                    "NOTE": item.get("free")
+                    "NOTE": None,
                 }
             )
         else:
@@ -1700,7 +1705,6 @@ class DbHelper:
                 INCLUDE=item.get("include"),
                 EXCLUDE=item.get("exclude"),
                 SIZE_LIMIT=item.get("size"),
-                NOTE=item.get("free")
             ))
 
     def get_userrss_tasks(self, tid=None):

@@ -574,13 +574,12 @@ class WebAction:
             media = Media().get_media_info(title=res.TORRENT_NAME, subtitle=res.DESCRIPTION)
             if not media:
                 continue
+            media.infohash = res.INFOHASH
             media.set_torrent_info(enclosure=res.ENCLOSURE,
                                    size=res.SIZE,
                                    site=res.SITE,
-                                   page_url=res.PAGEURL,
-                                   upload_volume_factor=float(
-                                       res.UPLOAD_VOLUME_FACTOR),
-                                   download_volume_factor=float(res.DOWNLOAD_VOLUME_FACTOR))
+                                   seeders=res.SEEDERS,
+                                   page_url=res.PAGEURL)
             # 添加下载
             ret, ret_msg = Downloader().download(media_info=media,
                                                  download_dir=dl_dir,
@@ -606,8 +605,6 @@ class WebAction:
         page_url = data.get("page_url")
         size = data.get("size")
         seeders = data.get("seeders")
-        uploadvolumefactor = data.get("uploadvolumefactor")
-        downloadvolumefactor = data.get("downloadvolumefactor")
         dl_dir = data.get("dl_dir")
         dl_setting = data.get("dl_setting")
         if not title or not enclosure:
@@ -617,8 +614,6 @@ class WebAction:
         media.enclosure = enclosure
         media.page_url = page_url
         media.size = size
-        media.upload_volume_factor = float(uploadvolumefactor)
-        media.download_volume_factor = float(downloadvolumefactor)
         media.seeders = seeders
         # 添加下载
         ret, ret_msg = Downloader().download(media_info=media,
@@ -675,9 +670,7 @@ class WebAction:
             else:
                 media_info = MetaInfo(title="磁力链接", include_ai=False, record=False)
                 media_info.org_string = magnet
-            media_info.set_torrent_info(enclosure=magnet,
-                                        download_volume_factor=0,
-                                        upload_volume_factor=1)
+            media_info.set_torrent_info(enclosure=magnet)
             __download(media_info, file_path)
         return {"code": 0, "msg": "添加下载完成！"}
 
@@ -2619,8 +2612,9 @@ class WebAction:
             "include": data.get("rule_include"),
             "exclude": data.get("rule_exclude"),
             "size": data.get("rule_sizelimit"),
-            "free": data.get("rule_free")
         }
+        if self.dbhelper.is_legacy_promotion_only(data.get("rule_free"), item["include"], item["exclude"], item["size"]):
+            return {"code": 1, "msg": "请设置包含、排除或大小条件"}
         self.dbhelper.insert_filter_rule(ruleid=rule_id, item=item)
         Filter().init_config()
         return {"code": 0}
@@ -2848,9 +2842,6 @@ class WebAction:
             rule_htmls.append(
                 '<span class="badge badge-outline text-green me-1 mb-1 text-wrap text-start" title="包含规则">包含: %s</span>'
                 % rules.get("include"))
-        if rules.get("hr"):
-            rule_htmls.append(
-                '<span class="badge badge-outline text-red me-1 mb-1" title="排除HR">排除: HR</span>')
         if rules.get("exclude"):
             rule_htmls.append(
                 '<span class="badge badge-outline text-red me-1 mb-1 text-wrap text-start" title="排除规则">排除: %s</span>'
@@ -2858,25 +2849,6 @@ class WebAction:
         if rules.get("dlcount"):
             rule_htmls.append('<span class="badge badge-outline text-blue me-1 mb-1" title="同时下载数量限制">同时下载: %s</span>'
                               % rules.get("dlcount"))
-        if rules.get("peercount"):
-            peer_counts = None
-            if rules.get("peercount") == "#":
-                peer_counts = None
-            elif "#" in rules.get("peercount"):
-                peer_counts = rules.get("peercount").split("#")
-                peer_counts[1] = peer_counts[1].replace(",", "-") if (len(peer_counts) >= 2 and peer_counts[1]) else \
-                    peer_counts[1]
-            else:
-                try:
-                    # 兼容性代码
-                    peer_counts = ["lt", int(rules.get("peercount"))]
-                except Exception as err:
-                    ExceptionUtils.exception_traceback(err)
-                    pass
-            if peer_counts:
-                rule_htmls.append(
-                    '<span class="badge badge-outline text-blue me-1 mb-1" title="当前做种人数限制">做种人数: %s %s</span>'
-                    % (rule_filter_string.get(peer_counts[0]), peer_counts[1]))
         if rules.get("time"):
             times = rules.get("time").split("#")
             if times[0]:
@@ -3720,7 +3692,6 @@ class WebAction:
                 "include": rule.INCLUDE,
                 "exclude": rule.EXCLUDE,
                 "size": rule.SIZE_LIMIT,
-                "free": rule.NOTE
             })
         rule_json = {
             "name": group_info[0].GROUP_NAME,
@@ -3746,6 +3717,9 @@ class WebAction:
                     return {"code": 1, "msg": "数据内容不正确"}
                 if json_obj.get("rules"):
                     for rule in json_obj.get("rules"):
+                        if self.dbhelper.is_legacy_promotion_only(
+                                rule.get("free"), rule.get("include"), rule.get("exclude"), rule.get("size")):
+                            continue
                         self.dbhelper.insert_filter_rule(item={
                             "group": group_id,
                             "name": rule.get("name"),
@@ -3753,7 +3727,6 @@ class WebAction:
                             "include": rule.get("include"),
                             "exclude": rule.get("exclude"),
                             "size": rule.get("size"),
-                            "free": rule.get("free")
                         })
                 Filter().init_config()
             return {"code": 0, "msg": ""}
@@ -3971,8 +3944,6 @@ class WebAction:
                 "torrent_name": item.TORRENT_NAME,
                 "description": item.DESCRIPTION,
                 "pageurl": item.PAGEURL,
-                "uploadvalue": item.UPLOAD_VOLUME_FACTOR,
-                "downloadvalue": item.DOWNLOAD_VOLUME_FACTOR,
                 "size": item.SIZE,
                 "respix": respix,
                 "restype": restype,

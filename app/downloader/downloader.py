@@ -11,6 +11,7 @@ from app.media.meta import MetaInfo
 from app.mediaserver import MediaServer
 from app.message import Message
 from app.conf import SystemConfig
+from app.utils.torrent_parser import ParsedTorrent
 from app.utils import Torrent, StringUtils, SystemUtils, ExceptionUtils
 from app.utils.commons import singleton
 from app.utils.types import MediaType, DownloaderType, SearchType, RmtMode
@@ -18,6 +19,7 @@ from config import Config, PT_TAG, RMT_MEDIAEXT
 
 lock = Lock()
 client_lock = Lock()
+_SUBMISSION_UNKNOWN = "下载器未确认提交结果，请先核对任务列表"
 
 
 @singleton
@@ -127,19 +129,26 @@ class Downloader:
         :param tag: 种子标签
         :param download_dir: 指定下载目录
         :param download_setting: 下载设置id
-        :param torrent_file: 种子文件路径
+        :param torrent_file: 本地路径或已解析的种子
         :return: 种子或状态，错误信息
         """
         # 标题
         title = media_info.org_string
         # 默认值
-        dl_files_folder, dl_files, retmsg = "", [], ""
+        retmsg = ""
         torrent = Torrent()
         # 有种子文件时解析种子信息
-        if torrent_file:
+        if isinstance(torrent_file, ParsedTorrent):
+            content = torrent_file.content
+            url = torrent_file.folder or torrent_file.files[0]
+        elif isinstance(torrent_file, str) and torrent_file.startswith("magnet:"):
+            # 集数预检已将 HTTP 地址解析为磁力，避免再次请求原链接。
+            url = torrent_file
+            content, retmsg = torrent.fetch_url(url, infohash=getattr(media_info, "infohash", None))
+        elif torrent_file:
             url = os.path.basename(torrent_file)
             try:
-                content, dl_files_folder, dl_files, retmsg = torrent.read_torrent_content(torrent_file)
+                content, _, _, retmsg = torrent.read_torrent_content(torrent_file)
             finally:
                 torrent.remove_torrent_file(torrent_file)
         # 没有种子文件解析链接
@@ -147,15 +156,10 @@ class Downloader:
             url = media_info.enclosure
             if not url:
                 return None, "下载链接为空"
-            # 获取种子内容，磁力链不解析
-            if url.startswith("magnet:"):
-                content = url
-            else:
-                if url.startswith("[") or url.startswith("#"):
-                    return None, "已移除详情页规则下载，请在 RSS 中提供种子链接或磁力链接"
-                # RSS 提供的普通 HTTP 下载链接直接获取，不依赖私有站点 Cookie 配置。
-                temp_torrent_file, content, dl_files_folder, dl_files, retmsg = torrent.get_torrent_info(url=url)
-                torrent.remove_torrent_file(temp_torrent_file)
+            if url.startswith(("[", "#")):
+                return None, "已移除详情页规则下载，请在 RSS 中提供种子链接或磁力链接"
+            result, retmsg = torrent.fetch_url(url, infohash=getattr(media_info, "infohash", None))
+            content = result.content if isinstance(result, ParsedTorrent) else result
         # 解析完成
         if retmsg:
             log.warn("【Downloader】%s" % retmsg)
@@ -217,11 +221,11 @@ class Downloader:
                 if not category:
                     category = download_label
             # 添加下载
-            print_url = content if isinstance(content, str) else url
+            source = "磁力链接" if isinstance(content, str) else "种子文件"
             if is_paused:
-                log.info("【Downloader】添加下载任务并暂停：%s，目录：%s，Url：%s" % (title, download_dir, print_url))
+                log.info("【Downloader】添加下载任务并暂停：%s，目录：%s，来源：%s" % (title, download_dir, source))
             else:
-                log.info("【Downloader】添加下载任务：%s，目录：%s，Url：%s" % (title, download_dir, print_url))
+                log.info("【Downloader】添加下载任务：%s，目录：%s，来源：%s" % (title, download_dir, source))
             if dl_type == DownloaderType.TR:
                 ret = downloader.add_torrent(content,
                                              is_paused=is_paused,
@@ -250,21 +254,24 @@ class Downloader:
                                              tag=tags,
                                              download_dir=download_dir,
                                              category=category)
-            # 添加下载成功
+            # 提交结果不确定时不能假定下载器未收到任务。
+            if ret is None:
+                return None, _SUBMISSION_UNKNOWN
             if ret:
                 # 下载器已接收任务，历史写入失败不能触发备用资源重复下载。
-                if not self.dbhelper.insert_download_history(media_info):
-                    log.error(f"【Downloader】下载任务已添加，但写入 DOWNLOAD_HISTORY 失败：{title}")
-                else:
-                    log.info(f"【Downloader】已登记最近下载：{title}")
-                remember_download(media_info)
+                try:
+                    if not self.dbhelper.insert_download_history(media_info):
+                        log.error(f"【Downloader】下载任务已添加，但写入 DOWNLOAD_HISTORY 失败：{title}")
+                    remember_download(media_info)
+                except Exception as err:
+                    log.error(f"【Downloader】任务已添加，登记下载信息失败：{type(err).__name__}")
                 return ret, ""
             else:
                 return ret, "请检查下载任务是否已存在"
         except Exception as e:
             ExceptionUtils.exception_traceback(e)
             log.error("【Downloader】添加下载任务出错：%s" % str(e))
-            return None, str(e)
+            return None, _SUBMISSION_UNKNOWN
 
     def transfer(self):
         """
@@ -426,42 +433,24 @@ class Downloader:
         # 已下载的项目
         return_items = []
         downloaded_item_ids = set()
-        # 返回按季、集数倒序排序的列表
-        download_list = self.get_download_list(media_list)
+        # 保留排序后的备用来源，只有在需要该候选时才获取种子。
+        sorted_media_list = self.get_download_list(media_list, deduplicate=False)
+        attempted = set()
+        uncertain = set()
 
-        # 构建多站点备选映射，用于下载失败时从其他站点重试
-        def get_sort_str(x):
-            season_len = str(len(x.get_season_list())).rjust(2, '0')
-            episode_len = str(len(x.get_episode_list())).rjust(4, '0')
-            if self._download_order == "seeder":
-                return "%s%s%s%s%s" % (str(x.title).ljust(100, ' '),
-                                       str(x.res_order).rjust(3, '0'),
-                                       str(x.seeders).rjust(10, '0'),
-                                       str(x.site_order).rjust(3, '0'),
-                                       "%s%s" % (season_len, episode_len))
-            else:
-                return "%s%s%s%s%s" % (str(x.title).ljust(100, ' '),
-                                       str(x.res_order).rjust(3, '0'),
-                                       str(x.site_order).rjust(3, '0'),
-                                       str(x.seeders).rjust(10, '0'),
-                                       "%s%s" % (season_len, episode_len))
+        def candidate_key(item):
+            return (item.type, item.tmdb_id, item.get_title_string(), item.get_season_episode_string())
 
-        sorted_media_list = sorted(media_list, key=lambda x: get_sort_str(x), reverse=True)
-        media_alternatives = {}
-        for t_item in sorted_media_list:
-            if t_item.type != MediaType.MOVIE:
-                media_name = "%s%s" % (t_item.get_title_string(),
-                                       t_item.get_season_episode_string())
-            else:
-                media_name = t_item.get_title_string()
-            if media_name not in media_alternatives:
-                media_alternatives[media_name] = []
-            media_alternatives[media_name].append(t_item)
+        movie_alternatives = {}
+        for item in sorted_media_list:
+            if item.type == MediaType.MOVIE:
+                movie_alternatives.setdefault(candidate_key(item), []).append(item)
 
         # 一次构建候选索引，避免每个 TMDB/季集组合重复扫描全量种子。
         tv_candidates = {}
         season_candidates = {}
-        for item in download_list:
+        # 同名候选的文件清单可能不同，预检时也要保留备用来源。
+        for item in sorted_media_list:
             if item.type == MediaType.MOVIE:
                 continue
             tv_candidates.setdefault(item.tmdb_id, []).append(item)
@@ -473,6 +462,10 @@ class Downloader:
             """
             下载及发送通知
             """
+            key = candidate_key(download_item)
+            if id(download_item) in attempted or key in uncertain:
+                return False
+            attempted.add(id(download_item))
             download_item.user_name = user_name
             state, msg = self.download(
                 media_info=download_item,
@@ -487,26 +480,10 @@ class Downloader:
                     downloaded_item_ids.add(id(download_item))
                 self.message.send_download_message(in_from, download_item)
             else:
+                if msg == _SUBMISSION_UNKNOWN:
+                    uncertain.add(key)
                 self.message.send_download_fail_message(download_item, msg)
             return state
-
-        def __download_with_fallback(download_item, torrent_file=None, tag=None, is_paused=None):
-            if __download(download_item, torrent_file, tag, is_paused):
-                return True
-            if download_item.type != MediaType.MOVIE:
-                media_name = "%s%s" % (download_item.get_title_string(),
-                                       download_item.get_season_episode_string())
-            else:
-                media_name = download_item.get_title_string()
-            alternatives = media_alternatives.get(media_name, [])
-            for alt in alternatives:
-                if alt is download_item or id(alt) in downloaded_item_ids:
-                    continue
-                log.info("【Downloader】%s 从 %s 下载失败，尝试从 %s 下载..."
-                         % (media_name, download_item.site or "未知站点", alt.site or "未知站点"))
-                if __download(alt, tag=tag, is_paused=is_paused):
-                    return True
-            return False
 
         def __update_seasons(tmdbid, need, current):
             """
@@ -546,9 +523,10 @@ class Downloader:
             return 0
 
         # 下载掉所有的电影
-        for item in download_list:
-            if item.type == MediaType.MOVIE:
-                __download_with_fallback(item)
+        for alternatives in movie_alternatives.values():
+            for candidate in alternatives:
+                if __download(candidate):
+                    break
 
         # 电视剧整季匹配
         if need_tvs:
@@ -565,6 +543,8 @@ class Downloader:
             # 查找整季包含的种子，只处理整季没集的种子或者是集数超过季的种子
             for need_tmdbid, need_season in need_seasons.items():
                 for item in tv_candidates.get(need_tmdbid, ()):
+                    if not need_season:
+                        break
                     if item.type == MediaType.MOVIE:
                         continue
                     item_season = item.get_season_list()
@@ -573,21 +553,20 @@ class Downloader:
                     if need_tmdbid == item.tmdb_id:
                         if set(item_season).issubset(set(need_season)):
                             if len(item_season) == 1:
-                                # 只有一季的可能是命名错误，需要打开种子鉴别，只有实际集数大于等于总集数才下载
-                                torrent_episodes, torrent_path = self.get_torrent_episodes(
-                                    url=item.enclosure,
-                                    page_url=item.page_url)
-                                if not torrent_episodes \
-                                        or len(torrent_episodes) >= __get_season_episodes(need_tmdbid, item_season[0]):
-                                    download_state = __download_with_fallback(
-                                        download_item=item, torrent_file=torrent_path)
-                                else:
-                                    Torrent().remove_torrent_file(torrent_path)
-                                    log.info(
-                                        f"【Downloader】种子 {item.org_string} 未含集数信息，解析文件数为 {len(torrent_episodes)}")
+                                if candidate_key(item) in uncertain:
                                     continue
+                                torrent_episodes, parsed_torrent = self.get_torrent_episodes(
+                                    url=item.enclosure, page_url=item.page_url, infohash=item.infohash)
+                                if torrent_episodes is None:
+                                    attempted.add(id(item))
+                                    continue
+                                if torrent_episodes and len(torrent_episodes) < __get_season_episodes(
+                                        need_tmdbid, item_season[0]):
+                                    continue
+                                # 备用包由外层循环逐一预检，不能直接套用本包的集数。
+                                download_state = __download(item, torrent_file=parsed_torrent)
                             else:
-                                download_state = __download_with_fallback(item)
+                                download_state = __download(item)
                             if download_state:
                                 # 更新仍需季集
                                 need_season = __update_seasons(tmdbid=need_tmdbid,
@@ -600,8 +579,9 @@ class Downloader:
                 need_tv = need_tvs.get(need_tmdbid)
                 if not need_tv:
                     continue
-                index = 0
-                for tv in need_tv:
+                # 更新缺集时可能删除当前季，遍历快照避免漏掉下一季。
+                for tv in list(need_tv):
+                    index = need_tv.index(tv)
                     need_season = tv.get("season") or 1
                     need_episodes = tv.get("episodes")
                     total_episodes = tv.get("total_episodes")
@@ -622,13 +602,12 @@ class Downloader:
                                 continue
                             # 只处理单季含集的种子，从集最多的开始下
                             if set(item_episodes).issubset(set(need_episodes)):
-                                if __download_with_fallback(item):
+                                if __download(item):
                                     # 更新仍需集数
                                     need_episodes = __update_episodes(tmdbid=need_tmdbid,
                                                                       need=need_episodes,
                                                                       seq=index,
                                                                       current=item_episodes)
-                    index += 1
 
         # 仍然缺失的剧集，从整季中选择需要的集数文件下载，仅支持QB和TR
         if need_tvs:
@@ -637,8 +616,9 @@ class Downloader:
                 need_tv = need_tvs.get(need_tmdbid)
                 if not need_tv:
                     continue
-                index = 0
-                for tv in need_tv:
+                # 更新缺集时可能删除当前季，遍历快照避免漏掉下一季。
+                for tv in list(need_tv):
+                    index = need_tv.index(tv)
                     need_season = tv.get("season") or 1
                     need_episodes = tv.get("episodes")
                     if not need_episodes:
@@ -656,56 +636,51 @@ class Downloader:
                                      or set(item.get_episode_list()).issuperset(set(need_episodes))) \
                                 and len(item.get_season_list()) == 1 \
                                 and item.get_season_list()[0] == need_season:
-                            # 检查种子看是否有需要的集
-                            torrent_episodes, torrent_path = self.get_torrent_episodes(
-                                url=item.enclosure,
-                                page_url=item.page_url)
+                            if id(item) in attempted or candidate_key(item) in uncertain:
+                                continue
+                            torrent_episodes, parsed_torrent = self.get_torrent_episodes(
+                                url=item.enclosure, page_url=item.page_url, infohash=item.infohash)
+                            if torrent_episodes is None:
+                                continue
                             selected_episodes = set(torrent_episodes).intersection(set(need_episodes))
                             if not selected_episodes:
-                                Torrent().remove_torrent_file(torrent_path)
                                 log.info("【Downloader】%s 没有需要的集，跳过..." % item.org_string)
                                 continue
-                            # 添加下载并暂停
-                            torrent_tag = "NT" + StringUtils.generate_random_str(5)
-                            ret = __download(download_item=item,
-                                             torrent_file=torrent_path,
-                                             tag=torrent_tag,
-                                             is_paused=True)
-                            if not ret:
-                                continue
-                            # 更新仍需集数
-                            need_episodes = __update_episodes(tmdbid=need_tmdbid,
-                                                              need=need_episodes,
-                                                              seq=index,
-                                                              current=selected_episodes)
-                            # 获取下载器
+                            # 先确认客户端支持按文件选集，避免添加无法继续的暂停任务。
                             downloader = self._default_client_type
                             if item.download_setting:
                                 download_attr = self.get_download_setting(item.download_setting)
                                 if download_attr.get("downloader"):
                                     downloader = self.__get_client_type(download_attr.get("downloader"))
+                            if downloader not in (DownloaderType.TR, DownloaderType.QB):
+                                continue
+                            torrent_tag = "NT" + StringUtils.generate_random_str(5)
+                            ret = __download(download_item=item,
+                                             torrent_file=parsed_torrent,
+                                             tag=torrent_tag,
+                                             is_paused=True)
+                            if not ret:
+                                continue
                             _client = self.__get_client(downloader)
                             # 获取刚添加的任务ID
                             if downloader == DownloaderType.TR:
                                 torrent_id = ret.id
-                            elif downloader == DownloaderType.QB:
-                                torrent_id = _client.get_torrent_id_by_tag(tag=torrent_tag, status=["paused"])
                             else:
-                                continue
+                                torrent_id = _client.get_torrent_id_by_tag(tag=torrent_tag, status=["paused"])
                             if not torrent_id:
                                 log.error("【Downloader】获取下载器添加的任务信息出错：%s，tag=%s" % (
                                     item.org_string, torrent_tag))
-                                continue
+                                break
                             # 设置任务只下载想要的文件
                             log.info("【Downloader】从 %s 中选取集：%s" % (item.org_string, selected_episodes))
-                            self.set_files_status(torrent_id, selected_episodes, downloader)
-                            # 重新开始任务
-                            log.info("【Downloader】%s 开始下载 " % item.org_string)
-                            _client.start_torrents(torrent_id)
-                            # 记录下载项
-                            return_items.append(item)
-                            downloaded_item_ids.add(id(item))
-                index += 1
+                            actual = self.set_files_status(torrent_id, selected_episodes, downloader)
+                            if not actual or _client.start_torrents(torrent_id) is False:
+                                log.error("【Downloader】选集或启动失败，请检查已提交的任务")
+                                break
+                            need_episodes = __update_episodes(tmdbid=need_tmdbid,
+                                                              need=need_episodes,
+                                                              seq=index,
+                                                              current=actual)
 
         # 返回下载的资源，剩下没下完的
         return return_items, need_tvs
@@ -886,7 +861,8 @@ class Downloader:
                 else:
                     files_info[tid][file_id] = {'priority': 'normal', 'selected': selected}
             if sucess_epidised and files_info:
-                _client.set_files(file_info=files_info)
+                if _client.set_files(file_info=files_info) is False:
+                    return []
         elif downloader == DownloaderType.QB:
             file_ids = []
             torrent_files = _client.get_files(tid)
@@ -900,10 +876,11 @@ class Downloader:
                 else:
                     sucess_epidised = list(set(sucess_epidised).union(set(meta_info.get_episode_list())))
             if sucess_epidised and file_ids:
-                _client.set_files(torrent_hash=tid, file_ids=file_ids, priority=0)
+                if _client.set_files(torrent_hash=tid, file_ids=file_ids, priority=0) is False:
+                    return []
         return sucess_epidised
 
-    def get_download_list(self, media_list):
+    def get_download_list(self, media_list, deduplicate=True):
         """
         对媒体信息进行排序、去重
         """
@@ -931,6 +908,8 @@ class Downloader:
         # 匹配的资源中排序分组选最好的一个下载
         # 按站点顺序、资源匹配顺序、做种人数下载数逆序排序
         media_list = sorted(media_list, key=lambda x: get_sort_str(x), reverse=True)
+        if not deduplicate:
+            return media_list
         # 控重
         can_download_list_item = []
         can_download_list = []
@@ -1032,29 +1011,26 @@ class Downloader:
             if dict_type.name == type_name or dict_type.value == type_name:
                 return dict_type
 
-    def get_torrent_episodes(self, url, page_url=None):
+    def get_torrent_episodes(self, url, page_url=None, infohash=None):
         """
         解析种子文件，获取集数
-        :return: 集数列表、种子路径
+        :return: 失败返回 (None, None)，间接磁力返回 ([], 已解析链接)，成功返回集数列表和种子
         """
-        # 保存种子文件
-        torrent = Torrent()
-        file_path, _, _, files, retmsg = torrent.get_torrent_info(
-            url=url
-        )
-        if not files:
-            torrent.remove_torrent_file(file_path)
-            log.error("【Downloader】读取种子文件集数出错：%s" % retmsg)
-            return [], None
-        episodes = []
-        for file in files:
-            if os.path.splitext(file)[-1] not in RMT_MEDIAEXT:
+        result, error = Torrent.fetch_url(url, infohash=infohash)
+        if error:
+            log.error("【Downloader】读取种子文件集数出错：%s" % error)
+            return None, None
+        if not isinstance(result, ParsedTorrent):
+            return [], result if result != url else None
+        episodes = set()
+        for file in result.files:
+            if os.path.splitext(file)[-1].lower() not in RMT_MEDIAEXT:
                 continue
-            meta = MetaInfo(file, include_ai=False, record=False)
+            meta = MetaInfo(os.path.basename(file), include_ai=False, record=False)
             if not meta.begin_episode:
                 continue
-            episodes = list(set(episodes).union(set(meta.get_episode_list())))
-        return episodes, file_path
+            episodes.update(meta.get_episode_list())
+        return sorted(episodes), result
 
     def get_download_setting(self, sid=None):
         """

@@ -291,8 +291,6 @@ class DownloadItem(ClientResource):
     parser.add_argument('page_url', type=str, help='详情页面URL', location='form')
     parser.add_argument('size', type=str, help='大小', location='form')
     parser.add_argument('seeders', type=str, help='做种数', location='form')
-    parser.add_argument('uploadvolumefactor', type=float, help='上传因子', location='form')
-    parser.add_argument('downloadvolumefactor', type=float, help='下载因子', location='form')
     parser.add_argument('dl_dir', type=str, help='保存目录', location='form')
 
     @download.doc(parser=parser)
@@ -1432,14 +1430,16 @@ class FilterRuleUpdate(ClientResource):
     parser.add_argument('rule_include', type=str, help='包含', location='form')
     parser.add_argument('rule_exclude', type=str, help='排除', location='form')
     parser.add_argument('rule_sizelimit', type=str, help='大小限制', location='form')
-    parser.add_argument('rule_free', type=str, help='促销（FREE/2XFREE）', location='form')
 
     @filterrule.doc(parser=parser)
     def post(self):
         """
         新增/修改规则
         """
-        return WebAction().api_action(cmd='add_filterrule', data=self.parser.parse_args())
+        data = self.parser.parse_args()
+        # 仅用于识别旧客户端提交的失效规则，不再对外提供此参数。
+        data['rule_free'] = request.form.get('rule_free')
+        return WebAction().api_action(cmd='add_filterrule', data=data)
 
 
 @filterrule.route('/rule/delete')

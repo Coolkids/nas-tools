@@ -28,7 +28,7 @@ def builtin_filter_groups():
             "FROM CONFIG_FILTER_GROUP ORDER BY ID").fetchall()
         for group_id, name, default, note in group_rows:
             rules = connection.execute("""
-                SELECT ID, ROLE_NAME, PRIORITY, INCLUDE, EXCLUDE, SIZE_LIMIT, NOTE
+                SELECT ID, ROLE_NAME, PRIORITY, INCLUDE, EXCLUDE, SIZE_LIMIT
                 FROM CONFIG_FILTER_RULES WHERE GROUP_ID=? ORDER BY ID
             """, (str(group_id),)).fetchall()
             groups.append({
@@ -39,7 +39,6 @@ def builtin_filter_groups():
                 "rules": [{
                     "id": int(rule[0]), "name": rule[1], "priority": rule[2],
                     "include": rule[3], "exclude": rule[4], "size_limit": rule[5],
-                    "note": rule[6],
                 } for rule in rules],
             })
         return groups

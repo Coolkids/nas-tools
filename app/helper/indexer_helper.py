@@ -5,7 +5,6 @@ class IndexerConf(object):
                  cookie=None,
                  name=None,
                  rule=None,
-                 public=None,
                  proxy=False,
                  parser=None,
                  ua=None,
@@ -38,8 +37,6 @@ class IndexerConf(object):
         self.ua = ua
         # 过滤规则
         self.rule = rule
-        # 是否公开站点
-        self.public = public
         # 是否使用代理
         self.proxy = proxy
         # 仅支持的特定语种

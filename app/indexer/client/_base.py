@@ -12,10 +12,9 @@ from app.media.recognition.records import (
     record_deferred_parse_result,
     record_business_short_circuit,
 )
-from app.utils import DomUtils, RequestUtils, StringUtils, ExceptionUtils
+from app.utils import Torrent, DomUtils, RequestUtils, StringUtils, ExceptionUtils
 from app.utils.types import MediaType, SearchType
 from config import Config
-from bencode import bdecode
 
 
 class _IIndexClient(metaclass=ABCMeta):
@@ -102,7 +101,7 @@ class _IIndexClient(metaclass=ABCMeta):
         if not url:
             return []
         from app.utils import TorznabCache
-        cache_key = f"torznab:{url}"
+        cache_key = f"torznab:metadata:v1:{url}"
         cached = TorznabCache.get(cache_key)
         if cached is not None:
             return cached
@@ -151,74 +150,39 @@ class _IIndexClient(metaclass=ABCMeta):
                     seeders = -1
                     # 下载数
                     peers = 0
-                    # 是否免费
-                    freeleech = False
-                    # 下载因子
-                    downloadvolumefactor = 1.0
-                    # 上传因子
-                    uploadvolumefactor = 1.0
                     # imdbid
                     imdbid = ""
                     # infohash
-                    infohash = ""
+                    infohash = None
 
                     torznab_attrs = item.getElementsByTagName("torznab:attr")
                     for torznab_attr in torznab_attrs:
                         name = torznab_attr.getAttribute('name')
                         value = torznab_attr.getAttribute('value')
-                        if name == "seeders" and value is not None and int(value) > 0:
-                            seeders = value
+                        if name == "seeders":
+                            # 缺失或无效的人数记为未知，不影响候选资格。
+                            try:
+                                count = int(value)
+                                seeders = count if 0 <= count <= 2147483647 else -1
+                            except (TypeError, ValueError):
+                                seeders = -1
                         if name == "peers":
                             peers = value
-                        if name == "downloadvolumefactor":
-                            downloadvolumefactor = value
-                            if float(downloadvolumefactor) == 0:
-                                freeleech = True
-                        if name == "uploadvolumefactor":
-                            uploadvolumefactor = value
                         if name == "imdbid":
                             imdbid = value
                         if name == "infohash":
-                            infohash = value
+                            infohash = Torrent.normalize_btih(value)
 
-                    if enclosure.startswith("http"):
-                        req = RequestUtils(
-                            timeout=15
-                        ).get_res(url=enclosure, allow_redirects=False)
-                        if req and req.status_code == 200:
-                            if not req.content:
-                                magnet_links = "magnet:?xt=urn:btih:" + infohash.lower()
-                                enclosure = magnet_links
-                            # 解析内容格式
-                            if req.text and not str(req.text).startswith("magnet:"):
-                                try:
-                                    bdecode(req.content)
-                                except Exception as err:
-                                    magnet_links = "magnet:?xt=urn:btih:" + infohash.lower()
-                                    enclosure = magnet_links
-                        elif req and (req.status_code == 301 or req.status_code == 302):
-                            magnet_links = req.headers.get('Location')
-                            enclosure = magnet_links
-                        elif infohash.lower() != "":
-                            magnet_links = "magnet:?xt=urn:btih:" + infohash.lower()
-                            enclosure = magnet_links
-                        else:
-                            log.info(
-                                f"【{indexer}】{title}:{enclosure} 下载种子失败 未获取到种子数据"
-                            )
-
-
+                    # 搜索只读取索引元数据，选中资源后才请求下载链接。
                     tmp_dict = {'indexer_id': indexer_id,
                                 'indexer': indexer,
                                 'title': title,
                                 'enclosure': enclosure,
+                                'infohash': infohash,
                                 'description': description,
                                 'size': size,
                                 'seeders': seeders,
                                 'peers': peers,
-                                'freeleech': freeleech,
-                                'downloadvolumefactor': downloadvolumefactor,
-                                'uploadvolumefactor': uploadvolumefactor,
                                 'page_url': page_url,
                                 'imdbid': imdbid}
                     torrents.append(tmp_dict)
@@ -267,19 +231,7 @@ class _IIndexClient(metaclass=ABCMeta):
             seeders = item.get('seeders')
             peers = item.get('peers')
             page_url = item.get('page_url')
-            uploadvolumefactor = round(float(item.get('uploadvolumefactor')), 1) if item.get(
-                'uploadvolumefactor') is not None else 1.0
-            downloadvolumefactor = round(float(item.get('downloadvolumefactor')), 1) if item.get(
-                'downloadvolumefactor') is not None else 1.0
             imdbid = item.get("imdbid")
-            # 全匹配模式下，非公开站点，过滤掉做种数为0的
-            if filter_args.get("seeders") and not indexer.public and str(seeders) == "0":
-                log.info(f"【{self.index_type}】{torrent_name} 做种数为0")
-                record_business_short_circuit(
-                    torrent_name, "indexer", "prefilter_rejected", "indexer_seeders_zero",
-                    {"filter": "seeders", "seeders": seeders, "indexer": self.index_type})
-                index_rule_fail += 1
-                continue
             # 识别种子名称
             meta_info = MetaInfo(title=torrent_name, subtitle=description,
                                  include_ai=False, record=False)
@@ -290,11 +242,7 @@ class _IIndexClient(metaclass=ABCMeta):
                     "local_parse_no_name", {"filter": "name_parse", "indexer": self.index_type})
                 index_match_fail += 1
                 continue
-            # 大小及促销等
-            meta_info.set_torrent_info(size=size,
-                                       imdbid=imdbid,
-                                       upload_volume_factor=uploadvolumefactor,
-                                       download_volume_factor=downloadvolumefactor)
+            meta_info.set_torrent_info(size=size, imdbid=imdbid)
 
             # 先过滤掉可以明确的类型
             if meta_info.type == MediaType.TV and filter_args.get("type") == MediaType.MOVIE:
@@ -324,10 +272,7 @@ class _IIndexClient(metaclass=ABCMeta):
                 # 因此只为本次完整解析保留一条结果记录。
                 media_info = MetaInfo(title=torrent_name, subtitle=description,
                                       pre_parsed=meta_info)
-                media_info.set_torrent_info(size=size,
-                                            imdbid=imdbid,
-                                            upload_volume_factor=uploadvolumefactor,
-                                            download_volume_factor=downloadvolumefactor)
+                media_info.set_torrent_info(size=size, imdbid=imdbid)
             else:
                 # 0-识别并模糊匹配；1-识别并精确匹配
                 if meta_info.imdb_id \
@@ -447,6 +392,7 @@ class _IIndexClient(metaclass=ABCMeta):
             # 匹配到了
             log.info(
                 f"【{self.index_type}】{torrent_name} {description} 识别为 {media_info.get_title_string()} {media_info.get_season_episode_string()} 匹配成功")
+            media_info.infohash = item.get("infohash")
             media_info.set_torrent_info(site=indexer.name,
                                         site_order=order_seq,
                                         enclosure=enclosure,
@@ -456,9 +402,7 @@ class _IIndexClient(metaclass=ABCMeta):
                                         seeders=seeders,
                                         peers=peers,
                                         description=description,
-                                        page_url=page_url,
-                                        upload_volume_factor=uploadvolumefactor,
-                                        download_volume_factor=downloadvolumefactor)
+                                        page_url=page_url)
             if media_info not in ret_array:
                 index_sucess += 1
                 ret_array.append(media_info)

@@ -99,6 +99,7 @@ class MetaBase(object):
     user_name = None
     # 种子链接
     enclosure = None
+    infohash = None
     # 资源优先级
     res_order = 0
     # 使用的过滤规则
@@ -108,19 +109,13 @@ class MetaBase(object):
     # 种子大小
     size = 0
     # 做种者
-    seeders = 0
+    seeders = -1
     # 下载者
     peers = 0
     # 种子描述
     description = None
     # 详情页面
     page_url = None
-    # 上传因子
-    upload_volume_factor = None
-    # 下载因子
-    download_volume_factor = None
-    # HR
-    hit_and_run = None
     # 订阅ID
     rssid = None
     # 保存目录
@@ -441,26 +436,6 @@ class MetaBase(object):
             return ""
         return "".rjust(int(self.vote_average), "★")
 
-    # 返回促销信息
-    def get_volume_factor_string(self):
-        return self.get_free_string(self.upload_volume_factor, self.download_volume_factor)
-
-    @staticmethod
-    def get_free_string(upload_volume_factor, download_volume_factor):
-        if upload_volume_factor is None or download_volume_factor is None:
-            return "未知"
-        free_strs = {
-            "1.0 1.0": "普通",
-            "1.0 0.0": "免费",
-            "2.0 1.0": "2X",
-            "2.0 0.0": "2X免费",
-            "1.0 0.5": "50%",
-            "2.0 0.5": "2X 50%",
-            "1.0 0.7": "70%",
-            "1.0 0.3": "30%"
-        }
-        return free_strs.get('%.1f %.1f' % (upload_volume_factor, download_volume_factor), "未知")
-
     # 是否包含季
     def is_in_season(self, season):
         if isinstance(season, list):
@@ -556,14 +531,11 @@ class MetaBase(object):
                          res_order=0,
                          filter_rule=None,
                          size=0,
-                         seeders=0,
+                         seeders=None,
                          peers=0,
                          description=None,
                          page_url=None,
-                         upload_volume_factor=None,
-                         download_volume_factor=None,
                          rssid=None,
-                         hit_and_run=None,
                          imdbid=None,
                          over_edition=None):
         if site:
@@ -578,7 +550,7 @@ class MetaBase(object):
             self.filter_rule = filter_rule
         if size:
             self.size = size
-        if seeders:
+        if seeders is not None:
             self.seeders = seeders
         if peers:
             self.peers = peers
@@ -586,14 +558,8 @@ class MetaBase(object):
             self.description = description
         if page_url:
             self.page_url = page_url
-        if upload_volume_factor is not None:
-            self.upload_volume_factor = upload_volume_factor
-        if download_volume_factor is not None:
-            self.download_volume_factor = download_volume_factor
         if rssid:
             self.rssid = rssid
-        if hit_and_run is not None:
-            self.hit_and_run = hit_and_run
         if imdbid is not None:
             self.imdb_id = imdbid
         if over_edition is not None:

@@ -215,8 +215,6 @@ class SearchTaskPool:
                 "site_order": r.SITE_ORDER,
                 "pageurl": r.PAGEURL,
                 "otherinfo": r.OTHERINFO,
-                "upload_volume_factor": r.UPLOAD_VOLUME_FACTOR,
-                "download_volume_factor": r.DOWNLOAD_VOLUME_FACTOR,
                 "note": r.NOTE,
             })
         return {
