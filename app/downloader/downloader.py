@@ -251,8 +251,11 @@ class Downloader:
                                              category=category)
             # 添加下载成功
             if ret:
-                # 登记下载历史
-                self.dbhelper.insert_download_history(media_info)
+                # 下载器已接收任务，历史写入失败不能触发备用资源重复下载。
+                if not self.dbhelper.insert_download_history(media_info):
+                    log.error(f"【Downloader】下载任务已添加，但写入 DOWNLOAD_HISTORY 失败：{title}")
+                else:
+                    log.info(f"【Downloader】已登记最近下载：{title}")
                 return ret, ""
             else:
                 return ret, "请检查下载任务是否已存在"

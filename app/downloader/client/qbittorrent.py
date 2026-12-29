@@ -361,7 +361,21 @@ class Qbittorrent(_IDownloadClient):
                                             seeding_time_limit=seeding_time_limit,
                                             use_auto_torrent_management=use_auto_torrent_management,
                                             cookie=cookie)
-            return True if qbc_ret and qbc_ret.get('success_count') > 0 else False
+            # 旧版接口返回纯文本，新版接口返回包含成功数量的对象。
+            if isinstance(qbc_ret, str):
+                result = qbc_ret.strip().lower()
+                if result in ("ok.", "ok"):
+                    return True
+                if result in ("fails.", "fails"):
+                    return False
+            elif isinstance(qbc_ret, dict):
+                count = qbc_ret.get("success_count")
+                if isinstance(count, int) and not isinstance(count, bool):
+                    return count > 0
+            # 响应可能包含私有下载链接，不直接记录原文。
+            log.error(f"【qBittorrent】无法识别添加任务的响应（{type(qbc_ret).__name__}），"
+                      "未登记最近下载，请核对下载器中的任务")
+            return False
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
             return False
