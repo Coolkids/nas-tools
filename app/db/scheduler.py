@@ -126,16 +126,24 @@ class PersistentBackgroundScheduler(BackgroundScheduler):
 
     def add_interval_job(self, reference, *, id, args=(), kwargs=None,
                          next_run_time=undefined, **interval):
+        trigger = IntervalTrigger(timezone=self.timezone, **interval)
+        return self.add_persistent_job(reference, trigger, id=id, args=args, kwargs=kwargs,
+                                       next_run_time=next_run_time)
+
+    def add_persistent_job(self, reference, trigger, *, id, args=(), kwargs=None,
+                           next_run_time=undefined, reschedule_on_change=False):
         if self.state == STATE_STOPPED:
             raise RuntimeError("持久化调度器需要先以暂停状态启动，再同步任务")
-        trigger = IntervalTrigger(timezone=self.timezone, **interval)
         arguments = (reference, tuple(args), dict(kwargs or {}))
         with _jobstore_access(), self._jobstores_lock:
             existing = self.get_job(id)
             if existing:
-                # modify_job 不重新计算下一次时间；该次执行后再按新间隔递增。
+                # 计划未变时保留持久化的下次执行时间，避免重启推迟任务。
+                changes = {}
+                if reschedule_on_change and str(existing.trigger) != str(trigger):
+                    changes["next_run_time"] = trigger.get_next_fire_time(None, datetime.now(self.timezone))
                 job = self.modify_job(id, trigger=trigger, func=run_persistent_job,
-                                      args=arguments, kwargs={})
+                                      args=arguments, kwargs={}, **changes)
             else:
                 options = {} if next_run_time is undefined else {"next_run_time": next_run_time}
                 job = self.add_job(run_persistent_job, trigger, id=id, name=id,

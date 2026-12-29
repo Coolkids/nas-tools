@@ -1,5 +1,10 @@
 import datetime
 import traceback
+import re
+
+from apscheduler.triggers.combining import OrTrigger
+from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 
 from apscheduler.executors.pool import ThreadPoolExecutor
 import log
@@ -13,6 +18,41 @@ from app.utils.storage_jobs import STORAGE_JOBS
 from config import PT_TRANSFER_INTERVAL, METAINFO_SAVE_INTERVAL, \
     SYNC_TRANSFER_INTERVAL, RSS_CHECK_INTERVAL, \
     RSS_REFRESH_TMDB_INTERVAL, META_DELETE_UNKNOWN_INTERVAL, REFRESH_WALLPAPER_INTERVAL, Config
+
+
+def subscription_cron(expression, timezone=None):
+    """将 Linux 五字段数字表达式转换成调度器触发器。"""
+    fields = expression.split()
+    if len(fields) != 5:
+        raise ValueError("订阅搜索 Cron 需要五项：分 时 日 月 星期")
+    values = []
+    for index, (field, low, high, label) in enumerate(zip(
+            fields, (0, 0, 1, 1, 0), (59, 23, 31, 12, 7), "分时日月周")):
+        numbers = set()
+        for part in field.split(","):
+            match = re.fullmatch(r"(?:[*]|([0-9]{1,2})(?:-([0-9]{1,2}))?)(?:/([0-9]{1,2}))?", part)
+            error = f"订阅搜索 Cron 的{label}字段无效，请使用 {low}–{high} 范围内的数字、*、列表、范围或步长"
+            if not match:
+                raise ValueError(error)
+            first, last, step = match.groups()
+            start = int(first) if first else low
+            end = int(last) if last else start if first else high
+            if not low <= start <= end <= high or (first and not last and step):
+                raise ValueError(error)
+            stride = int(step or 1)
+            if stride < 1:
+                raise ValueError(error)
+            numbers.update(range(start, end + 1, stride))
+        if index == 4:
+            # Linux 从周日开始，APScheduler 从周一开始。
+            numbers = {(day - 1) % 7 for day in numbers}
+        values.append("*" if field == "*" else ",".join(map(str, sorted(numbers))))
+    minute, hour, day, month, weekday = values
+    common = dict(minute=minute, hour=hour, month=month, timezone=timezone)
+    # 日和星期均指定具体范围时，Linux 在任一字段匹配时执行。
+    if not fields[2].startswith("*") and not fields[4].startswith("*"):
+        return OrTrigger([CronTrigger(day=day, **common), CronTrigger(day_of_week=weekday, **common)])
+    return CronTrigger(day=day, day_of_week=weekday, **common)
 
 
 def _cleanup_options(config, default_retention=30, legacy_retention_key=None, default_max_records=200):
@@ -86,22 +126,23 @@ class Scheduler:
                 log.info("下载文件转移服务启动")
 
             # RSS订阅定时检索
-            search_rss_interval = self._pt.get('search_rss_interval')
-            if search_rss_interval:
-                if isinstance(search_rss_interval, str) and search_rss_interval.isdigit():
-                    search_rss_interval = int(search_rss_interval)
+            schedule = self._pt.get('search_rss_interval')
+            if schedule:
+                zone = self.SCHEDULER.timezone
+                try:
+                    if isinstance(schedule, str) and len(schedule.split()) > 1:
+                        trigger = subscription_cron(schedule, zone)
+                    else:
+                        hours = round(float(schedule))
+                        trigger = IntervalTrigger(hours=max(6, hours), timezone=zone) if hours else None
+                except (ValueError, TypeError, OverflowError) as error:
+                    log.error("订阅定时搜索周期配置错误：%s" % error)
                 else:
-                    try:
-                        search_rss_interval = round(float(search_rss_interval))
-                    except Exception as e:
-                        log.error("订阅定时搜索周期 配置格式错误：%s" % str(e))
-                        search_rss_interval = 0
-                if search_rss_interval:
-                    if search_rss_interval < 6:
-                        search_rss_interval = 6
-                    self.SCHEDULER.add_interval_job('app.subscribe:Subscribe.subscribe_search_all',
-                                                    id='subscribe_search_all', hours=search_rss_interval)
-                    log.info("订阅定时搜索服务启动")
+                    if trigger:
+                        self.SCHEDULER.add_persistent_job('app.subscribe:Subscribe.subscribe_search_all',
+                                                          trigger, id='subscribe_search_all',
+                                                          reschedule_on_change=True)
+                        log.info("订阅定时搜索服务启动")
 
         # 豆瓣电影同步
         if self._douban:

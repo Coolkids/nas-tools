@@ -41,7 +41,7 @@ from app.mediaserver import MediaServer
 from app.message import Message, MessageCenter
 from app.network import NetworkTest
 from app.rsschecker import RssChecker
-from app.scheduler import Scheduler, restart_scheduler
+from app.scheduler import Scheduler, restart_scheduler, subscription_cron
 from app.subscribe import Subscribe
 from app.sync import Sync
 from app.torrentremover import TorrentRemover
@@ -1163,7 +1163,6 @@ class WebAction:
         numeric_fields = {
             "cache.port": int, "cache.db": int,
             "cache.connect_timeout": float, "cache.retry_interval": float,
-            "pt.search_rss_interval": int,
             "recognition.records.cleanup.retention_days": int,
             "recognition.cache.parse.ttl_seconds": int,
         }
@@ -1193,7 +1192,18 @@ class WebAction:
                 value = StringUtils.to_bool(value, False)
             elif key in boolean_fields:
                 value = StringUtils.to_bool(value, False)
-            if key in ("pt.search_rss_interval", "media.mediasync_interval") and (
+            if key == "pt.search_rss_interval":
+                value = "" if value is None else " ".join(str(value).split())
+                if value.isdecimal() and len(value) <= 10:
+                    value = int(value)
+                    if value and not 6 <= value <= 8760:
+                        return {"code": 1, "msg": "订阅搜索周期必须为 0 或介于 6 小时和 365 天之间"}
+                elif value:
+                    try:
+                        subscription_cron(value)
+                    except ValueError as error:
+                        return {"code": 1, "msg": str(error)}
+            elif key == "media.mediasync_interval" and (
                     value is None or isinstance(value, str) and not value.strip()):
                 value = ""
             elif key in numeric_fields:
@@ -1223,10 +1233,6 @@ class WebAction:
             cfg = self.set_config_value(cfg, "recognition.records.cleanup.retention_value", legacy_days)
             cfg = self.set_config_value(cfg, "recognition.records.cleanup.retention_unit", "day")
 
-        if "pt.search_rss_interval" in data:
-            value = int(cfg.get("pt", {}).get("search_rss_interval") or 0)
-            if value and not 6 <= value <= 8760:
-                return {"code": 1, "msg": "订阅搜索周期必须为 0 或介于 6 小时和 365 天之间"}
         for cleanup_path in cleanup_paths:
             legacy_key = f"{cleanup_path}.retention_days" if cleanup_path == recognition_cleanup_path else None
             keys = [f"{cleanup_path}.interval_hours", f"{cleanup_path}.retention_value",
