@@ -106,7 +106,7 @@ def record_usage(usage, actor_id="0", call_id=None, *, attempts=(), prices=None,
             rows.append((started or utc_now(), part))
         if rows:
             usage.update(totals([part for _, part in rows]))
-        with RecognitionRepository().transaction(lock=False) as (session, _):
+        with RecognitionRepository().transaction(lock=False, write=True) as (session, _):
             for index, (timestamp, part) in enumerate(rows or [(utc_now(), usage)]):
                 session.add(RECOGNITIONUSAGE(CALL_ID=f"{call_id}:{index}" if index else call_id,
                     ACTOR_ID=str(actor_id), RECORDED_AT=timestamp, USAGE_DATA=encode({**part, "source": source})))

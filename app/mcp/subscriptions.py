@@ -198,7 +198,7 @@ def preview(owner, candidate, seasons, spec, per_season, profile_id, site_mode, 
             row["status"] = "ready"
         except Review as error:
             row.update(status="review", reason=str(error), **error.details)
-    with transaction() as session:
+    with transaction(read_only=True) as session:
         signature, profile_name = _settings(session, profile_id)
         for row in rows:
             existing = _existing(session, item, row["season"])
@@ -233,7 +233,7 @@ def add(owner, preview_id, request_id, confirmed_sites, origin, credential):
     if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,96}", request_id) or not re.fullmatch(r"[\w-]{32}", preview_id):
         raise Review("预览编号或请求号格式无效")
     key = hashlib.sha256(f"{owner}:{request_id}".encode()).hexdigest()
-    with transaction() as session:
+    with transaction(read_only=True) as session:
         saved = _replay(session, key, preview_id)
         if saved:
             return saved

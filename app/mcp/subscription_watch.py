@@ -184,7 +184,7 @@ def _classify(row, watch, missing, now, days, evidence):
 def report(days=30, kind=None, season=None, cursor=0, limit=50, group=None):
     now = int(time.time())
     rows, counts = [], {}
-    with DATABASE.transaction() as session:
+    with DATABASE.read_transaction() as session:
         missing = dict(session.query(RSSTVEPISODES.RSSID, RSSTVEPISODES.EPISODES).all())
         for key, model in MODELS.items():
             if kind and kind != key:

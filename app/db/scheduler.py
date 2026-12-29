@@ -2,7 +2,7 @@
 
 from functools import wraps
 from importlib import import_module
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import pickle
 
@@ -20,9 +20,10 @@ from app.utils.storage_jobs import STORAGE_JOBS
 
 
 @contextmanager
-def _jobstore_access():
+def _jobstore_access(*, write=True):
     # JobStore 使用 Core SQL，也需遵守数据库备份、迁移和恢复的维护锁。
-    with STORAGE_JOBS.maintenance_lock(exclusive=False, timeout=2):
+    slot = DATABASE.write_slot() if write else nullcontext()
+    with slot, DATABASE.shared_maintenance_lock(timeout=2):
         if STORAGE_JOBS.maintenance_gate("database"):
             raise RuntimeError("数据库正在维护，暂不读写定时任务")
         yield
@@ -31,7 +32,7 @@ def _jobstore_access():
 def get_persistent_job_schedules():
     """只读持久化执行时间，不反序列化任务正文或初始化业务调度器。"""
     schedules = []
-    with _jobstore_access(), DATABASE.engine.connect() as connection:
+    with _jobstore_access(write=False), DATABASE.engine.connect() as connection:
         for namespace, table in SCHEDULER_JOB_TABLES.items():
             for job_id, timestamp in connection.execute(
                     select(table.c.id, table.c.next_run_time).order_by(table.c.id)):
@@ -150,6 +151,14 @@ class PersistentBackgroundScheduler(BackgroundScheduler):
                                    args=arguments, **options)
             self._configured_ids.add(id)
             return job
+
+    def remove_job(self, job_id, jobstore=None):
+        # Hot refresh can remove a job directly, outside reconcile_jobs.
+        # Acquire the writer slot before APScheduler takes _jobstores_lock.
+        if DATABASE.backend.name == "sqlite":
+            with _jobstore_access():
+                return super().remove_job(job_id, jobstore)
+        return super().remove_job(job_id, jobstore)
 
     def reconcile_jobs(self):
         """仅移除当前配置已删除或停用的任务，停止服务不会清空 JobStore。"""

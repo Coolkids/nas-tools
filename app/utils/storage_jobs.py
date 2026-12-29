@@ -20,6 +20,37 @@ try:
 except ImportError:  # pragma: no cover - POSIX
     msvcrt = None
 
+if msvcrt is not None:  # pragma: no cover - Windows
+    import ctypes
+    from ctypes import wintypes
+
+    class _Overlapped(ctypes.Structure):
+        _fields_ = [("Internal", ctypes.c_size_t), ("InternalHigh", ctypes.c_size_t),
+                    ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD),
+                    ("hEvent", wintypes.HANDLE)]
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.LockFileEx.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+                                     wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_Overlapped)]
+    _kernel32.LockFileEx.restype = wintypes.BOOL
+    _kernel32.UnlockFileEx.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+                                       wintypes.DWORD, ctypes.POINTER(_Overlapped)]
+    _kernel32.UnlockFileEx.restype = wintypes.BOOL
+    _LOCKFILE_FAIL_IMMEDIATELY = 1
+    _ERROR_LOCK_VIOLATION = 33
+
+    def _windows_shared_byte(stream, *, release=False):
+        # 与旧版独占锁覆盖同一字节。Windows 允许锁定文件末尾之后的区域。
+        handle = msvcrt.get_osfhandle(stream.fileno())
+        offset = _Overlapped()
+        if release:
+            ok = _kernel32.UnlockFileEx(handle, 0, 1, 0, ctypes.byref(offset))
+        else:
+            ok = _kernel32.LockFileEx(handle, _LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0,
+                                      ctypes.byref(offset))
+        if not ok:
+            raise ctypes.WinError(ctypes.get_last_error())
+
 
 ACTIVE_STATES = {"CHECKING", "READY", "QUIESCING", "SNAPSHOTTING", "MIGRATING",
                  "VALIDATING", "VALIDATED", "SAVING_CONFIG", "RESTART_PENDING",
@@ -85,56 +116,76 @@ class StorageJobStore:
         return os.path.dirname(self._database_path())
 
     @contextmanager
-    def maintenance_lock(self, exclusive=False, timeout=30):
-        """跨进程读写维护锁；独占任务可在本线程内调用缓存接口。"""
-        depth = getattr(self._thread_state, "depth", 0)
-        if depth:
-            if exclusive and not getattr(self._thread_state, "exclusive", False):
-                raise RuntimeError("不能在共享维护锁中升级为独占锁")
-            self._thread_state.depth = depth + 1
-            try:
-                yield
-            finally:
-                self._thread_state.depth -= 1
-            return
+    def maintenance_lock(self, exclusive=False, timeout=30, *, windows_shared=False):
+        """跨进程维护锁。Windows 仅在显式请求时允许多个非独占访问者共享。"""
+        # 同线程的 SQLite 会话可能交错结束。文件锁应由最后一个使用者
+        # 释放，不能假定首次进入者一定最后退出。
+        state = self._thread_state
+        depth = getattr(state, "depth", 0)
+        if not depth:
+            lock = self._maintenance_file_lock(exclusive, timeout, windows_shared)
+            lock.__enter__()
+            state.lock = lock
+            state.exclusive = bool(exclusive)
+        elif exclusive and not state.exclusive:
+            raise RuntimeError("不能在共享维护锁中升级为独占锁")
+        state.depth = depth + 1
+        try:
+            yield
+        finally:
+            state.depth -= 1
+            if not state.depth:
+                state.exclusive = False
+                lock = state.lock
+                del state.lock
+                lock.__exit__(None, None, None)
 
+    @contextmanager
+    def _maintenance_file_lock(self, exclusive, timeout, windows_shared):
         directory = self._maintenance_directory()
-        os.makedirs(directory, exist_ok=True)
         lock_path = os.path.join(directory, "storage-maintenance.lock")
-        stream = open(lock_path, "a+b")
+        if windows_shared and not exclusive:
+            # 热路径只加字节锁，无需缓冲、追加定位或重复创建目录。
+            try:
+                stream = open(lock_path, "r+b", buffering=0)
+            except FileNotFoundError:
+                os.makedirs(directory, exist_ok=True)
+                stream = open(lock_path, "a+b", buffering=0)
+        else:
+            os.makedirs(directory, exist_ok=True)
+            stream = open(lock_path, "a+b")
         deadline = time.monotonic() + timeout
         exclusive_started_at = None
+        shared_byte = fcntl is None and msvcrt is not None and windows_shared and not exclusive
         try:
             while True:
                 try:
                     if fcntl is not None:
                         mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
                         fcntl.flock(stream.fileno(), mode | fcntl.LOCK_NB)
+                    elif shared_byte:
+                        _windows_shared_byte(stream)
                     elif msvcrt is not None:  # pragma: no cover - Windows
-                        stream.seek(0)
-                        if not stream.read(1):
-                            stream.write(b"0")
-                            stream.flush()
                         stream.seek(0)
                         msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
                     else:  # pragma: no cover - unsupported platform
                         raise OSError("平台不支持跨进程文件锁")
                     break
-                except (BlockingIOError, OSError):
+                except (BlockingIOError, OSError) as error:
+                    if shared_byte and getattr(error, "winerror", None) != _ERROR_LOCK_VIOLATION:
+                        raise
                     if time.monotonic() >= deadline:
                         raise TimeoutError("等待存储维护锁超时")
                     time.sleep(0.05)
-            self._thread_state.depth = 1
-            self._thread_state.exclusive = bool(exclusive)
             if exclusive:
                 exclusive_started_at = time.perf_counter()
             try:
                 yield
             finally:
-                self._thread_state.depth = 0
-                self._thread_state.exclusive = False
                 if fcntl is not None:
                     fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+                elif shared_byte:
+                    _windows_shared_byte(stream, release=True)
                 else:  # pragma: no cover - Windows
                     stream.seek(0)
                     msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)

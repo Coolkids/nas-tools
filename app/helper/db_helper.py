@@ -1,4 +1,5 @@
 import calendar
+from contextlib import nullcontext
 import datetime
 import os
 import os.path
@@ -84,32 +85,38 @@ class DbHelper:
                  "DOWNLOAD_HISTORY": "最近下载"}.get(model.__tablename__, model.__tablename__)
         log.info("【历史清理】开始清理%s，保留 %s %s，最多保留 %s 条，清理 %s 之前的记录" % (
             label, retention_value, "天" if retention_unit == "day" else "个月", max_records, older_than))
+        sqlite = self._db.database_manager.backend.name == "sqlite"
+        batch = self._db.transaction if sqlite else nullcontext
         deleted_count = 0
         last_id = 0
         while True:
-            record_ids = [row[0] for row in self._db.query(model.ID).filter(
-                date_column < older_than, model.ID > last_id
-            ).order_by(model.ID.asc()).limit(batch_size).all()]
-            if not record_ids:
-                break
-            last_id = record_ids[-1]
-            batch_deleted = self._db.query(model).filter(
-                model.ID.in_(record_ids)).delete(synchronize_session=False)
-            self._db.commit()
+            with batch():
+                record_ids = [row[0] for row in self._db.query(model.ID).filter(
+                    date_column < older_than, model.ID > last_id
+                ).order_by(model.ID.asc()).limit(batch_size).all()]
+                if not record_ids:
+                    break
+                last_id = record_ids[-1]
+                batch_deleted = self._db.query(model).filter(
+                    model.ID.in_(record_ids)).delete(synchronize_session=False)
+                if not sqlite:
+                    self._db.commit()
             deleted_count += batch_deleted
             log.info("【历史清理】%s本批次删除 %s 条，累计删除 %s 条过期记录" % (
                 label, batch_deleted, deleted_count))
         overflow_count = 0
         while True:
-            # NULL 日期排在最后，日期相同时用主键稳定排序。
-            record_ids = [row[0] for row in self._db.query(model.ID).order_by(
-                case((date_column.is_(None), 1), else_=0), date_column.desc(), model.ID.desc()
-            ).offset(max_records).limit(batch_size).all()]
-            if not record_ids:
-                break
-            batch_deleted = self._db.query(model).filter(
-                model.ID.in_(record_ids)).delete(synchronize_session=False)
-            self._db.commit()
+            with batch():
+                # NULL 日期排在最后，日期相同时用主键稳定排序。
+                record_ids = [row[0] for row in self._db.query(model.ID).order_by(
+                    case((date_column.is_(None), 1), else_=0), date_column.desc(), model.ID.desc()
+                ).offset(max_records).limit(batch_size).all()]
+                if not record_ids:
+                    break
+                batch_deleted = self._db.query(model).filter(
+                    model.ID.in_(record_ids)).delete(synchronize_session=False)
+                if not sqlite:
+                    self._db.commit()
             overflow_count += batch_deleted
             log.info("【历史清理】%s本批次删除 %s 条超出上限记录，累计删除 %s 条超出上限记录" % (
                 label, batch_deleted, overflow_count))
@@ -327,7 +334,7 @@ class DbHelper:
     def get_recognition_record(self, request_id, actor="0"):
         return self._recognition_history().detail(str(request_id), actor)
 
-    @DbPersist(_db)
+    @DbPersist(_db, sqlite_batches=True)
     def delete_expired_transfer_history(self, retention_value, retention_unit="day",
                                         now=None, batch_size=500, max_records=200):
         """清理过期或超出条数上限的文件转移历史。"""
@@ -335,7 +342,7 @@ class DbHelper:
             TRANSFERHISTORY, TRANSFERHISTORY.DATE, retention_value,
             retention_unit, now=now, batch_size=batch_size, max_records=max_records)
 
-    @DbPersist(_db)
+    @DbPersist(_db, sqlite_batches=True)
     def delete_expired_subscription_history(self, retention_value, retention_unit="day",
                                             now=None, batch_size=500, max_records=100):
         """清理过期或超出条数上限的订阅历史。"""
@@ -343,7 +350,7 @@ class DbHelper:
             RSSHISTORY, RSSHISTORY.FINISH_TIME, retention_value,
             retention_unit, now=now, batch_size=batch_size, max_records=max_records)
 
-    @DbPersist(_db)
+    @DbPersist(_db, sqlite_batches=True)
     def delete_expired_download_history(self, retention_value, retention_unit="day",
                                         now=None, batch_size=500, max_records=100):
         """清理过期或超出条数上限的最近下载记录。"""

@@ -35,9 +35,10 @@ TOOL_SCOPES = {
 
 
 @contextmanager
-def transaction():
+def transaction(*, read_only=False):
     try:
-        with DATABASE.transaction() as session:
+        context = DATABASE.read_transaction if read_only else DATABASE.transaction
+        with context() as session:
             yield session
     finally:
         close_db()
@@ -90,7 +91,7 @@ def issue(session, name, scopes, expires):
 
 
 def authorize(origin, credential):
-    with transaction() as session:
+    with transaction(read_only=True) as session:
         return authorize_in_session(session, origin, credential)
 
 

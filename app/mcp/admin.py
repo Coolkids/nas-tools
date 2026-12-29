@@ -41,7 +41,7 @@ def manage():
     origin = f"{scheme}://{request.host.lower()}"
     if request.method == "GET":
         csrf = session.setdefault("mcp_csrf", secrets.token_hex(24))
-        with transaction() as db:
+        with transaction(read_only=True) as db:
             service = db.get(McpService, 1)
             tokens = db.query(McpToken).order_by(McpToken.created.desc()).all()
             logs = db.query(McpAudit).order_by(McpAudit.id.desc()).limit(50)

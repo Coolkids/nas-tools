@@ -1,4 +1,5 @@
 import re
+from types import SimpleNamespace
 
 from app.conf import ModuleConf
 from app.helper import DbHelper
@@ -22,8 +23,18 @@ class Filter:
     def init_config(self):
         self.dbhelper = DbHelper()
         self.rg_matcher = ReleaseGroupsMatcher()
-        self._groups = self.dbhelper.get_config_filter_group()
-        self._rules = self.dbhelper.get_config_filter_rule()
+        # 过滤器跨线程复用，不能持有在下一笔写事务开始时会过期的 ORM 对象。
+        self._groups = [
+            SimpleNamespace(ID=group.ID, GROUP_NAME=group.GROUP_NAME,
+                            IS_DEFAULT=group.IS_DEFAULT, NOTE=group.NOTE)
+            for group in self.dbhelper.get_config_filter_group()
+        ]
+        self._rules = [
+            SimpleNamespace(ID=rule.ID, GROUP_ID=rule.GROUP_ID, ROLE_NAME=rule.ROLE_NAME,
+                            PRIORITY=rule.PRIORITY, INCLUDE=rule.INCLUDE,
+                            EXCLUDE=rule.EXCLUDE, SIZE_LIMIT=rule.SIZE_LIMIT)
+            for rule in self.dbhelper.get_config_filter_rule()
+        ]
         self._rule_index = {}
         for rule in self._rules:
             def compile_patterns(value):

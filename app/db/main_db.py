@@ -1,4 +1,5 @@
 import logging
+from contextlib import nullcontext
 import os
 import threading
 import time
@@ -74,7 +75,7 @@ class MainDb:
     @staticmethod
     def wal_checkpoint():
         from app.utils.storage_jobs import STORAGE_JOBS
-        with STORAGE_JOBS.maintenance_lock(exclusive=False):
+        with DATABASE.shared_maintenance_lock():
             if STORAGE_JOBS.maintenance_gate("database"):
                 return
             result = DATABASE.checkpoint("PASSIVE")
@@ -188,7 +189,8 @@ class DbPersist(object):
     数据库持久化装饰器，写操作失败时自动重试（解决 SQLite 锁冲突）
     """
 
-    def __init__(self, db, retries=3, retry_safe=False):
+    def __init__(self, db, retries=3, retry_safe=False, sqlite_batches=False):
+        self.sqlite_batches = sqlite_batches
         self.db = db
         self.retries = retries
         self.retry_safe = retry_safe
@@ -199,7 +201,9 @@ class DbPersist(object):
             nested = bool(session.info.get(TRANSACTION_DEPTH_KEY, 0))
             for attempt in range(self.retries):
                 try:
-                    with DATABASE.transaction():
+                    # Each cleanup batch owns its transaction and rejoins the FIFO.
+                    batches = self.sqlite_batches and DATABASE.backend.name == "sqlite"
+                    with nullcontext() if batches else DATABASE.transaction():
                         ret = f(*args, **kwargs)
                     return True if ret is None else ret
                 except Exception as e:

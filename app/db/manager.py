@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session, scoped_session, sessionmaker
 from app.db.backends import create_backend
 from app.db.contracts import DatabaseStatus
 from app.db.models import validate_string_lengths
+from app.db.write_queue import SQLiteWriteQueue
 from app.utils.storage_jobs import STORAGE_JOBS
 
 
@@ -22,6 +23,7 @@ TRANSACTION_DEPTH_KEY = "_nas_tools_database_transaction_depth"
 class DatabaseManager:
     def __init__(self):
         self._lock = RLock()
+        self._writes = SQLiteWriteQueue()
         self._engine = None
         self._backend = None
         self._settings = None
@@ -60,8 +62,12 @@ class DatabaseManager:
             return {"type": "sqlite"}
         if not isinstance(value, dict):
             raise ValueError("database 配置必须是对象")
+        kind = str(value.get("type") or "sqlite").strip().lower()
+        # Avoid copying YAML metadata on every session access. Do not cache
+        # the mutable config object: changes must still trigger a restart.
+        if kind == "sqlite" and (not value or (len(value) == 1 and "type" in value)):
+            return {"type": "sqlite"}
         settings = copy.deepcopy(value)
-        kind = str(settings.get("type") or "sqlite").strip().lower()
         settings["type"] = kind
         if kind != "sqlite":
             settings["port"] = int(settings.get("port") or (
@@ -91,6 +97,8 @@ class DatabaseManager:
     def _ensure(self):
         with self._lock:
             settings = self._read_settings()
+            if self._engine is not None and settings["type"] == "sqlite" and settings == self._settings:
+                return
             self._validate(settings)
             if self._engine is not None:
                 if settings != self._settings:
@@ -158,30 +166,66 @@ class DatabaseManager:
             self._engine = self._backend = self._settings = self._session = None
             self._session_class = None
 
+    def shared_maintenance_lock(self, timeout=30):
+        # A recognition lease can precede engine creation. Do not open a
+        # connection outside the maintenance lock to discover the backend.
+        shared = os.name == "nt" and (self._settings or self._read_settings())["type"] == "sqlite"
+        return STORAGE_JOBS.maintenance_lock(exclusive=False, timeout=timeout, windows_shared=shared)
+
     @staticmethod
-    def _guard_database_session(session):
+    def _check_database_gates():
         from app.media.recognition.admission import upgrade_gate
         if upgrade_gate() and not STORAGE_JOBS.owns_exclusive_lock():
             raise RuntimeError("识别结构升级未完成，暂时拒绝业务读写")
         if STORAGE_JOBS.maintenance_gate("database") and not STORAGE_JOBS.owns_exclusive_lock():
             raise RuntimeError("数据库正在维护，暂时拒绝业务读写")
+
+    def _guard_database_session(self, session):
+        sqlite = self._backend.name == "sqlite"
+        if not sqlite:
+            self._check_database_gates()
         if STORAGE_JOBS.owns_exclusive_lock() or session.info.get("_storage_lock"):
             return
-        lock = STORAGE_JOBS.maintenance_lock(exclusive=False)
+
         started = time.perf_counter()
-        lock.__enter__()
-        DATABASE._record_metric("maintenance_lock_wait_seconds",
-                                time.perf_counter() - started)
-        if STORAGE_JOBS.maintenance_gate("database") or upgrade_gate():
+        if sqlite:
+            # Both gates are changed under the exclusive lock. Check once per
+            # shared lease, and still fail fast if maintenance is in progress.
+            lock = self.shared_maintenance_lock(timeout=0)
+            try:
+                lock.__enter__()
+            except TimeoutError:
+                self._check_database_gates()
+                lock = self.shared_maintenance_lock()
+                lock.__enter__()
+        else:
+            lock = self.shared_maintenance_lock()
+            lock.__enter__()
+        try:
+            self._record_metric("maintenance_lock_wait_seconds", time.perf_counter() - started)
+            if sqlite:
+                self._check_database_gates()
+            else:
+                from app.media.recognition.admission import upgrade_gate
+                if STORAGE_JOBS.maintenance_gate("database") or upgrade_gate():
+                    raise RuntimeError("数据库正在维护，暂时拒绝业务读写")
+            session.info["_storage_lock"] = lock
+        except BaseException:
             lock.__exit__(None, None, None)
-            raise RuntimeError("数据库正在维护，暂时拒绝业务读写")
-        session.info["_storage_lock"] = lock
+            raise
 
     def _before_orm_execute(self, state):
         self._guard_database_session(state.session)
+        if self._backend.name == "sqlite":
+            if state.is_select:
+                state.session.info.setdefault("_sqlite_read_only", True)
+            else:
+                state.session.info["_sqlite_read_only"] = False
 
     def _before_flush(self, session, flush_context, instances):
         self._guard_database_session(session)
+        if self._backend.name == "sqlite":
+            session.info["_sqlite_read_only"] = False
         for instance in session.new.union(session.dirty):
             validate_string_lengths(type(instance), (instance,))
 
@@ -189,6 +233,7 @@ class DatabaseManager:
     def _after_transaction_end(session, transaction):
         if transaction.parent is not None:
             return
+        session.info.pop("_sqlite_read_only", None)
         lock = session.info.pop("_storage_lock", None)
         if lock:
             lock.__exit__(None, None, None)
@@ -280,6 +325,7 @@ class DatabaseManager:
             result["pool_checked_out"] = (
                 self._engine.pool.checkedout() if self._engine is not None else 0)
         if self._engine is not None and self._settings.get("type") == "sqlite":
+            result.update(self._writes.metrics())
             path = self._engine.url.database
             try:
                 result["sqlite_wal_bytes"] = (os.path.getsize(path + "-wal")
@@ -331,20 +377,59 @@ class DatabaseManager:
         from app.db.backends import create_backend
         return create_backend(engine.dialect.name).release(engine)
 
+    @contextmanager
+    def write_slot(self):
+        """Queue before opening the write snapshot, including reads used for decisions."""
+        if self.backend.name != "sqlite" or STORAGE_JOBS.owns_exclusive_lock():
+            yield
+            return
+        if self._session.registry.has():
+            session = self._session()
+            if session.info.get(TRANSACTION_DEPTH_KEY):
+                yield
+                return
+            # Release clean read snapshots before waiting. Keep instances
+            # attached so changes made inside the write transaction persist.
+            tx = session.get_transaction()
+            clean_read = (tx is not None and tx.origin.name == "AUTOBEGIN"
+                          and session.info.get("_sqlite_read_only")
+                          and not session.in_nested_transaction()
+                          and not (session.new or session.dirty or session.deleted))
+            if clean_read:
+                session.rollback()
+            elif tx is None and session.identity_map:
+                # expire_on_commit=False otherwise reuses stale values across jobs.
+                session.expire_all()
+        with self._writes.enter():
+            yield
+
+    @contextmanager
+    def read_transaction(self):
+        """Run a pure read without entering the SQLite writer queue."""
+        if self.backend.name == "sqlite":
+            # Isolate read-only queries from pending changes in the scoped session.
+            with self._session.session_factory() as reader:
+                yield reader
+        else:
+            with self.transaction() as session:
+                yield session
+
+    @contextmanager
     def transaction(self):
         """Own one commit for the outermost unit of work on this scoped session."""
-        @contextmanager
-        def unit_of_work():
+        with self.write_slot():
             session = self.session
             depth = int(session.info.get(TRANSACTION_DEPTH_KEY, 0))
             session.info[TRANSACTION_DEPTH_KEY] = depth + 1
             started = time.perf_counter()
+            # Cancellation must not strand a SQLite lock after advancing the FIFO.
+            rollback_on = BaseException if self._backend.name == "sqlite" else Exception
             try:
                 yield session
                 if depth == 0:
                     session.commit()
                     self._commit_count += 1
-            except Exception:
+            except rollback_on:
                 session.rollback()
                 if depth == 0:
                     self._record_metric("rollback_count")
@@ -361,7 +446,6 @@ class DatabaseManager:
                     session.info[TRANSACTION_DEPTH_KEY] = depth
                 else:
                     session.info.pop(TRANSACTION_DEPTH_KEY, None)
-        return unit_of_work()
 
     @property
     def commit_count(self):

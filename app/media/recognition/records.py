@@ -75,6 +75,7 @@ def resume_recognition():
 @contextmanager
 def v3_recognition_lease(budget):
     """维护准入使用请求预算，也支持无限期等待。"""
+    from app.db.manager import DATABASE
     from app.utils.storage_jobs import STORAGE_JOBS
     from app.media.recognition.admission import gate
     global _active_recognitions
@@ -85,7 +86,7 @@ def v3_recognition_lease(budget):
             if _recognition_paused or gate():
                 _recognition_condition.wait(.05)
                 continue
-        candidate = STORAGE_JOBS.maintenance_lock(exclusive=False, timeout=.1)
+        candidate = DATABASE.shared_maintenance_lock(timeout=.1)
         try:
             candidate.__enter__()
         except TimeoutError:
@@ -126,6 +127,7 @@ def _recognition_generation():
 
 def _acquire_recognition_lease(timeout=120):
     """整个请求期间持有共享的跨进程维护租约。"""
+    from app.db.manager import DATABASE
     from app.utils.storage_jobs import STORAGE_JOBS
     from app.media.recognition.admission import gate
 
@@ -137,7 +139,7 @@ def _acquire_recognition_lease(timeout=120):
                 if remaining <= 0:
                     raise TimeoutError("数据库维护期间等待识别请求恢复超时")
                 _recognition_condition.wait(min(remaining, 1.0))
-        lock = STORAGE_JOBS.maintenance_lock(exclusive=False, timeout=1)
+        lock = DATABASE.shared_maintenance_lock(timeout=1)
         try:
             lock.__enter__()
         except TimeoutError:

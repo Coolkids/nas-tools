@@ -299,7 +299,7 @@ class LegacyHistory:
         """开始 HTTP 流式传输前先生成一致的读取快照。"""
         from app.utils.storage_jobs import STORAGE_JOBS
         with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as output:
-            with STORAGE_JOBS.maintenance_lock(exclusive=False):
+            with self.repository.manager.shared_maintenance_lock():
                 if STORAGE_JOBS.maintenance_gate("database"):
                     raise RuntimeError("database maintenance in progress")
                 engine = self.repository.manager.engine

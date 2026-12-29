@@ -1,6 +1,6 @@
 """为 V3 历史记录和运维控制提供简短、可移植的事务。"""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 import json
@@ -74,8 +74,9 @@ class RecognitionRepository:
         self.manager = DATABASE if manager is None else manager
 
     @contextmanager
-    def transaction(self, lock=True):
-        with STORAGE_JOBS.maintenance_lock(exclusive=False):
+    def transaction(self, lock=True, *, write=False):
+        slot = self.manager.write_slot() if lock or write else nullcontext()
+        with slot, self.manager.shared_maintenance_lock():
             from app.media.recognition.admission import upgrade_gate
             if upgrade_gate() and not STORAGE_JOBS.owns_exclusive_lock():
                 raise RuntimeError("recognition schema upgrade in progress")

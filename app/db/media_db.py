@@ -2,7 +2,7 @@ import os
 import shutil
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from sqlalchemy import and_, func, text, or_
 from sqlalchemy.exc import IntegrityError
 
@@ -34,7 +34,7 @@ class MediaDb:
 
     @staticmethod
     def wal_checkpoint():
-        with STORAGE_JOBS.maintenance_lock(exclusive=False):
+        with DATABASE.shared_maintenance_lock():
             if STORAGE_JOBS.maintenance_gate("database"):
                 return
             return DATABASE.checkpoint("PASSIVE")
@@ -76,22 +76,20 @@ class MediaDb:
         """在维护闸门开放时持有共享锁，维护期间停在批次边界等待恢复。"""
         waiting_since = time.perf_counter()
         while True:
-            retry = False
-            try:
-                with STORAGE_JOBS.maintenance_lock(exclusive=False, timeout=5):
-                    if STORAGE_JOBS.maintenance_gate("database"):
-                        retry = True
-                    else:
+            with DATABASE.write_slot(), ExitStack() as stack:
+                try:
+                    stack.enter_context(DATABASE.shared_maintenance_lock(timeout=5))
+                except TimeoutError:
+                    pass
+                else:
+                    if not STORAGE_JOBS.maintenance_gate("database"):
                         if metrics is not None:
                             metrics["maintenance_lock_wait_seconds"] = (
                                 metrics.get("maintenance_lock_wait_seconds", 0.0)
                                 + time.perf_counter() - waiting_since)
                         yield
                         return
-            except TimeoutError:
-                retry = True
-            if retry:
-                time.sleep(0.5)
+            time.sleep(0.5)
 
     @contextmanager
     def transaction(self, metrics=None):
@@ -123,9 +121,9 @@ class MediaDb:
         server_type = str(server_type).strip()
         if not server_type:
             return None
-        now = time.time()
         try:
             with self.transaction() as session:
+                now = time.time()
                 job = session.query(MEDIASYNCSYNCJOB).filter(
                     MEDIASYNCSYNCJOB.SERVER == server_type).with_for_update().first()
                 if job and float(job.LEASE_UNTIL) > now:
@@ -172,9 +170,9 @@ class MediaDb:
         """仅有效且未过期的持有者可以续租。"""
         if not isinstance(lease, dict):
             return False
-        now = time.time()
         renewed_until = None
         with self.transaction() as session:
+            now = time.time()
             job = session.query(MEDIASYNCSYNCJOB).filter(
                 MEDIASYNCSYNCJOB.SERVER == lease.get("server")).with_for_update().first()
             if (not job or job.JOB_ID != lease.get("job_id")
@@ -295,9 +293,9 @@ class MediaDb:
     def publish_sync_generation(self, lease, movie_count, series_count):
         """校验写入结果后，在一个短事务中同时切换可见代次和统计。"""
         expected_counts = {"movie": int(movie_count), "series": int(series_count)}
-        now = time.time()
-        update_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
         with self.transaction() as session:
+            now = time.time()
+            update_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
             if not self.sync_lease_is_current(lease, session=session):
                 raise RuntimeError("媒体同步租约已过期或已被接管，拒绝发布")
             active_generation, statistic = self._active_generation(
@@ -346,9 +344,9 @@ class MediaDb:
         """分批删除非活动代次；每批重验租约并绝不删除当前活动代次。"""
         removed = 0
         while True:
-            now = time.time()
-            next_lease_until = now + float(lease.get("lease_seconds") or 60)
             with self.transaction() as session:
+                now = time.time()
+                next_lease_until = now + float(lease.get("lease_seconds") or 60)
                 if not self.sync_lease_is_current(lease, session=session):
                     raise RuntimeError("媒体同步租约已失效，停止代次清理")
                 active_generation, _ = self._active_generation(
@@ -475,8 +473,13 @@ class MediaDb:
                 "PATH": iteminfo.get("path")
             })
         try:
-            self.session.rollback()
-            with self.session.begin():
+            if DATABASE.backend.name == "sqlite":
+                # Never roll back the caller's outer transaction or publish early.
+                transaction = self.transaction()
+            else:
+                self.session.rollback()
+                transaction = self.session.begin()
+            with transaction:
                 self._assert_server_not_syncing(self.session, server_type)
                 generation, _ = self._active_generation(self.session, server_type, lock=True)
                 generation = generation or MEDIA_SYNC_LEGACY_GENERATION
