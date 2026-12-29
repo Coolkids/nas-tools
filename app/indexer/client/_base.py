@@ -364,11 +364,7 @@ class _IIndexClient(metaclass=ABCMeta):
                         if not media_info:
                             log.warn(f"【{self.index_type}】{torrent_name} 识别媒体信息出错！")
                             index_error += 1
-                            record_deferred_parse_result(
-                                meta_info, torrent_name, "indexer", "indexer_resolution_failed",
-                                "indexer_media_info_unavailable",
-                                {"indexer": self.index_type}, business_status="error",
-                                overall_status="failed")
+                            # 完整识别已记录原始失败原因，避免再次排队并重复写入。
                             continue
                         elif not media_info.tmdb_info:
                             log.info(

@@ -20,7 +20,7 @@ from app.media.recognition.preprocessor import PREPROCESSOR_VERSION, snapshot_ru
 from app.media.recognition.overrides import normalize_numeric_override
 from app.media.recognition.release_year import explicit_release_year, release_year, release_years, episode_years
 from app.media.recognition.repository import RecognitionRepository, utc_now
-from app.media.recognition.runtime import WorkItem, ResourceBusy, get_runtime
+from app.media.recognition.runtime import WorkItem, ResourceBusy, get_runtime, indexer_foreground
 from app.media.recognition.settings import profile_network_allowed, profile_tmdb_allowed
 from app.media.recognition.tmdb_client import TMDBClient, TMDBRequestError
 from app.media.recognition.trace import Trace
@@ -146,9 +146,19 @@ class RecognitionCoordinator:
                 try:
                     with ExitStack() as work_scope:
                         work_scope.enter_context(cache_hit_scope())
-                        work_scope.enter_context(self._runtime().foreground(
-                            deadline=budget.total_deadline_ns/1e9 if budget.total_deadline_ns is not None else None,
-                            cancellation=budget.cancellation))
+                        runtime = self._runtime()
+                        if source == "indexer" and task_budget is None:
+                            metrics = {}
+                            try:
+                                work_scope.enter_context(indexer_foreground(runtime, budget, self.rec["timeouts"], metrics))
+                            except (BudgetExceeded, ResourceBusy, RecognitionCancelled) as error:
+                                trace.emit("request", "foreground_queue", "error", {**metrics, "reason": str(error)})
+                                raise
+                            trace.emit("request", "foreground_queue", "success", metrics)
+                        else:
+                            work_scope.enter_context(runtime.foreground(
+                                deadline=budget.total_deadline_ns/1e9 if budget.total_deadline_ns is not None else None,
+                                cancellation=budget.cancellation))
                         result, parsed_meta, detail, scope, validated_at = self._resolve(
                             title, subtitle=subtitle, mtype=mtype, name=name, year=year, season=season,
                             cache=cache and not force, pre_parsed=pre_parsed, file_path=file_path,

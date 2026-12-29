@@ -174,7 +174,7 @@ def MetaInfo(title, subtitle=None, mtype=None, apply_custom_words=True,
         return result
 
 
-def _merge_parse_results(results):
+def _merge_parse_results(results, *, rejected_titles=None):
     """兼容返回对象只补齐无冲突字段，发生明确冲突时保留冲突并标记未解决。"""
     def title_key(value):
         return re.sub(r"[\s._-]+", "", unicodedata.normalize("NFKC", str(value or "")).casefold())
@@ -189,6 +189,7 @@ def _merge_parse_results(results):
     selected_provider, selected = next(
         ((provider_id, result) for provider_id, result in candidates
          if provider_id == "anitopy"), candidates[0])
+    recorder = current_recorder()
     conflicts = []
     for provider_id, candidate in candidates:
         if candidate is selected:
@@ -209,6 +210,12 @@ def _merge_parse_results(results):
         equivalent_name = equivalent_name or any(
             title_key(candidate_name) == title_key(alias) for alias in selected_aliases)
         if not equivalent_name:
+            # 搜索列表已有可用的本机片名，异名结果不参与字段和季集合并。
+            if recorder is not None and rejected_titles is not None and selected_provider == "anitopy":
+                rejected_titles.add(provider_id)
+                recorder.action("parser_title_disagreement", status="skipped", provider_id=provider_id,
+                                output={"selected": local_name, "candidate": candidate_name})
+                continue
             conflicts.append({"field": "name", "provider_id": provider_id,
                               "selected": local_name, "candidate": candidate_name})
         for field in ("year", "type"):
@@ -235,7 +242,6 @@ def _merge_parse_results(results):
         if isinstance(candidate_names, str):
             candidate_names = [candidate_names]
         selected.alternative_names = list(dict.fromkeys(selected_names + candidate_names))
-    recorder = current_recorder()
     if recorder is not None and conflicts:
         recorder.context["decision_reason"] = "parse_conflict"
         recorder.action("parse_conflict", status="failed", output={"conflicts": conflicts})
@@ -289,6 +295,10 @@ def _record_meta_parse(recorder, title, subtitle, mtype, apply_custom_words,
         local_meta = _parse_meta_info(title, subtitle, mtype, apply_custom_words=False)
     candidates = [("anitopy", local_meta)]
     episode_context = None
+    rejected_titles = None
+    if recorder is not None and getattr(recorder, "queue_error", None):
+        include_ai = False
+        ai_skip_reason = recorder.queue_error
     if include_ai:
         # 标题已经应用过自定义规则，因此解析器内部不能再次应用这些规则。
         prepared, _, _ = preprocess_with_details(title or "", subtitle, rules=RuleSnapshot())
@@ -299,7 +309,10 @@ def _record_meta_parse(recorder, title, subtitle, mtype, apply_custom_words,
         batch = ParserManager(settings, budget=budget, emit=emit, usage_source="parse_only",
                               actor_id=recorder.actor_id if recorder is not None else "0").run(prepared,
             network_allowed=profile_network_allowed("parse_only", settings["recognition"]))
-        episode_context = merge_episode_context(resolve_episode(title, secondary_title=subtitle), batch.results)
+        if (recorder is not None and recorder.source == "indexer" and recorder.stage == "parse_only"
+                and any(item.provider_id == "anitopy" and item.status == "success" and item.title
+                        for item in batch.results)):
+            rejected_titles = set()
         if recorder is not None:
             from app.media.recognition.llm_usage import combine_usage
             recorder.context["llm_usage"] = combine_usage(parsed.llm["usage"] for parsed in batch.results if parsed.llm)
@@ -317,11 +330,17 @@ def _record_meta_parse(recorder, title, subtitle, mtype, apply_custom_words,
                 else:
                     candidates.append((parsed.provider_id, meta))
     elif recorder is not None:
-        recorder.add_provider_result("anitopy", "success" if local_meta.get_name() else "no_result",
+        local_provider = "local_rules" if getattr(recorder, "queue_error", None) else "anitopy"
+        candidates[0] = (local_provider, local_meta)
+        recorder.add_provider_result(local_provider, "success" if local_meta.get_name() else "no_result",
                                      normalized_result=_meta_snapshot(local_meta))
-        for provider in ("anitopy_ml", "openai"):
+        skipped = ("anitopy", "anitopy_ml", "openai") if local_provider == "local_rules" else ("anitopy_ml", "openai")
+        for provider in skipped:
             recorder.add_provider_result(provider, "skipped", error=ai_skip_reason or "local_parse_only")
-    selected, selected_provider = _merge_parse_results(candidates)
+    selected, selected_provider = _merge_parse_results(candidates, rejected_titles=rejected_titles)
+    if include_ai:
+        usable = (item for item in batch.results if not rejected_titles or item.provider_id not in rejected_titles)
+        episode_context = merge_episode_context(resolve_episode(title, secondary_title=subtitle), usable)
     if selected is not None and episode_context is not None:
         _apply_episode_context(selected, episode_context.season, episode_context.episodes)
         selected.recognition_review_reason = episode_context.review_reason

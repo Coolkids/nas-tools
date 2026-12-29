@@ -16,7 +16,7 @@ from threading import Condition, Lock
 from app.media.recognition.settings import (
     provider_enabled, profile_tmdb_allowed, recognition_record_mode,
 )
-from app.media.recognition.budget import CancellationToken, RecognitionBudget, total_timeout_ms
+from app.media.recognition.budget import BudgetExceeded, CancellationToken, RecognitionBudget, total_timeout_ms
 
 
 _current = contextvars.ContextVar("media_recognition_recorder", default=None)
@@ -288,7 +288,9 @@ def recognition_config(section=None):
 
 
 class RecognitionRecorder:
-    def __init__(self, original_name, source="unknown", stage="resolve", context=None):
+    def __init__(self, original_name, source="unknown", stage="resolve", context=None, *, record_only=False):
+        self.record_only = record_only
+        self.queue_error = None
         self.request_id = uuid.uuid4().hex
         self.original_name = original_name
         self.source = source
@@ -343,12 +345,29 @@ class RecognitionRecorder:
         self._runtime_config = _runtime_config_snapshot()
         recognition = (self._runtime_config or {}).get("recognition", {})
         self._record_mode = recognition_record_mode(recognition)
+        queue_metrics = {}
         if recognition:
             try:
                 initialize_recognition_budget(self, recognition)
-                from app.media.recognition.runtime import get_runtime
-                self._runtime_foreground = get_runtime().foreground(deadline=self.deadline_monotonic, cancellation=self.cancellation)
-                self._runtime_foreground.__enter__()
+                from app.media.recognition.runtime import get_runtime, indexer_foreground, ResourceBusy
+                if not self.record_only:
+                    runtime = get_runtime()
+                    if self.source == "indexer":
+                        self._runtime_foreground = indexer_foreground(
+                            runtime, self.budget, recognition.get("timeouts", {}), queue_metrics)
+                    else:
+                        self._runtime_foreground = runtime.foreground(
+                            deadline=self.deadline_monotonic, cancellation=self.cancellation)
+                    try:
+                        self._runtime_foreground.__enter__()
+                    except (BudgetExceeded, ResourceBusy) as error:
+                        if self.source != "indexer" or self.stage != "parse_only":
+                            raise
+                        # 搜索列表可直接使用已完成的本地预解析，不再提交额外任务。
+                        self._runtime_foreground = None
+                        self.queue_error = str(error)
+                    deadline = self.budget.total_deadline_ns
+                    self.deadline_monotonic = None if deadline is None else deadline / 1e9
             except BaseException:
                 self._runtime_foreground = None
                 self._maintenance_lock.__exit__(None, None, None)
@@ -375,6 +394,9 @@ class RecognitionRecorder:
         replay_recognition_spool()
         self._token = _current.set(self)
         self.action("request_start", status="running", input={"original_name": self.original_name})
+        if queue_metrics or self.queue_error:
+            self.action("foreground_queue", status="error" if self.queue_error else "success",
+                        output=queue_metrics, reason=self.queue_error)
         self.overall_result = {"status": "running", "lifecycle": "running"}
         if self._record_mode != "none":
             try:
@@ -673,7 +695,7 @@ def record_business_short_circuit(original_name, source, action_type, reason,
     except Exception as error:
         local_error = str(error)
 
-    with recognition_scope(original_name, source=source, stage="parse_only") as recorder:
+    with RecognitionRecorder(original_name, source=source, stage="parse_only", record_only=True) as recorder:
         processed_title = getattr(local_meta, "_recognition_processed_title", original_name)
         processed_subtitle = getattr(local_meta, "_recognition_processed_subtitle", None)
         used_info = getattr(local_meta, "_recognition_used_info", {}) or {}
@@ -713,7 +735,7 @@ def record_deferred_parse_result(meta_info, original_name, source, action_type, 
     processed_title = getattr(meta_info, "_recognition_processed_title", original_name)
     processed_subtitle = getattr(meta_info, "_recognition_processed_subtitle", None)
     used_info = getattr(meta_info, "_recognition_used_info", {}) or {}
-    with recognition_scope(original_name, source=source, stage="parse_only") as recorder:
+    with RecognitionRecorder(original_name, source=source, stage="parse_only", record_only=True) as recorder:
         if processed_title != original_name or processed_subtitle:
             recorder.action(
                 "preprocess", input={"title": original_name,

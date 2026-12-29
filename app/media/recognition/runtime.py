@@ -1,7 +1,7 @@
 """使用有界且可复用的 spawn 工作进程。只有确认退出后才释放繁忙槽位。"""
 
 import atexit
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from collections import deque
 from concurrent.futures import Future
 from dataclasses import dataclass, field
@@ -14,7 +14,7 @@ from threading import Condition, RLock, Thread
 import time
 import uuid
 
-from app.media.recognition.budget import CancellationReason, CancellationToken
+from app.media.recognition.budget import BudgetExceeded, CancellationReason, CancellationToken
 
 
 _IN_WORKER = False
@@ -449,40 +449,69 @@ class WorkerPool:
         self.shutdown()
 
 
+@contextmanager
+def indexer_foreground(runtime, budget, timeouts, metrics):
+    """索引器批量搜索单独计算排队时间，保留维护等待和实际执行的耗时。"""
+    budget.check()
+    start = budget.clock_ns()
+    queue_ms = timeouts.get("queue_ms")
+    if queue_ms is None and budget.total_deadline_ns is not None:
+        queue_ms = (budget.total_deadline_ns - budget.started_ns) / 1_000_000
+    deadline = None if queue_ms is None else time.monotonic() + queue_ms / 1000
+    with ExitStack() as stack:
+        try:
+            options = {"metrics": metrics} if isinstance(runtime, RecognitionRuntime) else {}
+            stack.enter_context(runtime.foreground(deadline=deadline, cancellation=budget.cancellation, **options))
+        except BudgetExceeded as error:
+            raise BudgetExceeded("queue") from error
+        finally:
+            elapsed = budget.clock_ns() - start
+            metrics["wait_ms"] = round(elapsed / 1e6, 2)
+            metrics["limit_ms"] = queue_ms
+            if budget.total_deadline_ns is not None:
+                budget.total_deadline_ns += elapsed
+        yield
+
+
 class RecognitionRuntime:
     def __init__(self, *, parser_workers=2, tmdb_workers=2, refresh_workers=1, max_queue=100, foreground_limit=4):
         self.owner_pid = os.getpid()
         self.pools = {name: WorkerPool(workers, max_queue, name=name) for name, workers in (
-            ("parser", parser_workers), ("tmdb", tmdb_workers), ("refresh", refresh_workers))}
+            ("local", min(2, parser_workers)), ("parser", parser_workers), ("tmdb", tmdb_workers), ("refresh", refresh_workers))}
         self.foreground_limit = foreground_limit
         self._foreground_condition = Condition()
-        self._foreground_active, self._foreground_waiting = 0, 0
+        self._foreground_active = 0
+        self._foreground_waiting = deque()
         self._foreground_tokens = set()
         self._background_tokens = set()
         self.max_queue, self._closing = max_queue, False
 
     @contextmanager
-    def foreground(self, *, deadline=None, cancellation=None):
+    def foreground(self, *, deadline=None, cancellation=None, metrics=None):
         token = cancellation if cancellation is not None else CancellationToken()
         acquired = False
         with self._foreground_condition:
-            if self._closing or (self._foreground_active >= self.foreground_limit and self._foreground_waiting >= self.max_queue):
+            waiting = len(self._foreground_waiting)
+            if metrics is not None:
+                metrics.update(active=self._foreground_active, waiting=waiting, capacity=self.foreground_limit)
+            if self._closing or self._foreground_active + waiting >= self.foreground_limit + self.max_queue:
                 raise ResourceBusy("foreground recognition queue is full")
             self._foreground_tokens.add(token)
-            self._foreground_waiting += 1
+            ticket = object()
+            self._foreground_waiting.append(ticket)
         try:
             with self._foreground_condition:
                 while True:
                     token.check()
                     if deadline is not None and time.monotonic() >= deadline:
-                        from app.media.recognition.budget import BudgetExceeded
                         raise BudgetExceeded("total")
                     if self._closing:
                         token.cancel(CancellationReason.SERVICE_SHUTDOWN)
                         token.check()
-                    if self._foreground_active < self.foreground_limit:
+                    if self._foreground_active < self.foreground_limit and self._foreground_waiting[0] is ticket:
                         self._foreground_active += 1
-                        self._foreground_waiting -= 1
+                        self._foreground_waiting.popleft()
+                        self._foreground_condition.notify_all()
                         acquired = True
                         break
                     self._foreground_condition.wait(0.05)
@@ -492,11 +521,15 @@ class RecognitionRuntime:
                 if acquired:
                     self._foreground_active -= 1
                 else:
-                    self._foreground_waiting -= 1
+                    self._foreground_waiting.remove(ticket)
                 self._foreground_tokens.discard(token)
                 self._foreground_condition.notify_all()
 
     def submit(self, resource, item, **options):
+        # 本机预处理和 Anitopy 不与远程接口争用工作进程。
+        if resource == "parser" and (item.kind == "preprocess" or
+                                     item.kind == "parse" and item.payload.get("provider_id") == "anitopy"):
+            resource = "local"
         if resource not in self.pools:
             raise ValueError("unknown recognition resource")
         return self.pools[resource].submit(item, **options)

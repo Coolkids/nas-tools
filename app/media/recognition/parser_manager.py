@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from dataclasses import replace
 import time
 
-from app.media.recognition.budget import RecognitionBudget, effective_deadline_reason
+from app.media.recognition.budget import RecognitionBudget, RecognitionCancelled, effective_deadline_reason
 from app.media.recognition.contracts import NormalizedParse, ParseResult
 from app.media.recognition.provider_schema import normalized, signature
 from app.media.recognition.registry import registry
@@ -43,6 +43,13 @@ class ParserManager:
         cache_settings = self.settings.get("cache", {})
         providers = registry.discover()
         config = self.settings["providers"]
+        # 多引擎共用同一个截止点，避免慢接口挤占后续查询、评分和校验的时间。
+        remaining = self.budget.remaining_seconds()
+        parser_deadline = None
+        has_remote = network_allowed and any(
+            name != "anitopy" and config[name].get("enabled") is True for name in selected)
+        if remaining is not None and has_remote and len(selected) > 1:
+            parser_deadline = self.budget.clock_ns() + int(remaining * 0.5 * 1e9)
         for provider_id in selected:
             if provider_id not in providers:
                 results[provider_id] = NormalizedParse(provider_id, "unavailable", provider_id, "error", error="provider_unavailable")
@@ -104,7 +111,19 @@ class ParserManager:
                         results[provider_id] = replace(parsed, cache_source="cache", release_metadata=release,
                             llm=parser_metadata(configured, cached=True) if provider_id == "openai" else None)
                         continue
-            stage = self.budget.stage(provider_id, self.settings["timeouts"].get(provider_id+"_ms"))
+            timeout_ms = self.settings["timeouts"].get(provider_id+"_ms")
+            if parser_deadline is not None:
+                available_ms = (parser_deadline - self.budget.clock_ns()) // 1_000_000
+                if available_ms <= 0:
+                    self.budget.cancellation.check()
+                    results[provider_id] = NormalizedParse(provider_id, descriptor.version, descriptor.evidence_family,
+                        "timeout", error=provider_id+"_deadline_exceeded")
+                    continue
+                timeout_ms = min(timeout_ms or available_ms, available_ms)
+            elif descriptor.network_required and timeout_ms is None and remaining is None:
+                # 总预算和引擎时限均未设置时，仍须防止远程连接无限挂起。
+                timeout_ms = 15000
+            stage = self.budget.stage(provider_id, timeout_ms)
             left = stage.remaining_seconds()
             options["timeout"] = left
             if left is not None and left <= 0 or self.budget.cancellation.reason is not None:
@@ -123,10 +142,24 @@ class ParserManager:
                 pending[provider_id] = future
             except ResourceBusy:
                 results[provider_id] = NormalizedParse(provider_id, descriptor.version, descriptor.evidence_family, "error", error="parser_busy")
+            except RecognitionCancelled:
+                raise
+            except Exception:
+                self.budget.check()
+                results[provider_id] = NormalizedParse(provider_id, descriptor.version, descriptor.evidence_family,
+                    "error", error="parser_submit_failed")
         # 所有任务都先提交，再开始等待。网络调用由工作进程执行，且可被终止。
         for provider_id, future in pending.items():
-            work = future.result()
             descriptor = providers[provider_id].descriptor
+            try:
+                work = future.result()
+            except RecognitionCancelled:
+                raise
+            except Exception:
+                self.budget.check()
+                results[provider_id] = NormalizedParse(provider_id, descriptor.version, descriptor.evidence_family,
+                    "error", error="parser_worker_failed")
+                continue
             diagnostics.append({"provider_id": provider_id, "status": work.status, "pid": work.pid,
                 "resource_released_at": work.resource_released_at})
             value = work.value if work.status == "success" else ParseResult(provider_id, work.status, error=work.reason)
@@ -155,7 +188,8 @@ class ParserManager:
                                 parse_cache.put("parse", key, cached, generation=generation, settings=cache_settings)
                             except Exception:
                                 diagnostics.append({"provider_id": provider_id, "error": "parse_cache_write_failed"})
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, AttributeError, KeyError):
+                    results.pop(provider_id, None)
                     value = ParseResult(provider_id, "invalid", error="invalid_parser_extraction")
             if provider_id not in results:
                 results[provider_id] = NormalizedParse(provider_id, descriptor.version, descriptor.evidence_family,
