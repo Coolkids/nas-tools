@@ -66,7 +66,9 @@ class Qbittorrent(_IDownloadClient):
                                         port=self.port,
                                         username=self.username,
                                         password=self.password,
-                                        VERIFY_WEBUI_CERTIFICATE=False,
+                                        VERIFY_WEBUI_CERTIFICATE=True,
+                                        # 显式配置 HTTPS 时禁止自动回退到 HTTP。
+                                        FORCE_SCHEME_FROM_HOST=self.host.lower().startswith("https://"),
                                         REQUESTS_ARGS={'timeout': (10, 30)})
             try:
                 qbt.auth_log_in()

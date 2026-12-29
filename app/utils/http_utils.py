@@ -1,13 +1,10 @@
+import logging
 import time
 
 import requests
-import urllib3
-from urllib3.exceptions import InsecureRequestWarning
-from config import Config
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 
-import logging
-urllib3.disable_warnings(InsecureRequestWarning)
+from config import Config
 
 
 logger = logging.getLogger(__name__)
@@ -125,13 +122,13 @@ class RequestUtils:
             if self.session:
                 response = self.session.post(url,
                                           data=params,
-                                          verify=False,
+                                          verify=True,
                                           headers=self._headers,
                                           proxies=self._proxies,
                                           timeout=self._timeout,
                                           json=json)
             else:
-                response = requests.post(url, data=params, verify=False,
+                response = requests.post(url, data=params, verify=True,
                                          headers=self._headers, proxies=self._proxies,
                                          timeout=self._timeout, json=json)
             if response.status_code >= 500:
@@ -155,13 +152,13 @@ class RequestUtils:
         try:
             if self.session:
                 r = self.session.get(url,
-                                      verify=False,
+                                      verify=True,
                                       headers=self._headers,
                                       proxies=self._proxies,
                                       timeout=self._timeout,
                                       params=params)
             else:
-                r = requests.get(url, verify=False, headers=self._headers,
+                r = requests.get(url, verify=True, headers=self._headers,
                                  proxies=self._proxies, timeout=self._timeout,
                                  params=params)
             if r.status_code >= 500:
@@ -186,7 +183,7 @@ class RequestUtils:
             response = self.session.get(
                 url,
                 params=params,
-                verify=False,
+                verify=True,
                 headers=self._headers,
                 proxies=self._proxies,
                 cookies=self._cookies,
@@ -214,7 +211,7 @@ class RequestUtils:
             if self._session:
                 response = self._session.post(url,
                                           data=params,
-                                          verify=False,
+                                          verify=True,
                                           headers=self._headers,
                                           proxies=self._proxies,
                                           cookies=self._cookies,
@@ -225,7 +222,7 @@ class RequestUtils:
             else:
                 response = requests.post(url,
                                      data=params,
-                                     verify=False,
+                                     verify=True,
                                      headers=self._headers,
                                      proxies=self._proxies,
                                      cookies=self._cookies,

@@ -77,7 +77,7 @@ def _http_work(payload, session, cancelled):
     session.cookies.clear()
     try:
         with session.request(method, payload["url"], timeout=payload.get("timeout"),
-                             verify=payload.get("verify", True), stream=True, **kwargs) as response:
+                             verify=True, stream=True, **kwargs) as response:
             chunks, size = [], 0
             for chunk in response.iter_content(65536):
                 if cancelled.is_set():
