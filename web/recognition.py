@@ -142,7 +142,9 @@ def operation_error(error):
         if key == "task_not_found":
             return {"code": "REQUEST_NOT_FOUND", "message": "识别请求不存在"}, 404
         return {"code": "SERVICE_UNAVAILABLE", "message": "识别服务正在维护或关闭"}, 503
-    from app.media.recognition.settings_service import CredentialWriteError
+    from app.media.recognition.settings_service import CredentialInputError, CredentialWriteError
+    if isinstance(error, CredentialInputError):
+        return {"code": "INVALID_ARGUMENT", "message": error.message}, 400
     if isinstance(error, CredentialWriteError):
         return {"code": "CREDENTIAL_WRITE_FAILED", "message": str(error)}, 503
     if isinstance(error, RecognitionConfigurationError):

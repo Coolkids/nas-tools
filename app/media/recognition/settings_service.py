@@ -109,6 +109,20 @@ def save_settings(patch, expected_version, *, openai_key=None):
         return _public(_read(config))
 
 
+class CredentialInputError(ValueError):
+    """保留接口错误码，只向用户展示中文校验提示。"""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.message = {
+            "invalid_credential_update": "API 密钥必须是文本，清除标记必须为布尔值。",
+            "conflicting_credential_update": "清除 API 密钥时不能同时提交新密钥或修改其他设置。",
+            "invalid_api_key": "API 密钥不能为空，不能包含换行符，长度不能超过 8192 个字符。",
+            "invalid_probe_credential": "测试用 API 密钥必须为单行文本，长度不能超过 8192 个字符。",
+            "invalid_openai_probe_options": "连接测试参数必须是对象，且只能包含支持的模型和接口设置。",
+        }[code]
+
+
 class CredentialWriteError(RuntimeError):
     def __init__(self, message, settings_saved=False):
         prefix = "普通设置已保存。" if settings_saved else ""
@@ -125,18 +139,7 @@ def _store_openai_key(value, settings_saved=False):
         if manager.get() == value.strip():
             return
     except SecretUnavailable as error:
-        message = {
-            "unsafe_recognition_master_key_permissions":
-                "识别主密钥文件权限不安全。请确认 .recognition-master.key 不是符号链接，且仅运行用户可读写（权限 600）。",
-            "invalid_recognition_master_key":
-                "识别主密钥格式无效。请检查 NASTOOL_RECOGNITION_MASTER_KEY 或 .recognition-master.key 文件。",
-            "recognition_master_key_missing":
-                "其他凭据仍依赖缺失的识别主密钥，请先恢复原 .recognition-master.key 文件。",
-        }.get(str(error), "密钥写入后无法解密，请检查识别主密钥是否发生变化。")
-    except PermissionError:
-        message = "没有权限读写识别主密钥，请检查配置目录及 .recognition-master.key 的所属用户和权限。"
-    except OSError:
-        message = "识别主密钥文件读写失败，请检查配置目录是否只读、磁盘空间及文件系统是否支持硬链接。"
+        message = error.message
     except SQLAlchemyError:
         message = "数据库写入或回读失败，请检查数据库写权限、只读状态和剩余空间。使用 SQLite 时还需检查数据库目录的写权限。"
     except RuntimeError:
@@ -154,18 +157,22 @@ def save_openai_secret(value, clear, expected_version, patch=None):
     except SQLAlchemyError as error:
         raise CredentialWriteError("无法访问凭据数据库，请检查连接和数据库读写权限。") from error
     except OSError as error:
-        raise CredentialWriteError("无法读写配置文件或配置锁，请检查配置目录权限和剩余空间。") from error
+        from app.media.recognition.secrets import file_error
+        raise CredentialWriteError(file_error("读写配置文件或配置锁", error)) from error
 
 
 def _save_openai_secret(value, clear, expected_version, patch):
     from app.media.recognition.secrets import SecretManager
     from app.media.recognition.configuration import recognition_settings_version, RecognitionConfigurationConflict
     if type(clear) is not bool or value is not None and not isinstance(value, str):
-        raise ValueError("invalid_credential_update")
+        raise CredentialInputError("invalid_credential_update")
     if clear and (patch is not None or value and value.strip()):
-        raise ValueError("conflicting_credential_update")
+        raise CredentialInputError("conflicting_credential_update")
     if not clear:
-        SecretManager.validate_value(value)
+        try:
+            SecretManager.validate_value(value)
+        except ValueError:
+            raise CredentialInputError("invalid_api_key") from None
     if patch is not None:
         return save_settings(patch, expected_version, openai_key=value)
     config = Config()
@@ -183,21 +190,24 @@ def _save_openai_secret(value, clear, expected_version, patch):
 def test_openai_connection(options=None, api_key=None, expected_version=None):
     import time
     from app.media.recognition.runtime import WorkItem, get_runtime
-    from app.media.recognition.secrets import SecretManager
+    from app.media.recognition.secrets import SecretManager, SecretUnavailable
     from app.media.recognition.configuration import RecognitionConfigurationError
     with _configuration_lock(Config()):
         settings = _read(Config())
         version = recognition_settings_version(settings)
         allowed = {"service_type", "extraction_mode", "base_url", "model", "temperature", "max_output_tokens", "response_format_mode", "token_parameter"}
         if options is not None and (not isinstance(options, dict) or set(options)-allowed):
-            raise ValueError("invalid_openai_probe_options")
+            raise CredentialInputError("invalid_openai_probe_options")
         if api_key is not None and (not isinstance(api_key, str) or len(api_key) > 8192 or any(c in api_key for c in ("\r", "\n"))):
-            raise ValueError("invalid_probe_credential")
+            raise CredentialInputError("invalid_probe_credential")
         tested = prepare_recognition_settings_update(settings, {"recognition": {"providers": {
             "openai": {**(options or {}), "enabled": True}}}}, expected_version if expected_version is not None else version)
         configured = tested["recognition"]["providers"]["openai"]
         provider_options = {key: configured[key] for key in allowed}
-        provider_options.update(timeout=15, api_key=(api_key.strip() if api_key and api_key.strip() else SecretManager().get()))
+        try:
+            provider_options.update(timeout=15, api_key=(api_key.strip() if api_key and api_key.strip() else SecretManager().get()))
+        except SecretUnavailable as error:
+            raise CredentialWriteError(error.message) from None
     # 不会暴露解析缓存、轨迹、历史记录或已保存凭据；工作边界
     # 可在识别没有时限时终止无响应的探测。
     work = get_runtime().submit("parser", WorkItem("parse", {"provider_id": "openai", "title": "Example (2020).mkv",

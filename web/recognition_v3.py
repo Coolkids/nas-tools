@@ -18,12 +18,17 @@ def register_recognition_foundation(app, same_origin):
                 return {"code": 403, "msg": "媒体识别管理请求缺少有效的同源来源信息"}, 403
             if request.content_length and request.content_length > 128 * 1024:
                 return {"code": 413, "msg": "请求过大"}, 413
+            from app.media.recognition.settings_service import CredentialInputError, CredentialWriteError
             from app.media.recognition.cleanup import CleanupBusy
             from app.media.recognition.configuration import RecognitionConfigurationConflict
             try:
                 return method(*args, **kwargs)
             except (CleanupBusy, RecognitionConfigurationConflict) as error:
                 return {"code": 409, "msg": str(error)}, 409
+            except CredentialInputError as error:
+                return {"code": 400, "message": error.message, "msg": error.message}, 400
+            except CredentialWriteError as error:
+                return {"code": "CREDENTIAL_WRITE_FAILED", "message": str(error), "msg": str(error)}, 503
             except ValueError as error:
                 return {"code": 400, "msg": str(error)}, 400
         return wrapped
@@ -31,7 +36,7 @@ def register_recognition_foundation(app, same_origin):
     def body():
         value = request.get_json(silent=True)
         if not isinstance(value, dict):
-            raise ValueError("JSON object required")
+            raise ValueError("请求内容必须是 JSON 对象")
         return value
 
     @routes.route("/recognition-records/cleanup/preview", methods=["POST"])
@@ -80,13 +85,10 @@ def register_recognition_foundation(app, same_origin):
     @routes.route("/recognition-settings/openai/credential", methods=["PUT"])
     @administrator
     def credential():
-        from app.media.recognition.settings_service import CredentialWriteError, save_openai_secret
+        from app.media.recognition.settings_service import save_openai_secret
         data = body()
-        try:
-            result = save_openai_secret(data.get("api_key"), data.get("clear_api_key", False),
-                                        data.get("expected_version"), data.get("patch"))
-        except CredentialWriteError as error:
-            return {"code": "CREDENTIAL_WRITE_FAILED", "message": str(error), "msg": str(error)}, 503
+        result = save_openai_secret(data.get("api_key"), data.get("clear_api_key", False),
+                                    data.get("expected_version"), data.get("patch"))
         return {"code": 0, **result}
 
     @routes.route("/recognition-settings/openai/test", methods=["POST"])

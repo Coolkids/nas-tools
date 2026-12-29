@@ -2,6 +2,7 @@
 
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 
 from flask import Blueprint, Response, request, stream_with_context
@@ -16,6 +17,19 @@ routes = Blueprint("download_stream", __name__)
 _lock = Lock()
 _tasks = None
 _expires = 0
+_workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="download-info")
+
+
+def describe_tasks(names):
+    """在后台补充标题和海报，识别失败时保留原始任务信息。"""
+    items = [{"name": name} for name in names]
+    try:
+        WebAction.describe_downloads(items)
+    except Exception as error:
+        log.error(f"识别下载任务失败：{error}")
+    finally:
+        close_db()
+    return {item["name"]: item for item in items}
 
 
 def current_tasks():
@@ -42,6 +56,7 @@ def stream():
         previous = None
         heartbeat = time.monotonic()
         metadata = {}
+        pending = None
         while True:
             try:
                 tasks = current_tasks()
@@ -52,18 +67,16 @@ def stream():
                 else:
                     # 只识别新增或改名的任务，进度变化时复用标题和海报。
                     names = {task["name"] for task in tasks}
+                    if pending is not None and pending.done():
+                        metadata.update(pending.result())
+                        pending = None
                     metadata = {name: info for name, info in metadata.items() if name in names}
-                    missing = [{"name": name} for name in names - metadata.keys()]
-                    if missing:
-                        try:
-                            WebAction.describe_downloads(missing)
-                        except Exception as error:
-                            # 媒体识别失败时仍推送原始任务名称和进度。
-                            log.error(f"识别下载任务失败：{error}")
-                        for item in missing:
-                            metadata[item["name"]] = item
+                    # 每个连接只保留一批后台识别任务，首帧和进度推送均不等待识别。
+                    missing = names - metadata.keys()
+                    if missing and pending is None:
+                        pending = _workers.submit(describe_tasks, missing)
                     payload = {"code": 0, "result": [
-                        {**task, **metadata[task["name"]]} for task in tasks
+                        {**task, **metadata.get(task["name"], {})} for task in tasks
                     ]}
                 snapshot = json.dumps(payload, ensure_ascii=False)
             except Exception as error:
