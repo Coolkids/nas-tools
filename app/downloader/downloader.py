@@ -3,6 +3,7 @@ from threading import Lock
 
 import log
 from app.conf import ModuleConf
+from app.downloader.task_metadata import remember_download
 from app.filetransfer import FileTransfer
 from app.helper import DbHelper, SubmoduleHelper
 from app.media import Media
@@ -256,6 +257,7 @@ class Downloader:
                     log.error(f"【Downloader】下载任务已添加，但写入 DOWNLOAD_HISTORY 失败：{title}")
                 else:
                     log.info(f"【Downloader】已登记最近下载：{title}")
+                remember_download(media_info)
                 return ret, ""
             else:
                 return ret, "请检查下载任务是否已存在"

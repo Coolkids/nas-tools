@@ -504,9 +504,12 @@ class Qbittorrent(_IDownloadClient):
         Torrents = self.get_downloading_torrents(tag=tag)
         DispTorrents = []
         for torrent in Torrents:
+            # 全量查询也包含完成和做种任务，保留未完成的暂停任务。
+            if torrent.get("progress", 0) >= 1:
+                continue
             # 进度
             progress = round(torrent.get('progress') * 100, 1)
-            if torrent.get('state') in ['pausedDL']:
+            if torrent.get('state') in ('pausedDL', 'stoppedDL'):
                 state = "Stoped"
                 speed = "已暂停"
             else:

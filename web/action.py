@@ -26,6 +26,7 @@ import log
 from app.conf import SystemConfig, ModuleConf
 from app.doubansync import DoubanSync
 from app.downloader import Downloader
+from app.downloader.task_metadata import download_snapshot
 from app.downloader.client import Qbittorrent, Transmission
 from app.filetransfer import FileTransfer
 from app.filter import Filter
@@ -4142,44 +4143,8 @@ class WebAction:
         """
         查询正在下载的任务
         """
-        torrents = Downloader().get_downloading_progress()
-        if isinstance(data, dict) and data.get("summary") is True:
-            # 概览仅展示下载器信息，跳过媒体识别和海报查询。
-            if torrents is None:
-                return {"code": -1, "msg": "无法读取下载任务"}
-            return {"code": 0, "total": len(torrents), "result": torrents[:3]}
-        return WebAction.describe_downloads(torrents)
-
-    @staticmethod
-    def describe_downloads(torrents):
-        MediaHander = Media()
-        for torrent in torrents:
-            # 识别
-            name = torrent.get("name")
-            media_info = MediaHander.get_media_info(title=name)
-            if not media_info:
-                torrent.update({
-                    "title": name,
-                    "image": ""
-                })
-                continue
-            if not media_info.tmdb_info:
-                year = media_info.year
-                if year:
-                    title = "%s (%s) %s" % (media_info.get_name(),
-                                            year, media_info.get_season_episode_string())
-                else:
-                    title = "%s %s" % (media_info.get_name(),
-                                       media_info.get_season_episode_string())
-            else:
-                title = "%s %s" % (media_info.get_title_string(
-                ), media_info.get_season_episode_string())
-            poster_path = media_info.get_poster_image()
-            torrent.update({
-                "title": title,
-                "image": poster_path or ""
-            })
-        return {"code": 0, "result": torrents}
+        summary = isinstance(data, dict) and data.get("summary") is True
+        return download_snapshot(Downloader().get_downloading_progress(), summary=summary, wait=not summary)
 
     def get_transfer_history(self, data):
         """
