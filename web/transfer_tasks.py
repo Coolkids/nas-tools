@@ -9,6 +9,8 @@ from flask import Blueprint, Response, request, stream_with_context
 from flask_login import current_user
 
 from app import transfer_tasks
+from app.services import transfers
+from app.services.streams import FeedUnavailable
 from app.conf import ModuleConf
 from web.action import WebAction
 from web.browser_security import BrowserAPIError, session_route
@@ -93,9 +95,19 @@ def submit():
     try:
         task = transfer_tasks.submit(str(current_user.get_id()), nonce, params,
                                      lambda payload: WebAction().action("rename_udf", payload))
+    except transfers.QueueUnavailable as error:
+        return {"code": "TRANSFER_BUSY", "message": str(error)}, 503
     except transfer_tasks.PathConflict as error:
         return {"code": "PATH_CONFLICT", "message": str(error)}, 409
     return {"task_id": task}, 202
+
+
+@routes.route("/<task_id>/cancel", methods=["POST"])
+@session_route()
+def cancel(task_id):
+    if not transfer_tasks.request_stop(str(current_user.get_id()), task_id):
+        return {"code": "NOT_ACTIVE", "message": "未找到可停止的任务"}, 409
+    return {"task_id": task_id}, 202
 
 
 @routes.route("/stream")
@@ -105,6 +117,13 @@ def stream():
 
     @stream_with_context
     def generate():
+        if transfers.enabled():
+            try:
+                yield from transfer_tasks.feed.stream(actor, prefix="event: snapshot\ndata: ")
+                return
+            except FeedUnavailable:
+                # 运行时切换或满载时，本次连接沿用同步推送。
+                pass
         previous = None
         heartbeat = time.monotonic()
         while True:

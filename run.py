@@ -237,6 +237,8 @@ def monitor_config():
 # Spawn 工作进程会导入此入口，但不会启动调度器或服务。
 if multiprocessing.current_process().name == "MainProcess":
     init_system()
+    from app.transfer_tasks import recover_startup
+    recover_startup()
     async_runtime.start()
     atexit.register(async_runtime.stop)
     start_service()
@@ -247,4 +249,7 @@ if multiprocessing.current_process().name == "MainProcess":
 # 本地运行
 if __name__ == '__main__':
     # gunicorn 启动
-    App.run(**get_run_config())
+    try:
+        App.run(**get_run_config())
+    finally:
+        async_runtime.stop()

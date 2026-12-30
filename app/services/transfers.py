@@ -1,0 +1,65 @@
+"""文件任务在应用循环排队，实际读写沿用与 MCP 共享的专用线程池。"""
+
+import asyncio
+import logging
+
+from app.runtime.lifecycle import runtime
+from config import Config
+
+
+class QueueUnavailable(RuntimeError):
+    pass
+
+
+def enabled():
+    return runtime.running and Config().get_config("pt").get("async_transfers", True)
+
+
+async def _dispatch(resources, operation, *args):
+    from app.transfer_tasks import executor
+
+    async with resources.file_slots:
+        return await asyncio.get_running_loop().run_in_executor(executor, operation, *args)
+
+
+async def _organize(resources, task, execute):
+    from app.transfer_tasks import run_once, interrupt_queued
+
+    while not resources.stopping.is_set():
+        try:
+            if await _dispatch(resources, run_once, task, execute, resources.stopping):
+                return
+        except Exception:
+            # 仅撤回尚未领取的任务，不能提前释放运行中任务的路径。
+            await resources.blocking(interrupt_queued, task)
+            raise
+        # 只有其他进程占满名额时才需要补偿等待，本进程由信号量直接唤醒。
+        await asyncio.sleep(1)
+    await resources.blocking(interrupt_queued, task)
+
+
+def enqueue(task, execute):
+    def completed(future):
+        try:
+            future.result()
+        except Exception:
+            logging.getLogger(__name__).exception("文件整理任务调度异常：%s", task)
+
+    try:
+        future = runtime.submit(lambda resources: _organize(resources, task, execute), write=True)
+    except RuntimeError as error:
+        raise QueueUnavailable(str(error)) from error
+    future.add_done_callback(completed)
+
+
+def scheduled(operation):
+    def execute(stopping):
+        from app.db import close_db
+        try:
+            if not stopping.is_set():
+                operation()
+        finally:
+            close_db()
+
+    # 调度器必须等到文件操作结束，才能正确执行同一任务的防重策略。
+    runtime.submit(lambda resources: _dispatch(resources, execute, resources.stopping), write=True).result()

@@ -10,6 +10,9 @@ import log
 from app.db import close_db
 from app.downloader import Downloader
 from app.downloader.task_metadata import download_snapshot
+from app.runtime.lifecycle import runtime
+from app.services.streams import FeedUnavailable, SnapshotFeed
+from config import Config
 from web.browser_security import session_route
 
 routes = Blueprint("download_stream", __name__)
@@ -32,6 +35,22 @@ def current_tasks():
         return _tasks
 
 
+def _snapshot(tasks, summary):
+    try:
+        return json.dumps(download_snapshot(tasks, summary=summary), ensure_ascii=False)
+    except Exception as error:
+        log.error(f"生成下载进度失败：{error}")
+        return '{"code":-1}'
+
+
+def _collect(views):
+    tasks = current_tasks()
+    return {summary: _snapshot(tasks, summary) for summary in views}
+
+
+_feed = SnapshotFeed(_collect, interval=2)
+
+
 @routes.route("/stream")
 @session_route()
 def stream():
@@ -39,15 +58,18 @@ def stream():
 
     @stream_with_context
     def generate():
+        if runtime.running and Config().get_config("pt").get("async_downloads", True):
+            try:
+                yield from _feed.stream(summary)
+                return
+            except FeedUnavailable:
+                # 运行时切换或满载时，本次连接沿用同步推送。
+                pass
         previous = None
         heartbeat = time.monotonic()
         while True:
             try:
-                payload = download_snapshot(current_tasks(), summary=summary)
-                snapshot = json.dumps(payload, ensure_ascii=False)
-            except Exception as error:
-                log.error(f"生成下载进度失败：{error}")
-                snapshot = '{"code":-1}'
+                snapshot = _snapshot(current_tasks(), summary)
             finally:
                 close_db()
             if snapshot != previous:

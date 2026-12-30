@@ -277,6 +277,12 @@ class Downloader:
         """
         转移下载完成的文件，进行文件识别重命名到媒体库目录
         """
+        from app.services import transfers
+        if transfers.enabled():
+            return transfers.scheduled(self._transfer_files)
+        return self._transfer_files()
+
+    def _transfer_files(self):
         if self.default_client:
             try:
                 lock.acquire()

@@ -3,7 +3,7 @@
 import asyncio
 import threading
 from contextvars import Context
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 
 from app.network_async.client import HttpPool
 
@@ -11,6 +11,8 @@ from app.network_async.client import HttpPool
 class Resources:
     def __init__(self, workers=8):
         self.http = HttpPool()
+        self.file_slots = asyncio.Semaphore(2)
+        self.stopping = threading.Event()
         self._pool = ThreadPoolExecutor(workers, thread_name_prefix="async-worker")
         self._slots = asyncio.Semaphore(workers)
 
@@ -53,6 +55,7 @@ class Runtime:
     def __init__(self):
         self._lock = threading.RLock()
         self._capacity = threading.BoundedSemaphore(96)
+        self._writes = set()
         self._thread = None
         self._loop = None
         self._stop = None
@@ -96,13 +99,16 @@ class Runtime:
             await asyncio.gather(*pending, return_exceptions=True)
             await resources.close()
 
-    def submit(self, factory):
+    def submit(self, factory, *, write=False):
         """接收协程工厂，在确认运行时可用后才创建协程。"""
         with self._lock:
             if self._loop is None:
                 raise RuntimeError("异步运行时未启动")
             if threading.current_thread() is self._thread:
                 raise RuntimeError("应用循环内请直接 await")
+            # 文件任务等待期间也要给交互请求保留接入容量。
+            if write and len(self._writes) >= 64:
+                raise RuntimeError("文件任务队列已满")
             if not self._capacity.acquire(blocking=False):
                 raise RuntimeError("异步任务队列已满")
             try:
@@ -112,7 +118,14 @@ class Runtime:
                 self._capacity.release()
                 raise
             future.add_done_callback(lambda _: self._capacity.release())
+            if write:
+                self._writes.add(future)
+                future.add_done_callback(self._write_done)
             return future
+
+    def _write_done(self, future):
+        with self._lock:
+            self._writes.discard(future)
 
     def call(self, factory, *, timeout):
         future = self.submit(factory)
@@ -130,9 +143,15 @@ class Runtime:
             thread = self._thread
             if thread is threading.current_thread():
                 raise RuntimeError("不能在应用循环内等待自身退出")
-            if self._loop is not None:
-                self._loop.call_soon_threadsafe(self._stop.set)
+            loop = self._loop
+            if loop is not None:
                 self._loop = None
+                self._resources.stopping.set()
+                writes = tuple(self._writes)
+        if loop is not None:
+            # 禁止新提交后，先等真实文件操作写回最终状态，再关闭应用循环。
+            wait(writes)
+            loop.call_soon_threadsafe(self._stop.set)
         if thread:
             thread.join()
 

@@ -11,6 +11,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
+from app.services import transfers
+from app.services.streams import SnapshotFeed
 from config import Config
 
 
@@ -20,6 +22,14 @@ class TaskExecution:
     current_file: str | None = None
     writes: int = 0
     attachments: frozenset[str] = frozenset()
+    stopped: bool = False
+
+    def check_stop(self):
+        with database() as connection:
+            self.stopped = bool(connection.execute(
+                "SELECT 1 FROM transfer_stops WHERE task=?", (self.task_id,)).fetchone())
+        if self.stopped:
+            raise ValueError("整理已停止，已写入的文件会保留")
 
 
 active_task = ContextVar("active_transfer_task", default=None)
@@ -50,6 +60,7 @@ def _task_connection(path, write):
             UNIQUE(actor, nonce))""")
         connection.execute("""CREATE TABLE IF NOT EXISTS reservations (
             task TEXT, path TEXT, subtree INTEGER, identity TEXT)""")
+        connection.execute("CREATE TABLE IF NOT EXISTS transfer_stops (task TEXT PRIMARY KEY)")
         if write:
             connection.execute("BEGIN IMMEDIATE")
         yield connection
@@ -107,7 +118,12 @@ def submit(actor, nonce, params, execute):
         connection.execute("""INSERT INTO tasks (id,actor,nonce,params,state,pid,source_directory)
             VALUES (?,?,?,?,?,?,?)""", (task, actor, nonce, payload, "queued", os.getpid(),
                                        source if os.path.isdir(source) else os.path.dirname(source)))
-    executor.submit(run, task, params, execute)
+        # 只提交、不等待。工作线程领取时必须重新取得写锁；队列拒绝则回滚任务和路径预留。
+        if transfers.enabled():
+            transfers.enqueue(task, execute)
+        else:
+            executor.submit(run, task, execute)
+    feed.notify()
     return task
 
 
@@ -118,28 +134,69 @@ def report(value=None, message=None):
             connection.execute("""UPDATE tasks SET revision=revision+1,
                 progress=COALESCE(?,progress),message=COALESCE(?,message) WHERE id=?""",
                                (value, message, task.task_id))
+        feed.notify()
 
 
-def run(task, params, execute):
+def interrupt_queued(task):
+    with database(True) as connection:
+        changed = connection.execute("""UPDATE tasks SET state='interrupted',revision=revision+1,message=?
+            WHERE id=? AND state='queued' AND pid=?""",
+            ("整理未开始，请重新提交", task, os.getpid())).rowcount
+        if changed:
+            connection.execute("DELETE FROM reservations WHERE task=?", (task,))
+    feed.notify()
+
+
+def request_stop(actor, task):
+    """只允许任务所有者取消排队任务或请求在下一个文件边界停止。"""
+    with database(True) as connection:
+        row = connection.execute("SELECT state FROM tasks WHERE actor=? AND id=?", (actor, task)).fetchone()
+        if not row or row[0] not in ("queued", "running"):
+            return False
+        if row[0] == "queued":
+            connection.execute("UPDATE tasks SET state='interrupted',revision=revision+1,message=? WHERE id=?",
+                               ("已取消排队", task))
+            connection.execute("DELETE FROM reservations WHERE task=?", (task,))
+        else:
+            connection.execute("INSERT OR IGNORE INTO transfer_stops VALUES (?)", (task,))
+            connection.execute("UPDATE tasks SET revision=revision+1,message=? WHERE id=?",
+                               ("已请求停止，等待当前文件处理完成", task))
+    feed.notify()
+    return True
+
+
+def run(task, execute):
+    while not run_once(task, execute):
+        time.sleep(0.5)
+
+
+def run_once(task, execute, stopping=None):
+    """返回 False 表示跨进程名额不足，调用者稍后重试。"""
+    if stopping is not None and stopping.is_set():
+        interrupt_queued(task)
+        return True
+    with database(True) as connection:
+        recover_interrupted(connection)
+        row = connection.execute("SELECT params FROM tasks WHERE id=? AND state='queued' AND pid=?",
+                                 (task, os.getpid())).fetchone()
+        if not row:
+            return True
+        if connection.execute("SELECT COUNT(*) FROM tasks WHERE state='running'").fetchone()[0] >= 2:
+            return False
+        params = json.loads(row[0])
+        source_identity = connection.execute(
+            "SELECT identity FROM reservations WHERE task=? AND path=?", (task, params["inpath"])).fetchone()
+        connection.execute("UPDATE tasks SET state='running',revision=revision+1 WHERE id=?", (task,))
+    feed.notify()
     execution = TaskExecution(task)
     token = active_task.set(execution)
     state, message = "failed", "整理中断，请回来源目录核对"
     try:
-        while True:
-            with database(True) as connection:
-                recover_interrupted(connection)
-                running = connection.execute("SELECT COUNT(*) FROM tasks WHERE state='running'").fetchone()[0]
-                if running < 2:
-                    source_identity = connection.execute(
-                        "SELECT identity FROM reservations WHERE task=? AND path=?",
-                        (task, params["inpath"])).fetchone()
-                    if not source_identity or source_identity[0] is None or source_identity[0] != identity(params["inpath"]):
-                        raise PathConflict("来源已移动或替换，请重新选择")
-                    connection.execute("UPDATE tasks SET state='running',revision=revision+1 WHERE id=?", (task,))
-                    break
-            time.sleep(0.5)
+        if not source_identity or source_identity[0] is None or source_identity[0] != identity(params["inpath"]):
+            raise PathConflict("来源已移动或替换，请重新选择")
         if canonical(params["inpath"]) != params["inpath"]:
             raise PathConflict("来源路径已变化")
+        execution.check_stop()
         result = execute(params)
         state = "succeeded" if result.get("retcode") == 0 else "failed"
         message = result.get("retmsg")
@@ -151,6 +208,8 @@ def run(task, params, execute):
         try:
             if state == "failed" and execution.writes:
                 state = "partial"
+            elif execution.stopped:
+                state = "interrupted"
             failed_path = execution.current_file if state != "succeeded" else None
             source = params["inpath"]
             source_removed = state == "succeeded" and not os.path.exists(source)
@@ -161,27 +220,43 @@ def run(task, params, execute):
                 connection.execute("""UPDATE tasks SET state=?,message=?,failed_path=?,revision=revision+1
                     WHERE id=?""", (state, message, failed_path, task))
                 connection.execute("DELETE FROM reservations WHERE task=?", (task,))
+                connection.execute("DELETE FROM transfer_stops WHERE task=?", (task,))
         finally:
             active_task.reset(token)
             from app.db import close_db
             close_db()
+            feed.notify()
+    return True
 
 
-def recover_interrupted(connection):
-    if os.name != "posix":
-        return
+def recover_startup():
+    # 容器重启后可能复用相同 PID，启动服务前核对上一次遗留的任务。
+    if os.path.exists(os.path.join(Config().get_config_path(), "transfer-tasks.sqlite3")):
+        with database(True) as connection:
+            recover_interrupted(connection, startup=True)
+
+
+def recover_interrupted(connection, startup=False):
     for task, pid in connection.execute(
             "SELECT id,pid FROM tasks WHERE state IN ('queued','running')").fetchall():
         if pid == os.getpid():
+            if not startup:
+                continue
+        elif os.name == "posix":
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                continue
+            else:
+                continue
+        else:
             continue
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            connection.execute("""UPDATE tasks SET state='interrupted',revision=revision+1,
+        connection.execute("DELETE FROM transfer_stops WHERE task=?", (task,))
+        connection.execute("""UPDATE tasks SET state='interrupted',revision=revision+1,
                 message=? WHERE id=?""", ("执行进程已结束，请核对来源及目标目录", task))
-            connection.execute("DELETE FROM reservations WHERE task=?", (task,))
-        except PermissionError:
-            continue
+        connection.execute("DELETE FROM reservations WHERE task=?", (task,))
 
 
 def tasks(actor):
@@ -209,3 +284,11 @@ def occupy(*paths):
         if not task:
             with database(True) as connection:
                 connection.execute("DELETE FROM reservations WHERE task=?", (owner,))
+
+
+def _snapshots(actors):
+    return {actor: json.dumps(list(tasks(actor)), ensure_ascii=False) for actor in actors}
+
+
+# 进程内写入主动通知，低频补偿其他进程的变化。
+feed = SnapshotFeed(_snapshots, interval=5)

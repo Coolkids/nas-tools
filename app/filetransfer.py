@@ -574,6 +574,7 @@ class FileTransfer:
         assigned = set()
         for source in sorted(task.attachments):
             task.current_file = source
+            task.check_stop()
             name = os.path.basename(source)
             stem, suffix = os.path.splitext(name)
             index = 0
@@ -762,6 +763,10 @@ class FileTransfer:
         for file_item, media in Medias.items():
             if task := active_task.get():
                 task.current_file = file_item
+                try:
+                    task.check_stop()
+                except ValueError as error:
+                    return __finish_transfer(False, str(error))
                 writes_before = task.writes
             try:
                 # 总数量

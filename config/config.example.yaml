@@ -198,6 +198,10 @@ pt:
   async_rss: true
   # 媒体服务器和外部元数据的无登录态只读请求使用异步 HTTP
   async_external: true
+  # 下载进度按视图共享采集和推送
+  async_downloads: true
+  # 手动整理和定时转移共用文件执行池，整理进度按用户推送
+  async_transfers: true
   # 【内建索引器使用的站点】：只有在该站点列表中内建索引器搜索时才会使用
   indexer_sites:
   # 【远程搜索自动择优下载开关】：如开启则微信等渠道搜索后会自动择优选择一项下载，如不开启则需要手工点击进入WEB页面选择下载
