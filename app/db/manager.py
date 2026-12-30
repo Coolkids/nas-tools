@@ -1,10 +1,13 @@
 """延迟创建的统一业务数据库管理器。"""
 
 import copy
+import logging
+import sqlite3
+import traceback
 import os
 import time
 from contextlib import contextmanager
-from threading import RLock
+from threading import RLock, local
 
 from sqlalchemy import event
 from sqlalchemy.exc import DBAPIError
@@ -13,17 +16,22 @@ from sqlalchemy.orm import Session, scoped_session, sessionmaker
 from app.db.backends import create_backend
 from app.db.contracts import DatabaseStatus
 from app.db.models import validate_string_lengths
-from app.db.write_queue import SQLiteWriteQueue
+from app.db.sqlite_queue import SQLiteWriteQueue
 from app.utils.storage_jobs import STORAGE_JOBS
 
 
 TRANSACTION_DEPTH_KEY = "_nas_tools_database_transaction_depth"
 
 
+class SQLiteWriteBoundaryError(RuntimeError):
+    """入队前的会话不安全，由原调用方处理未提交的修改。"""
+
+
 class DatabaseManager:
     def __init__(self):
         self._lock = RLock()
         self._writes = SQLiteWriteQueue()
+        self._writer = local()
         self._engine = None
         self._backend = None
         self._settings = None
@@ -51,6 +59,9 @@ class DatabaseManager:
             "pool_acquisition_max_seconds": 0.0,
             "reported_rowcount": 0,
             "sqlite_busy_errors": 0,
+            "sqlite_busy_snapshot_errors": 0,
+            "sqlite_pending_write_conflicts": 0,
+            "sqlite_unguarded_writes": 0,
             "lock_conflict_errors": 0,
         }
 
@@ -128,6 +139,8 @@ class DatabaseManager:
             self._engine = engine
             self._settings = settings
             self._session_class = type(f"ManagedDatabaseSession{id(self)}", (Session,), {})
+            if backend.name == "sqlite":
+                event.listen(self._session_class, "after_begin", self._after_sqlite_begin)
             event.listen(self._session_class, "do_orm_execute", self._before_orm_execute)
             event.listen(self._session_class, "before_flush", self._before_flush)
             event.listen(self._session_class, "after_transaction_end", self._after_transaction_end)
@@ -214,7 +227,35 @@ class DatabaseManager:
             lock.__exit__(None, None, None)
             raise
 
+    @staticmethod
+    def _after_sqlite_begin(session, transaction, connection):
+        # 仅 add 对象不会占用连接。通过 session.connection() 查询也要识别旧快照。
+        session.info.setdefault("_sqlite_read_only", True)
+
+    def _reject_write(self, session, metric, message):
+        self._record_metric(metric)
+        # 日志仅含调用位置和对象数，不写入 SQL、参数或源码。
+        frames = traceback.extract_stack()[:-1]
+        caller = next((f for f in reversed(frames)
+                       if f.filename != __file__ and not f.filename.endswith("contextlib.py")
+                       and "sqlalchemy" not in f.filename), frames[-1])
+        logging.getLogger(__name__).warning(
+            "%s，位置 %s:%d，已有读快照 %s，新增 %d，修改 %d，删除 %d",
+            message, os.path.basename(caller.filename), caller.lineno,
+            session.info.get("_sqlite_read_only") is True,
+            len(session.new), len(session.dirty), len(session.deleted))
+        raise SQLiteWriteBoundaryError(message)
+
+    def _require_writer(self, session):
+        if self._backend.name != "sqlite" or STORAGE_JOBS.owns_exclusive_lock():
+            return
+        if not (self._writes.owns_slot() and session.info.get(TRANSACTION_DEPTH_KEY)):
+            self._reject_write(session, "sqlite_unguarded_writes",
+                               "SQLite 写入必须使用 DATABASE.transaction()")
+
     def _before_orm_execute(self, state):
+        if not state.is_select:
+            self._require_writer(state.session)
         self._guard_database_session(state.session)
         if self._backend.name == "sqlite":
             if state.is_select:
@@ -223,6 +264,7 @@ class DatabaseManager:
                 state.session.info["_sqlite_read_only"] = False
 
     def _before_flush(self, session, flush_context, instances):
+        self._require_writer(session)
         self._guard_database_session(session)
         if self._backend.name == "sqlite":
             session.info["_sqlite_read_only"] = False
@@ -303,6 +345,8 @@ class DatabaseManager:
                     or "database is locked" in message
                     or "database is busy" in message):
                 self._metrics["sqlite_busy_errors"] += 1
+                if code == sqlite3.SQLITE_BUSY_SNAPSHOT:
+                    self._metrics["sqlite_busy_snapshot_errors"] += 1
             arguments = getattr(original, "args", ())
             error_code = arguments[0] if arguments and isinstance(arguments[0], int) else None
             sqlstate = (getattr(original, "sqlstate", None)
@@ -378,30 +422,40 @@ class DatabaseManager:
         return create_backend(engine.dialect.name).release(engine)
 
     @contextmanager
-    def write_slot(self):
+    def write_slot(self, *, scope="session"):
         """Queue before opening the write snapshot, including reads used for decisions."""
         if self.backend.name != "sqlite" or STORAGE_JOBS.owns_exclusive_lock():
             yield
             return
+        # 仅允许同一事务复用写入资格，独立连接可能等待当前线程自己的写锁。
+        owner = getattr(self._writer, "scope", None)
+        if owner is not None:
+            if scope != owner or scope == "recognition":
+                raise RuntimeError("SQLite 禁止跨连接嵌套写事务")
+            yield
+            return
         if self._session.registry.has():
             session = self._session()
-            if session.info.get(TRANSACTION_DEPTH_KEY):
-                yield
-                return
-            # Release clean read snapshots before waiting. Keep instances
-            # attached so changes made inside the write transaction persist.
             tx = session.get_transaction()
-            clean_read = (tx is not None and tx.origin.name == "AUTOBEGIN"
-                          and session.info.get("_sqlite_read_only")
-                          and not session.in_nested_transaction()
-                          and not (session.new or session.dirty or session.deleted))
-            if clean_read:
-                session.rollback()
-            elif tx is None and session.identity_map:
-                # expire_on_commit=False otherwise reuses stale values across jobs.
+            if tx is not None:
+                read_only = session.info.get("_sqlite_read_only")
+                if read_only and (session.new or session.dirty or session.deleted):
+                    # 不丢弃调用者的修改，也不把旧快照带进队列。
+                    self._reject_write(session, "sqlite_pending_write_conflicts",
+                                       "SQLite 读快照中已有待写对象，请将查询和修改放入 DATABASE.transaction()")
+                if read_only is False or session.in_nested_transaction() or tx.origin.name != "AUTOBEGIN":
+                    raise SQLiteWriteBoundaryError("SQLite 排队前存在未结束的显式事务或写事务")
+                if read_only:
+                    session.rollback()
+            elif session.identity_map:
+                # 提交后保留的对象需在新事务内重新加载。
                 session.expire_all()
         with self._writes.enter():
-            yield
+            self._writer.scope = scope
+            try:
+                yield
+            finally:
+                self._writer.scope = None
 
     @contextmanager
     def read_transaction(self):

@@ -608,25 +608,18 @@ class DbHelper:
         else:
             begin_pos = (int(page) - 1) * int(rownum)
 
-        if search:
-            search = f"%{search}%"
-            matches = ((TRANSFERHISTORY.SOURCE_FILENAME.ilike(search))
-                       | (TRANSFERHISTORY.TITLE.ilike(search)))
-            count = self._db.query(TRANSFERHISTORY).filter(matches).count()
-            data = self._db.query(TRANSFERHISTORY).filter(matches).order_by(
+        # 查询后释放独立会话，避免海报请求占用快照或提前提交调用方的修改。
+        with self._db.database_manager.read_transaction() as reader:
+            query = reader.query(TRANSFERHISTORY)
+            if search:
+                pattern = f"%{search}%"
+                query = query.filter(TRANSFERHISTORY.SOURCE_FILENAME.ilike(pattern)
+                                     | TRANSFERHISTORY.TITLE.ilike(pattern))
+            count = query.count()
+            data = query.order_by(
                 case((TRANSFERHISTORY.DATE.is_(None), 1), else_=0).asc(),
                 TRANSFERHISTORY.DATE.desc(), TRANSFERHISTORY.ID.desc()
             ).limit(int(rownum)).offset(begin_pos).all()
-            # 页面随后可能逐条请求 TMDB 海报；释放只读事务，避免网络等待占住 SQLite 快照。
-            self._db.commit()
-            return count, data
-        else:
-            count = self._db.query(TRANSFERHISTORY).count()
-            data = self._db.query(TRANSFERHISTORY).order_by(
-                case((TRANSFERHISTORY.DATE.is_(None), 1), else_=0).asc(),
-                TRANSFERHISTORY.DATE.desc(), TRANSFERHISTORY.ID.desc()
-            ).limit(int(rownum)).offset(begin_pos).all()
-            self._db.commit()
             return count, data
 
     def get_transfer_path_by_id(self, logid):

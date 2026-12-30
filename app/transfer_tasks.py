@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from config import Config
 
+
 @dataclass
 class TaskExecution:
     task_id: str
@@ -31,7 +32,16 @@ class PathConflict(ValueError):
 
 @contextmanager
 def database(write=False):
-    connection = sqlite3.connect(os.path.join(Config().get_config_path(), "transfer-tasks.sqlite3"), timeout=15)
+    from app.db.sqlite_queue import file_queue
+
+    path = os.path.join(Config().get_config_path(), "transfer-tasks.sqlite3")
+    with file_queue(path).enter(), _task_connection(path, write) as connection:
+        yield connection
+
+
+@contextmanager
+def _task_connection(path, write):
+    connection = sqlite3.connect(path, timeout=15)
     try:
         connection.execute("""CREATE TABLE IF NOT EXISTS tasks (
             id TEXT PRIMARY KEY, actor TEXT, nonce TEXT, params TEXT, state TEXT,

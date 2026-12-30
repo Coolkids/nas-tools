@@ -22,7 +22,7 @@ from app.utils.storage_jobs import STORAGE_JOBS
 @contextmanager
 def _jobstore_access(*, write=True):
     # JobStore 使用 Core SQL，也需遵守数据库备份、迁移和恢复的维护锁。
-    slot = DATABASE.write_slot() if write else nullcontext()
+    slot = DATABASE.write_slot(scope="scheduler") if write else nullcontext()
     with slot, DATABASE.shared_maintenance_lock(timeout=2):
         if STORAGE_JOBS.maintenance_gate("database"):
             raise RuntimeError("数据库正在维护，暂不读写定时任务")
@@ -100,6 +100,17 @@ class DatabaseJobStore(SQLAlchemyJobStore):
         pass
 
 
+def _sqlite_jobstore_method(method):
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        if DATABASE.backend.name != "sqlite":
+            return method(self, *args, **kwargs)
+        with _jobstore_access():
+            return method(self, *args, **kwargs)
+
+    return guarded
+
+
 class PersistentBackgroundScheduler(BackgroundScheduler):
     """暂停加载持久任务，合并当前配置后恢复运行，保留已有 next_run_time。"""
 
@@ -152,13 +163,17 @@ class PersistentBackgroundScheduler(BackgroundScheduler):
             self._configured_ids.add(id)
             return job
 
-    def remove_job(self, job_id, jobstore=None):
-        # Hot refresh can remove a job directly, outside reconcile_jobs.
-        # Acquire the writer slot before APScheduler takes _jobstores_lock.
-        if DATABASE.backend.name == "sqlite":
-            with _jobstore_access():
-                return super().remove_job(job_id, jobstore)
-        return super().remove_job(job_id, jobstore)
+    # 查看列表时 APScheduler 也可能删除反序列化失败的任务。
+    # 先取得写入资格，再由父类获取调度器内部锁。
+    get_jobs = _sqlite_jobstore_method(BackgroundScheduler.get_jobs)
+    print_jobs = _sqlite_jobstore_method(BackgroundScheduler.print_jobs)
+    add_job = _sqlite_jobstore_method(BackgroundScheduler.add_job)
+    modify_job = _sqlite_jobstore_method(BackgroundScheduler.modify_job)
+    remove_job = _sqlite_jobstore_method(BackgroundScheduler.remove_job)
+    remove_all_jobs = _sqlite_jobstore_method(BackgroundScheduler.remove_all_jobs)
+    resume_job = _sqlite_jobstore_method(BackgroundScheduler.resume_job)
+    pause_job = _sqlite_jobstore_method(BackgroundScheduler.pause_job)
+    reschedule_job = _sqlite_jobstore_method(BackgroundScheduler.reschedule_job)
 
     def reconcile_jobs(self):
         """仅移除当前配置已删除或停用的任务，停止服务不会清空 JobStore。"""

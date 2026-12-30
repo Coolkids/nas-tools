@@ -75,13 +75,18 @@ class RecognitionRepository:
 
     @contextmanager
     def transaction(self, lock=True, *, write=False):
-        slot = self.manager.write_slot() if lock or write else nullcontext()
+        slot = self.manager.write_slot(scope="recognition") if lock or write else nullcontext()
         with slot, self.manager.shared_maintenance_lock():
             from app.media.recognition.admission import upgrade_gate
             if upgrade_gate() and not STORAGE_JOBS.owns_exclusive_lock():
                 raise RuntimeError("recognition schema upgrade in progress")
             if STORAGE_JOBS.maintenance_gate("database") and not STORAGE_JOBS.owns_exclusive_lock():
                 raise RuntimeError("database maintenance in progress")
+            if not lock and not write and self.manager.backend.name == "sqlite":
+                # 只读路径沿用受管理的会话，阻止误执行更新或自动刷写。
+                with self.manager.read_transaction() as reader:
+                    yield reader, None
+                return
             with Session(self.manager.engine, expire_on_commit=False) as session, session.begin():
                 state = None
                 if lock:

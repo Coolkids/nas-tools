@@ -8,7 +8,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.db.models import (Base, MEDIA_SYNC_LEGACY_GENERATION, MEDIASYNCITEMS,
                            MEDIASYNCSYNCJOB, MEDIASYNCSTATISTIC)
-from app.db.manager import DATABASE
+from app.db.manager import DATABASE, SQLiteWriteBoundaryError
 from app.utils.storage_jobs import STORAGE_JOBS
 from app.utils import ExceptionUtils
 
@@ -66,6 +66,8 @@ class MediaDb:
                     PATH=iteminfo.get("path")
                 ))
             return True
+        except SQLiteWriteBoundaryError:
+            raise
         except Exception as e:
             ExceptionUtils.exception_traceback(e)
             self.session.rollback()
@@ -490,6 +492,8 @@ class MediaDb:
                 if rows:
                     self.insert_many(server_type, items)
             return len(rows)
+        except SQLiteWriteBoundaryError:
+            raise
         except Exception as e:
             ExceptionUtils.exception_traceback(e)
             self.session.rollback()
@@ -515,6 +519,8 @@ class MediaDb:
                         query = query.filter(MEDIASYNCITEMS.LIBRARY == library)
                     query.delete(synchronize_session=False)
             return True
+        except SQLiteWriteBoundaryError:
+            raise
         except Exception as e:
             ExceptionUtils.exception_traceback(e)
             self.session.rollback()
@@ -541,6 +547,8 @@ class MediaDb:
                 else:
                     session.add(MEDIASYNCSTATISTIC(SERVER=server_type, **values))
             return True
+        except SQLiteWriteBoundaryError:
+            raise
         except Exception as e:
             ExceptionUtils.exception_traceback(e)
             self.session.rollback()

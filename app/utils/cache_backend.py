@@ -20,6 +20,7 @@ from threading import RLock, local
 import redis
 import valkey
 from cachelib import FileSystemCache, RedisCache, SimpleCache, ValkeyCache
+
 from app.utils.storage_jobs import STORAGE_JOBS
 from app.utils.cache_atomic import AtomicCacheMixin, V3_NAMESPACES
 
@@ -244,6 +245,13 @@ class _SQLiteCache:
 
     @contextmanager
     def _connection(self):
+        from app.db.sqlite_queue import file_queue
+
+        with file_queue(self._path).enter(), self._reader() as connection:
+            yield connection
+
+    @contextmanager
+    def _reader(self):
         connection = self._connect()
         try:
             yield connection
@@ -264,24 +272,25 @@ class _SQLiteCache:
         return record
 
     def get(self, key, cleanup=True):
-        with self._connection() as connection:
+        with self._reader() as connection:
             row = connection.execute(
                 "SELECT payload, expires FROM cache_entries_v2 WHERE namespace=? AND cache_key=?",
                 (self.namespace, key)).fetchone()
             if row is None:
                 return None
-            if row[1] is not None and row[1] <= time.time():
-                if cleanup:
-                    connection.execute("DELETE FROM cache_entries_v2 WHERE namespace=? AND cache_key=?",
-                                       (self.namespace, key))
+        if row[1] is not None and row[1] <= time.time():
+            if not cleanup:
                 return None
+        else:
             try:
                 return self._decode(row[0])
             except Exception:
                 logger.warning("忽略损坏的 SQLite 缓存条目：%s", self.namespace)
-                connection.execute("DELETE FROM cache_entries_v2 WHERE namespace=? AND cache_key=?",
-                                   (self.namespace, key))
-                return None
+        # 等待写入期间可能已刷新，只删除读取到的旧版本。
+        with self._connection() as connection:
+            connection.execute("""DELETE FROM cache_entries_v2 WHERE namespace=? AND cache_key=?
+                                AND payload=? AND expires IS ?""", (self.namespace, key, *row))
+        return None
 
     def set(self, key, record, timeout=None):
         self._cleanup_expired()
@@ -325,7 +334,7 @@ class _SQLiteCache:
 
     def records(self, strict=False):
         now = time.time()
-        with self._connection() as connection:
+        with self._reader() as connection:
             cursor = connection.execute(
                 "SELECT cache_key, payload FROM cache_entries_v2 WHERE namespace=? "
                 "AND (expires IS NULL OR expires>?) ORDER BY rowid", (self.namespace, now))
@@ -343,7 +352,7 @@ class _SQLiteCache:
 
     def stats(self):
         now = time.time()
-        with self._connection() as connection:
+        with self._reader() as connection:
             return connection.execute(
                 "SELECT COUNT(*), COALESCE(SUM(length(payload)), 0) FROM cache_entries_v2 "
                 "WHERE namespace=? AND (expires IS NULL OR expires>?)",

@@ -284,7 +284,15 @@ class StorageJobStore:
 
     @contextmanager
     def _connection(self):
+        from app.db.sqlite_queue import file_queue
+
         path = self._database_path()
+        # 每次打开都可能初始化或升级表结构。
+        with file_queue(path).enter(), self._open_connection(path) as connection:
+            yield connection
+
+    @contextmanager
+    def _open_connection(self, path):
         directory = os.path.dirname(path)
         os.makedirs(directory, mode=0o700, exist_ok=True)
         try:

@@ -6,7 +6,7 @@ import time
 from sqlalchemy import text
 
 from app.db.models import Base
-from app.db.manager import DATABASE, TRANSACTION_DEPTH_KEY
+from app.db.manager import DATABASE, SQLiteWriteBoundaryError, TRANSACTION_DEPTH_KEY
 from app.utils import ExceptionUtils, PathUtils
 from config import Config
 
@@ -206,6 +206,8 @@ class DbPersist(object):
                     with nullcontext() if batches else DATABASE.transaction():
                         ret = f(*args, **kwargs)
                     return True if ret is None else ret
+                except SQLiteWriteBoundaryError:
+                    raise
                 except Exception as e:
                     if nested:
                         # 保持外层事务单元的原子性，并由外层调用者负责回滚。
