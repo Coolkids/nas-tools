@@ -545,14 +545,9 @@ class RecognitionCoordinator:
             {"output": asdict(episode), "source": episode.source})
         if (provided is None and self.rec["query"].get("episode_details_enabled")
                 and identity.media_type == "tv" and episode.episodes):
-            from concurrent.futures import ThreadPoolExecutor
             stage = budget.stage("episode", self.rec["timeouts"].get("episode_ms"))
-            def load_episode(number):
-                return number, client.episode(identity.tmdb_id, episode.season, number, language, cache=cache, budget=stage)
-            with ThreadPoolExecutor(max_workers=min(len(episode.episodes), self.rec["query"]["tmdb_concurrency"]),
-                                    thread_name_prefix="recognition-episodes") as executor:
-                episodes = dict(executor.map(load_episode, episode.episodes,
-                    buffersize=self.rec["query"]["tmdb_concurrency"]))
+            episodes = client.episodes(identity.tmdb_id, episode.season, episode.episodes, language,
+                                       cache=cache, budget=stage)
             parsed_meta.recognition_episode_details = episodes
             trace.emit("episode", "episode_details_completed", "success", {"episodes": list(episodes)})
         budget.check()

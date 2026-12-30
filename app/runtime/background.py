@@ -19,7 +19,7 @@ class BackgroundBusy(RuntimeError):
     pass
 
 
-async def run_sync(func, *args):
+async def run_sync(resources, func, *args):
     """同步业务可能再提交搜索，不能占用搜索解析所依赖的工作池。"""
     def invoke():
         from app.db import close_db
@@ -28,7 +28,8 @@ async def run_sync(func, *args):
         finally:
             close_db()
 
-    return await asyncio.to_thread(invoke)
+    async with resources.background_sync_slots:
+        return await asyncio.to_thread(invoke)
 
 
 async def run_job(resources, group, factory):

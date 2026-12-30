@@ -343,13 +343,14 @@ class WebAction:
             "/utf": ("unidentification", "重新识别"),
         }
         if msg not in commands:
-            runtime.dispatch("message", lambda _: run_sync(search_media_by_message, msg, in_from, user_id, user_name))
+            runtime.dispatch("message", lambda resources: run_sync(
+                resources, search_media_by_message, msg, in_from, user_id, user_name))
             return
         name, description = commands[msg]
 
         async def execute(resources):
             try:
-                await run_sync(lambda: Message().send_channel_msg(
+                await run_sync(resources, lambda: Message().send_channel_msg(
                     channel=in_from, title=f"正在运行 {description} ...", user_id=user_id))
             except Exception as error:
                 log.warn(f"【消息】命令回执失败：{type(error).__name__}")
@@ -380,7 +381,7 @@ class WebAction:
                 "truncate_rsshistory": lambda: WebAction().truncate_rsshistory({}),
                 "unidentification": lambda: WebAction().unidentification(),
             }
-            await run_sync(actions[name])
+            await run_sync(resources, actions[name])
 
     @staticmethod
     def set_config_value(cfg, cfg_key, cfg_value):
@@ -3041,7 +3042,8 @@ class WebAction:
         开始媒体库同步
         """
         try:
-            runtime.dispatch("mediasync", lambda _: run_sync(lambda: MediaServer().sync_mediaserver()))
+            runtime.dispatch("mediasync", lambda resources: run_sync(
+                resources, lambda: MediaServer().sync_mediaserver()))
         except BackgroundBusy as error:
             return {"code": -1, "msg": str(error)}
         return {"code": 0}

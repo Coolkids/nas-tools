@@ -5,9 +5,9 @@ import hashlib
 import json
 import time
 import uuid
-from threading import Event, Thread
+import asyncio
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 
 from app.media.recognition.contracts import CacheEnvelope, IdentityEntry
 from app.media.recognition.records import recognition_abort_reason, recognition_config, recognition_remaining_seconds
@@ -19,9 +19,13 @@ DEFAULT_TTLS = {"identity": 0, "search": 86400, "detail": 604800, "episode": 259
 _hit_scope = ContextVar("recognition_v3_cache_hits", default=None)
 
 
+def current_cache_hits():
+    return _hit_scope.get()
+
+
 @contextmanager
-def cache_hit_scope():
-    token = _hit_scope.set(set())
+def cache_hit_scope(hits=None):
+    token = _hit_scope.set(set() if hits is None else hits)
     try:
         yield
     finally:
@@ -103,15 +107,15 @@ class CacheRepository:
         return self.store.envelope_put(self.namespace(layer), key, value,
             expected=asdict(expected) if isinstance(expected, CacheEnvelope) else expected, owner=owner, fence=fence)
 
-    def load(self, layer, key, loader, *, cancellation=None, budget=None, lease_seconds=30,
-             ttl_for_payload=None, validator=None, **put_options):
+    async def load_async(self, layer, key, loader, *, cancellation=None, budget=None, lease_seconds=30,
+                         ttl_for_payload=None, validator=None, **put_options):
         """共享存储支持跨进程 singleflight；内存缓存仅限当前进程。"""
         if cancellation is not None:
             cancellation.check()
         if budget is not None:
             budget.check()
         if not self.enabled():
-            return loader()
+            return await loader()
         namespace, owner = self.namespace(layer), uuid.uuid4().hex
         def usable(cached):
             return (cached is not None and not cached.needs_revalidation and
@@ -122,46 +126,51 @@ class CacheRepository:
                 cancellation.check()
             if budget is not None:
                 budget.check()
-            cached = self.get(layer, key, hit=not waited)
+            cached = await asyncio.to_thread(self.get, layer, key, hit=not waited)
             if usable(cached):
                 return cached.payload
-            fence = self.store.lease_acquire(namespace, key, owner, lease_seconds)
-            if fence:
-                stopped = Event()
-                def heartbeat():
-                    while not stopped.wait(max(0.01, lease_seconds/3)):
-                        try:
-                            if not self.store.lease_renew(namespace, key, owner, fence, lease_seconds):
-                                return
-                        except Exception:
-                            return
-                renewal = Thread(target=heartbeat, name="recognition-cache-lease", daemon=True)
-                renewal.start()
-                try:
-                    # 在 get 和 acquire 之间，可能已有值被发布。
-                    cached = self.get(layer, key, hit=False)
-                    if usable(cached):
-                        return cached.payload
-                    payload = loader()
-                    if cancellation is not None:
-                        cancellation.check()
-                    if budget is not None:
-                        budget.check()
-                    options = dict(put_options)
-                    if ttl_for_payload is not None:
-                        options["ttl"] = ttl_for_payload(payload)
-                    # 通过同一栅栏替换无效数据，但不
-                    # 删除数据（删除操作也会使租约失效）。旧值
-                    # 可能在 I/O 期间过期；有效栅栏仍允许我们
-                    # 发布结果。较新的所有者始终具有优先权。
-                    self.put(layer, key, payload, owner=owner, fence=fence, **options)
-                    return payload
-                finally:
-                    stopped.set()
-                    renewal.join(timeout=1)
-                    self.store.lease_release(namespace, key, owner, fence)
-            time.sleep(0.02)
-            waited = True
+            acquire = asyncio.get_running_loop().run_in_executor(
+                None, copy_context().run, self.store.lease_acquire, namespace, key, owner, lease_seconds)
+            try:
+                fence = await asyncio.shield(acquire)
+            except asyncio.CancelledError:
+                # 被取消时，后台存储仍可能成功取得租约。
+                fence = await acquire
+                if fence:
+                    await asyncio.to_thread(self.store.lease_release, namespace, key, owner, fence)
+                raise
+            if not fence:
+                await asyncio.sleep(0.02)
+                waited = True
+                continue
+
+            async def heartbeat():
+                while True:
+                    await asyncio.sleep(max(0.01, lease_seconds / 3))
+                    if not await asyncio.to_thread(self.store.lease_renew, namespace, key, owner, fence, lease_seconds):
+                        return
+
+            renewal = asyncio.create_task(heartbeat())
+            try:
+                # 在首次读取和获得租约之间，其他进程可能已发布结果。
+                cached = await asyncio.to_thread(self.get, layer, key, hit=False)
+                if usable(cached):
+                    return cached.payload
+                payload = await loader()
+                if cancellation is not None:
+                    cancellation.check()
+                if budget is not None:
+                    budget.check()
+                options = dict(put_options)
+                if ttl_for_payload is not None:
+                    options["ttl"] = ttl_for_payload(payload)
+                # 仅允许持有当前栅栏的请求发布结果。
+                await asyncio.to_thread(self.put, layer, key, payload, owner=owner, fence=fence, **options)
+                return payload
+            finally:
+                renewal.cancel()
+                await asyncio.gather(renewal, return_exceptions=True)
+                await asyncio.to_thread(self.store.lease_release, namespace, key, owner, fence)
 
     def clear(self, layer):
         return self.store.envelope_clear(self.namespace(layer))

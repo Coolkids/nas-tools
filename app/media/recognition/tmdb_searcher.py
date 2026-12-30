@@ -1,7 +1,8 @@
 """有界地编排查询、分页和详情请求；只有工作进程执行 I/O。"""
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+
+from app.media.recognition.async_bridge import bounded_map, run_tmdb
 from app.media.recognition.budget import BudgetExceeded, RecognitionCancelled
 from app.media.recognition.candidate_merger import merge_candidates
 from app.media.recognition.ranker import official_titles, title_match
@@ -34,13 +35,14 @@ class TMDBSearcher:
         coverage_issues = [{"query_id": item.query_id, "query": item.query, "reason": item.budget_reason}
                            for item in plan.skipped]
         initial_attempts = self.client.http_attempt_count
-        def consume(item):
+
+        async def consume(item):
             rows, consumed, complete, failures = [], 0, True, []
             result_limit = query.get("max_results_per_query", 100)
             for page in range(1, query["max_pages_per_query"]+1):
                 try:
                     stage.check()
-                    response = self.client.search(item, page, cache=cache, budget=stage)
+                    response = await self.client.search_async(item, page, cache=cache, budget=stage)
                 except (TMDBRequestError, BudgetExceeded, RecognitionCancelled) as error:
                     failures.append({"query_id": item.query_id, "page": page, "error": str(error)})
                     complete = False
@@ -82,26 +84,17 @@ class TMDBSearcher:
                 if failures:
                     issue["error"] = failures[-1]["error"]
             return rows, complete, failures, issue
-        workers = max(1, min(query["tmdb_concurrency"], len(plan.items)))
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="recognition-query") as executor:
-            futures = {executor.submit(consume, item): item for item in plan.items}
-            for future in as_completed(futures):
-                item = futures[future]
-                try:
-                    rows, complete, failures, issue = future.result()
-                    responses.extend(rows)
-                    errors.extend(failures)
-                    partial = partial or not complete
-                    if issue is not None:
-                        if issue["reason"] == "QUERY_RESULT_LIMIT_DISCARDED":
-                            discarded_queries.append(issue)
-                        else:
-                            coverage_issues.append(issue)
-                except (TMDBRequestError, BudgetExceeded, RecognitionCancelled) as error:
-                    errors.append({"query_id": item.query_id, "error": str(error)})
-                    coverage_issues.append({"query_id": item.query_id, "query": item.query,
-                        "reason": "QUERY_REQUEST_FAILED", "error": str(error)})
-                    partial = True
+
+        limit = query["tmdb_concurrency"]
+        for rows, complete, failures, issue in run_tmdb(bounded_map, plan.items, limit, consume):
+            responses.extend(rows)
+            errors.extend(failures)
+            partial = partial or not complete
+            if issue is not None:
+                if issue["reason"] == "QUERY_RESULT_LIMIT_DISCARDED":
+                    discarded_queries.append(issue)
+                else:
+                    coverage_issues.append(issue)
         responses.sort(key=lambda value: (value.query_id, value.page))
         candidates = merge_candidates(responses, plan)
         titles = [name for p in parses if p.status == "success" for value in (p.title, p.secondary_title, *p.aliases) for name in title_variants(value)]
@@ -109,20 +102,26 @@ class TMDBSearcher:
             return (-max((title_match(a, b)[0] for a in titles for b in official_titles(c)), default=0), c.media_type, c.tmdb_id)
         selected = sorted((c for c in candidates if not (self.settings["matching"]["adult_policy"] == "exclude" and c.search_fields.get("adult") is True)),
                           key=priority)[:query["detail_top_k"]]
+
+        async def detail(candidate):
+            try:
+                return await self.client.detail_async(candidate.media_type, candidate.tmdb_id,
+                                                      cache=cache, budget=stage)
+            except (TMDBRequestError, BudgetExceeded, RecognitionCancelled) as error:
+                return error
+
         detail_complete = True
-        with ThreadPoolExecutor(max_workers=max(1, min(query["tmdb_concurrency"], len(selected))), thread_name_prefix="recognition-details") as executor:
-            futures = {executor.submit(self.client.detail, c.media_type, c.tmdb_id, cache=cache, budget=stage): c for c in selected}
-            for future in as_completed(futures):
-                candidate = futures[future]
-                try:
-                    candidate.detail_fields = {**future.result(), "_verified": True}
-                    candidate.title = candidate.detail_fields["title" if candidate.media_type == "movie" else "name"]
-                except (TMDBRequestError, BudgetExceeded, RecognitionCancelled) as error:
-                    candidate.detail_fields = {"_error": str(error)}
-                    errors.append({"media_type": candidate.media_type, "id": candidate.tmdb_id, "error": str(error)})
-                    detail_complete = False
-                    coverage_issues.append({"media_type": candidate.media_type, "tmdb_id": candidate.tmdb_id,
-                        "reason": "TMDB_DETAIL_FAILED", "error": str(error)})
+        details = run_tmdb(bounded_map, selected, limit, detail)
+        for candidate, result in zip(selected, details):
+            if isinstance(result, Exception):
+                candidate.detail_fields = {"_error": str(result)}
+                errors.append({"media_type": candidate.media_type, "id": candidate.tmdb_id, "error": str(result)})
+                detail_complete = False
+                coverage_issues.append({"media_type": candidate.media_type, "tmdb_id": candidate.tmdb_id,
+                    "reason": "TMDB_DETAIL_FAILED", "error": str(result)})
+            else:
+                candidate.detail_fields = {**result, "_verified": True}
+                candidate.title = candidate.detail_fields["title" if candidate.media_type == "movie" else "name"]
         return SearchBatch(tuple(responses), tuple(candidates), "partial" if partial or not detail_complete else "complete",
             tuple(sorted(errors, key=lambda value: str(sorted(value.items())))), len(plan.items),
             self.client.http_attempt_count-initial_attempts, detail_complete,

@@ -1,17 +1,16 @@
 """显式指定 TMDB 参数，监管 I/O，校验缓存并限制重试次数。"""
 
-from dataclasses import dataclass, field
+import asyncio
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-import hashlib
-import json
 import math
 import re
 from threading import Lock
 import time
 from urllib.parse import urlsplit
-from requests import Response
 
+from app.media.recognition.async_bridge import bounded_map, run_tmdb
 from app.media.recognition.budget import RecognitionBudget, effective_deadline_reason
 from app.media.recognition.cache_repository import CacheRepository
 from app.media.recognition.contracts import SearchResponse
@@ -30,7 +29,7 @@ class RateLimiter:
     def __init__(self, qps):
         self.interval, self.next_at, self.lock = 1/float(qps), 0, Lock()
 
-    def acquire(self, budget):
+    async def acquire(self, budget):
         while True:
             budget.check()
             with self.lock:
@@ -38,18 +37,18 @@ class RateLimiter:
                 if delay <= 0:
                     self.next_at = time.monotonic()+self.interval
                     return
-            wait_budget(budget, delay)
+            await wait_budget(budget, delay)
 
 
 _rates, _rates_lock = {}, Lock()
 
 
-def wait_budget(budget, delay):
+async def wait_budget(budget, delay):
     end = time.monotonic()+max(0, delay)
     while time.monotonic() < end:
         budget.check()
         left = budget.remaining_seconds()
-        time.sleep(max(0, min(0.05, end-time.monotonic(), left if left is not None else 0.05)))
+        await asyncio.sleep(max(0, min(0.05, end-time.monotonic(), left if left is not None else 0.05)))
     budget.check()
 
 
@@ -127,7 +126,38 @@ class TMDBClient:
             raise TMDBRequestError("tmdb_invalid_detail_response")
         return payload
 
-    def request(self, path, params, *, layer="search", cache=True, expected_id=None, budget=None):
+    async def _dispatch(self, path, params, stage):
+        # 进程启动和池锁都可能阻塞。提交时重新计算剩余时间，排队不能延长预算。
+        def submit():
+            stage.check()
+            left = stage.remaining_seconds()
+            queue_ms = self.settings["timeouts"].get("queue_ms")
+            item = WorkItem("http", {
+                "url": self.base_url + path, "params": {**params, "api_key": self.api_key},
+                "timeout": left, "verify": True, "proxies": self.proxies, "allow_redirects": False,
+            })
+            return (self.runtime or get_runtime()).submit("tmdb", item,
+                deadline=time.monotonic() + left if left is not None else None,
+                cancellation=self.budget.cancellation, deadline_reason=effective_deadline_reason(stage),
+                queue_deadline=time.monotonic() + queue_ms / 1000 if queue_ms is not None else None)
+
+        pending = asyncio.get_running_loop().run_in_executor(None, submit)
+        try:
+            work = await asyncio.shield(pending)
+            return await asyncio.shield(asyncio.wrap_future(work))
+        except ResourceBusy:
+            raise TMDBRequestError("tmdb_busy") from None
+        except asyncio.CancelledError:
+            # 即使取消发生在提交过程中，也要取回句柄，等待实际释放进程名额。
+            work = await pending
+            work.cancel()
+            await asyncio.wrap_future(work)
+            raise
+
+    def request(self, path, params, **options):
+        return run_tmdb(self.request_async, path, params, **options)
+
+    async def request_async(self, path, params, *, layer="search", cache=True, expected_id=None, budget=None):
         if not path.startswith("/") or "?" in path or ".." in path:
             raise ValueError("invalid_tmdb_path")
         started = time.monotonic()
@@ -152,29 +182,18 @@ class TMDBClient:
             except TMDBRequestError:
                 return False
             return True
-        if cache:
-            stage.check()
-            existing = self.cache.get(layer, key)
-            if existing is not None and not existing.needs_revalidation and cached_valid(existing.payload):
-                return TMDBResult(existing.payload, key_params, cache_source="cache")
+
         retries = 0
-        def load():
-            nonlocal retries
+        loaded = False
+
+        async def load():
+            nonlocal retries, loaded
+            loaded = True
             retry_max = self.settings["query"]["tmdb_retry_max"]
             for attempt in range(retry_max+1):
                 stage.check()
-                self.rate.acquire(stage)
-                left = stage.remaining_seconds()
-                try:
-                    result = (self.runtime or get_runtime()).submit("tmdb", WorkItem("http", {
-                        "url": self.base_url+path, "params": {**params, "api_key": self.api_key},
-                        "timeout": left, "verify": True, "proxies": self.proxies, "allow_redirects": False}),
-                        deadline=time.monotonic()+left if left is not None else None,
-                        cancellation=self.budget.cancellation, deadline_reason=effective_deadline_reason(stage),
-                        queue_deadline=(time.monotonic()+self.settings["timeouts"]["queue_ms"]/1000
-                                        if self.settings["timeouts"].get("queue_ms") is not None else None)).result()
-                except ResourceBusy:
-                    raise TMDBRequestError("tmdb_busy") from None
+                await self.rate.acquire(stage)
+                result = await self._dispatch(path, params, stage)
                 if result.dispatched_at is not None:
                     with self._counter_lock:
                         self.http_attempt_count += 1
@@ -187,57 +206,74 @@ class TMDBClient:
                 if result.status != "success":
                     if attempt < retry_max:
                         retries += 1
-                        wait_budget(stage, min(2**attempt, 10))
+                        await wait_budget(stage, min(2**attempt, 10))
                         continue
                     raise TMDBRequestError("tmdb_network_error")
                 value, status = result.value, result.value["status"]
                 if status == 429 or status >= 500:
                     if attempt < retry_max:
                         retries += 1
-                        wait_budget(stage, retry_after(value["headers"], attempt))
+                        await wait_budget(stage, retry_after(value["headers"], attempt))
                         continue
                 if status != 200:
                     raise TMDBRequestError(f"tmdb_http_{status}", status,
                         retry_after(value["headers"], attempt) if status == 429 or status >= 500 else None)
                 try:
-                    payload = strict_json_loads(value["content"])
+                    payload = await asyncio.to_thread(strict_json_loads, value["content"])
                 except (ValueError, TypeError):
                     raise TMDBRequestError("tmdb_invalid_json") from None
                 return validate(payload)
             raise TMDBRequestError("tmdb_retry_exhausted")
         if cache:
-            payload = self.cache.load(layer, key, load, cancellation=self.budget.cancellation,
+            payload = await self.cache.load_async(layer, key, load, cancellation=self.budget.cancellation,
                 budget=stage, request_params=key_params, validator=cached_valid,
                 ttl_for_payload=lambda value: 60 if layer == "search" and not value["results"] else None)
         else:
-            payload = load()
+            payload = await load()
         stage.check()
         validate(payload)
-        return TMDBResult(payload, key_params, retries=retries, duration_ms=(time.monotonic()-started)*1000)
+        return TMDBResult(payload, key_params, retries=retries, duration_ms=(time.monotonic()-started)*1000,
+                          cache_source=None if loaded else "cache")
 
-    def search(self, item, page=1, *, cache=True, budget=None):
+    def search(self, item, page=1, **options):
+        return run_tmdb(self.search_async, item, page, **options)
+
+    async def search_async(self, item, page=1, *, cache=True, budget=None):
         params = {"query": item.query, "language": item.language, "include_adult": str(item.include_adult).lower(), "page": page}
         if item.year_filter is not None and item.endpoint_type == "movie":
             params["primary_release_year"] = item.year_filter
-        result = self.request("/search/"+item.endpoint_type, params, cache=cache, budget=budget)
+        result = await self.request_async("/search/"+item.endpoint_type, params, cache=cache, budget=budget)
         payload = result.payload
         return SearchResponse(item.query_id, result.request_params, payload, payload["page"], payload["total_pages"],
             payload["total_results"], result.http_status, result.retries, result.duration_ms, result.cache_source)
 
-    def detail(self, kind, tmdb_id, language=None, *, cache=True, budget=None):
+    def detail(self, kind, tmdb_id, language=None, **options):
+        return run_tmdb(self.detail_async, kind, tmdb_id, language, **options)
+
+    async def detail_async(self, kind, tmdb_id, language=None, *, cache=True, budget=None):
         if kind not in {"tv", "movie"} or type(tmdb_id) is not int or tmdb_id <= 0:
             raise ValueError("invalid_tmdb_identity")
         language = language or self.language
-        result = self.request(f"/{kind}/{tmdb_id}", {"language": language,
+        result = await self.request_async(f"/{kind}/{tmdb_id}", {"language": language,
             "append_to_response": self.append_to_response}, layer="detail", cache=cache, expected_id=tmdb_id, budget=budget)
         if not isinstance(result.payload.get("title" if kind == "movie" else "name"), str):
             raise TMDBRequestError("tmdb_invalid_detail_title")
         return localize_tmdb_detail({**result.payload, "media_type": kind}, kind, language)
 
-    def episode(self, tv_id, season, episode, language="zh-CN", *, cache=True, budget=None):
+    def episode(self, tv_id, season, episode, language="zh-CN", **options):
+        return run_tmdb(self.episode_async, tv_id, season, episode, language, **options)
+
+    def episodes(self, tv_id, season, numbers, language, *, cache, budget):
+        async def fetch(number):
+            return await self.episode_async(tv_id, season, number, language, cache=cache, budget=budget)
+
+        results = run_tmdb(bounded_map, numbers, self.settings["query"]["tmdb_concurrency"], fetch)
+        return dict(zip(numbers, results))
+
+    async def episode_async(self, tv_id, season, episode, language="zh-CN", *, cache=True, budget=None):
         if any(type(value) is not int or value < minimum for value, minimum in ((tv_id, 1), (season, 0), (episode, 1))):
             raise ValueError("invalid_episode_coordinates")
-        result = self.request(f"/tv/{tv_id}/season/{season}/episode/{episode}", {"language": language},
+        result = await self.request_async(f"/tv/{tv_id}/season/{season}/episode/{episode}", {"language": language},
                               layer="episode", cache=cache, budget=budget)
         if result.payload.get("season_number") != season or result.payload.get("episode_number") != episode:
             raise TMDBRequestError("tmdb_invalid_episode_coordinates")

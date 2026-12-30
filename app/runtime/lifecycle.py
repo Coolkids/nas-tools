@@ -13,6 +13,8 @@ class Resources:
     def __init__(self, workers=8):
         self.http = HttpPool()
         self.background_slots = {name: asyncio.Semaphore(limit) for name, (limit, _) in LIMITS.items()}
+        # 默认执行器最少 5 个线程，给嵌套的识别缓存操作和进程提交预留执行空间。
+        self.background_sync_slots = asyncio.Semaphore(4)
         self.diagnostic_slots = asyncio.Semaphore(4)
         self.subscription_lock = asyncio.Lock()
         self.subscription_slots = {True: asyncio.Semaphore(2), False: asyncio.Semaphore(5)}
