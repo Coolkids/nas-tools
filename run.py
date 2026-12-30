@@ -35,7 +35,7 @@ if multiprocessing.current_process().name == "MainProcess":
     from app.rsschecker import RssChecker
     from app.runtime.lifecycle import runtime as async_runtime
     from app.scheduler import run_scheduler, restart_scheduler
-    from app.sync import run_monitor, restart_monitor
+    from app.sync import run_monitor, restart_monitor, stop_monitor
     from app.torrentremover import TorrentRemover
     from app.speedlimiter import SpeedLimiter
     from check_config import update_config, check_config
@@ -43,6 +43,7 @@ if multiprocessing.current_process().name == "MainProcess":
 
 
 _asgi_stop = None
+_auxiliary_schedulers = []
 
 
 def sigal_handler(num, stack):
@@ -65,11 +66,14 @@ def shutdown_services():
     from app.mcp.server import stop as stop_mcp
     stop_mcp()
     if async_runtime.running:
+        stop_monitor()
         stop_scheduler()
         RssChecker().stop_scheduler()
-    async_runtime.stop()
+        while _auxiliary_schedulers:
+            _auxiliary_schedulers.pop().stop_scheduler()
     stop_refresh_service()
     shutdown_task_services()
+    async_runtime.stop()
     shutdown_runtime()
     if SystemUtils.is_docker():
         # 停止虚拟显示
@@ -184,9 +188,9 @@ def start_service():
     # 启动自定义订阅服务
     RssChecker()
     # 启动自动删种服务
-    TorrentRemover()
+    _auxiliary_schedulers.append(TorrentRemover())
     # 启动播放限速服务
-    SpeedLimiter()
+    _auxiliary_schedulers.append(SpeedLimiter())
     # 初始化浏览器
     if not is_windows_exe:
         ChromeHelper().init_driver()

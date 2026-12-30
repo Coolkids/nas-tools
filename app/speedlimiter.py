@@ -6,6 +6,7 @@ from app.utils.commons import singleton
 from app.utils.types import DownloaderType, MediaServerType
 from app.helper.security_helper import SecurityHelper
 from app.db.scheduler import PersistentBackgroundScheduler
+from app.services.scheduled import HybridExecutor
 from config import Config
 
 import log
@@ -33,6 +34,14 @@ class SpeedLimiter:
 
     def __init__(self):
         self.init_config()
+
+    def stop_scheduler(self):
+        try:
+            if self._scheduler and self._scheduler.running:
+                self._scheduler.shutdown()
+            self._scheduler = None
+        except Exception as error:
+            ExceptionUtils.exception_traceback(error)
 
     def init_config(self):
         self.downloader = Downloader()
@@ -77,16 +86,10 @@ class SpeedLimiter:
             self.unlimited_ips["ipv6"] = config.get("ipv6") or "::/0"
         else:
             self.limit_enabled = False
-        # 停止旧调度器，保留持久化任务的下一次时间。
-        try:
-            if self._scheduler:
-                if self._scheduler.running:
-                    self._scheduler.shutdown()
-                self._scheduler = None
-        except Exception as e:
-            ExceptionUtils.exception_traceback(e)
+        self.stop_scheduler()
         # 启动限速任务
-        self._scheduler = PersistentBackgroundScheduler(namespace='speed_limiter', timezone=Config().get_timezone())
+        self._scheduler = PersistentBackgroundScheduler(namespace='speed_limiter', timezone=Config().get_timezone(),
+                                                        executors={'default': HybridExecutor(1)})
         self._scheduler.start(paused=True)
         if self.limit_enabled:
             self._scheduler.add_interval_job('app.speedlimiter:SpeedLimiter._SpeedLimiter__check_playing_sessions',

@@ -1,9 +1,11 @@
+from contextlib import ExitStack
 import threading
 import time
 
 import log
 from app.conf import ModuleConf
 from app.db import MediaDb
+from app.runtime.periodic import Periodic
 from app.helper import ProgressHelper, SubmoduleHelper
 from app.utils import ExceptionUtils
 from app.utils.commons import singleton
@@ -316,7 +318,7 @@ class MediaServer:
         """
         if not self.server:
             return
-        with lock:
+        with lock, ExitStack() as cleanup:
             started_at = time.perf_counter()
             fetch_started_at = started_at
             # 开始进度条
@@ -337,24 +339,21 @@ class MediaServer:
                 self.progress.end("mediasync")
                 return
 
-            heartbeat_stop = threading.Event()
             heartbeat_lost = threading.Event()
 
             def renew_lease():
                 try:
-                    while not heartbeat_stop.wait(_MEDIA_SYNC_HEARTBEAT_SECONDS):
-                        if not self.mediadb.renew_sync_lease(
-                                lease, lease_seconds=_MEDIA_SYNC_LEASE_SECONDS):
-                            heartbeat_lost.set()
-                            return
+                    if self.mediadb.renew_sync_lease(lease, lease_seconds=_MEDIA_SYNC_LEASE_SECONDS):
+                        return True
                 except Exception:
-                    heartbeat_lost.set()
+                    log.warn("【MediaServer】同步租约续期异常")
                 finally:
                     self.mediadb.close_session()
+                heartbeat_lost.set()
+                return False
 
-            heartbeat = threading.Thread(target=renew_lease,
-                                         name="mediasync-lease-heartbeat", daemon=True)
-            heartbeat.start()
+            heartbeat = Periodic(_MEDIA_SYNC_HEARTBEAT_SECONDS, renew_lease)
+            cleanup.callback(heartbeat.stop, timeout=2)
             published = False
             cleanup_elapsed = 0.0
 
@@ -417,8 +416,6 @@ class MediaServer:
                 finish_lease("FAILED")
                 log_sync_metrics()
                 self.progress.end("mediasync")
-                heartbeat_stop.set()
-                heartbeat.join(timeout=2)
                 return
             fetch_elapsed = max(0.0, time.perf_counter() - fetch_started_at - stream_write_elapsed)
 
@@ -441,8 +438,6 @@ class MediaServer:
                 log_sync_metrics()
                 self.progress.update(ptype="mediasync", text="媒体库同步失败，旧索引保持可用")
                 self.progress.end("mediasync")
-                heartbeat_stop.set()
-                heartbeat.join(timeout=2)
                 return
 
             total_count = publish_result["total_count"]
@@ -476,8 +471,6 @@ class MediaServer:
                      (fetch_elapsed, db_elapsed, total_elapsed, total_count, avg_elapsed))
             log_sync_metrics()
             self.mediadb.close_session()
-            heartbeat_stop.set()
-            heartbeat.join(timeout=2)
 
     def check_item_exists(self, title, year=None, tmdbid=None):
         """

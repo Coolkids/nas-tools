@@ -1,6 +1,7 @@
 """主进程持有的应用事件循环。导入模块不启动线程。"""
 
 import asyncio
+from collections import defaultdict
 import threading
 from contextvars import Context
 from concurrent.futures import Future, ThreadPoolExecutor, wait
@@ -16,6 +17,9 @@ class Resources:
         # 默认执行器最少 5 个线程，给嵌套的识别缓存操作和进程提交预留执行空间。
         self.background_sync_slots = asyncio.Semaphore(4)
         self.diagnostic_slots = asyncio.Semaphore(4)
+        self.maintenance_slots = asyncio.Semaphore(2)
+        self.scheduled_locks = defaultdict(asyncio.Lock)
+        self.douban_lock = asyncio.Lock()
         self.subscription_lock = asyncio.Lock()
         self.subscription_slots = {True: asyncio.Semaphore(2), False: asyncio.Semaphore(5)}
         # 批量识别与热刷新共用工作池，给其他数据库操作保留名额。
@@ -111,6 +115,13 @@ class Runtime:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
             await resources.close()
+
+    def service(self, factory):
+        """已接单业务的内部控制协程不占用外部请求名额，关闭时由循环统一取消。"""
+        with self._lock:
+            if self._loop is None or threading.current_thread() is self._thread:
+                raise RuntimeError("内部服务需要从工作线程提交到已启动的应用循环")
+            return Context().run(asyncio.run_coroutine_threadsafe, factory(self._resources), self._loop)
 
     def submit(self, factory, *, write=False):
         """接收协程工厂，在确认运行时可用后才创建协程。"""

@@ -3,8 +3,14 @@ import datetime
 from app.utils.persistent_cache import persistent_memoize
 
 from app.media import Media
-from app.utils import RequestUtils, ExceptionUtils
+from app.utils import ExceptionUtils, RequestUtils
+from app.runtime.lifecycle import runtime
+from app.services.reads import read_external
 from config import Config
+
+
+def _read(url):
+    return read_external(url) if runtime.running else RequestUtils(timeout=5).get_res(url)
 
 
 @persistent_memoize('wallpaper', maxsize=1)
@@ -21,7 +27,7 @@ def get_login_wallpaper(today=datetime.datetime.strftime(datetime.datetime.now()
         else:
             img_url = __get_bing_wallpaper(today)
         if img_url:
-            res = RequestUtils().get_res(img_url)
+            res = _read(img_url)
             if res and res.status_code == 200:
                 return base64.b64encode(res.content).decode()
     except Exception as err:
@@ -45,7 +51,7 @@ def __get_bing_wallpaper(today):
     """
     url = "https://cn.bing.com/HPImageArchive.aspx?format=js&idx=0&n=1&today=%s" % today
     try:
-        resp = RequestUtils(timeout=5).get_res(url)
+        resp = _read(url)
     except Exception as err:
         ExceptionUtils.exception_traceback(err)
         return ""

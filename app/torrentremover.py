@@ -2,6 +2,7 @@ import json
 from threading import Lock
 
 from app.db.scheduler import PersistentBackgroundScheduler
+from app.services.scheduled import HybridExecutor
 import log
 from app.conf import ModuleConf
 from app.downloader import Downloader
@@ -26,18 +27,19 @@ class TorrentRemover(object):
     def __init__(self):
         self.init_config()
 
+    def stop_scheduler(self):
+        try:
+            if self._scheduler and self._scheduler.running:
+                self._scheduler.shutdown()
+            self._scheduler = None
+        except Exception as error:
+            ExceptionUtils.exception_traceback(error)
+
     def init_config(self):
         self.message = Message()
         self.downloader = Downloader()
         self.dbhelper = DbHelper()
-        # 停止旧调度器，保留持久化任务的下一次时间。
-        try:
-            if self._scheduler:
-                if self._scheduler.running:
-                    self._scheduler.shutdown()
-                self._scheduler = None
-        except Exception as e:
-            ExceptionUtils.exception_traceback(e)
+        self.stop_scheduler()
         # 读取任务任务列表
         removetasks = self.dbhelper.get_torrent_remove_tasks()
         self._remove_tasks = {}
@@ -55,7 +57,8 @@ class TorrentRemover(object):
                 "enabled": task.ENABLED,
             }
         # 启动删种任务
-        self._scheduler = PersistentBackgroundScheduler(namespace='torrent_remover', timezone=Config().get_timezone())
+        self._scheduler = PersistentBackgroundScheduler(namespace='torrent_remover', timezone=Config().get_timezone(),
+                                                        executors={'default': HybridExecutor(1)})
         self._scheduler.start(paused=True)
         remove_flag = False
         for task in self._remove_tasks.values():

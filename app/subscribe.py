@@ -417,54 +417,38 @@ class Subscribe:
         """
         定时将豆瓣订阅转换为TMDB的订阅，并更新订阅的TMDB信息
         """
-        # 更新电影
-        log.info("【Subscribe】开始刷新订阅TMDB信息...")
-        rss_movies = self.get_subscribe_movies(state='R')
-        for rid, rss_info in rss_movies.items():
-            # 跳过模糊匹配的
-            if rss_info.get("fuzzy_match"):
-                continue
-            rssid = rss_info.get("id")
-            name = rss_info.get("name")
-            year = rss_info.get("year") or ""
-            tmdbid = rss_info.get("tmdbid")
-            # 更新TMDB信息
-            media_info = self.__get_media_info(tmdbid=tmdbid,
-                                               name=name,
-                                               year=year,
-                                               mtype=MediaType.MOVIE,
-                                               cache=False)
-            if media_info and media_info.tmdb_id and media_info.title != name:
-                log.info(f"【Subscribe】检测到TMDB信息变化，更新电影订阅 {name} 为 {media_info.title}")
-                # 更新订阅信息
-                self.dbhelper.update_rss_movie_tmdb(rid=rssid,
-                                                    tmdbid=media_info.tmdb_id,
-                                                    title=media_info.title,
-                                                    year=media_info.year,
-                                                    image=media_info.get_message_image(),
-                                                    desc=media_info.overview,
-                                                    note=self.gen_rss_note(media_info))
-                # 清除TMDB缓存
-                self.metahelper.delete_meta_data_by_tmdbid(media_info.tmdb_id)
+        for movie in (True, False):
+            for info in self._records(movie, "R", None).values():
+                self._refresh_info(movie, info)
 
-        # 更新电视剧
-        rss_tvs = self.get_subscribe_tvs(state='R')
-        for rss_info in rss_tvs.values():
-            # 跳过模糊匹配的
-            if rss_info.get("fuzzy_match"):
-                continue
-            name = rss_info.get("name")
-            year = rss_info.get("year") or ""
-            tmdbid = rss_info.get("tmdbid")
-            # 更新TMDB信息
-            media_info = self.__get_media_info(tmdbid=tmdbid,
-                                               name=name,
-                                               year=year,
-                                               mtype=MediaType.TV,
-                                               cache=False)
-            if media_info and media_info.tmdb_id:
-                self.__refresh_tv_episodes(rss_info, media_info)
+    async def refresh_rss_metainfo_async(self, resources):
+        from app.media.recognition.async_bridge import batch_step, bounded_map
+        log.info("【Subscribe】开始刷新订阅TMDB信息...")
+        for movie in (True, False):
+            records = await resources.database(self._records, movie, "R", None)
+
+            async def refresh(info):
+                await batch_step(resources, resources.subscription_slots[movie], self._refresh_info, movie, info)
+
+            await bounded_map(list(records.values()), 2 if movie else 5, refresh)
         log.info("【Subscribe】订阅TMDB信息刷新完成")
+
+    def _refresh_info(self, movie, rss_info):
+        if rss_info.get("fuzzy_match"):
+            return
+        name = rss_info.get("name")
+        media_info = self.__get_media_info(tmdbid=rss_info.get("tmdbid"), name=name,
+            year=rss_info.get("year") or "", mtype=MediaType.MOVIE if movie else MediaType.TV, cache=False)
+        if not media_info or not media_info.tmdb_id:
+            return
+        if not movie:
+            self.__refresh_tv_episodes(rss_info, media_info)
+        elif media_info.title != name:
+            log.info(f"【Subscribe】检测到TMDB信息变化，更新电影订阅 {name} 为 {media_info.title}")
+            self.dbhelper.update_rss_movie_tmdb(rid=rss_info.get("id"), tmdbid=media_info.tmdb_id,
+                title=media_info.title, year=media_info.year, image=media_info.get_message_image(),
+                desc=media_info.overview, note=self.gen_rss_note(media_info))
+            self.metahelper.delete_meta_data_by_tmdbid(media_info.tmdb_id)
 
     def __refresh_tv_episodes(self, rss_info, media_info):
         """检索和定时刷新共用同一份季信息，手动总集数优先。"""

@@ -1,20 +1,22 @@
 """由所有者驱动的有界任务。SQL 保存控制信息；所有者保留请求正文。"""
 
 import atexit
-from collections import deque
+import asyncio
+from concurrent.futures import Future
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 import hashlib
 import os
-from threading import Condition, Thread, RLock
+from threading import RLock
 import time
 import uuid
 import weakref
 
 from sqlalchemy import select, delete
 
+from app.runtime.lifecycle import Runtime, runtime
 from app.db.models import RECOGNITIONTASK as TaskRow
 from app.media.recognition import admission
 from app.media.recognition.budget import RecognitionBudget, RecognitionCancelled, BudgetExceeded, CancellationReason
@@ -248,15 +250,45 @@ class TaskService:
         execution = config["recognition"]["execution"]
         self.running_limit, self.queue_limit = min(32, execution["max_running_tasks"]), execution["max_queued_tasks"]
         self.lease, self.heartbeat_interval, self.poll = lease_seconds, heartbeat_seconds, poll_seconds
-        self._condition, self._queue, self._tasks = Condition(RLock()), deque(), {}
+        self._lock, self._tasks = RLock(), {}
         self._closing, self._paused = False, False
         self.hub = TraceHub(self.root, control=self._command, max_traces=self.running_limit+self.queue_limit+128)
-        self.threads = [Thread(target=self._work, daemon=True, name=f"recognition-task-{i}") for i in range(self.running_limit)]
-        self.monitor = Thread(target=self._monitor, daemon=True, name="recognition-task-controls")
+        # 独立脚本也使用同一套协程队列，退出时只关闭自己创建的循环。
+        self._runtime = runtime if runtime.running else Runtime()
+        if self._runtime is not runtime:
+            self._runtime.start()
+        self._ready = Future()
+        self._service = self._runtime.service(self._serve)
+        self._loop = self._ready.result(timeout=5)
         with _services_lock:
             _services.add(self)
-        for thread in self.threads+[self.monitor]:
-            thread.start()
+
+    async def _serve(self, resources):
+        # 包含运行中的任务总容量，另给每个消费者预留一个关闭信号。
+        self._queue = asyncio.Queue(self.queue_limit + 2*self.running_limit)
+        self._wake = asyncio.Event()
+        self._ready.set_result(asyncio.get_running_loop())
+        async with asyncio.TaskGroup() as group:
+            group.create_task(self._monitor())
+            for _ in range(self.running_limit):
+                group.create_task(self._consume(resources))
+
+    def _push(self, task_id):
+        # 仅在应用循环中修改队列。接单上限由锁内的在途任务总数控制。
+        self._queue.put_nowait(task_id)
+        self._wake.set()
+
+    async def _consume(self, resources):
+        while True:
+            task_id = await self._queue.get()
+            try:
+                if task_id is None:
+                    return
+                async with resources.recognition_slots:
+                    await resources.database(self._work, task_id)
+            finally:
+                self._queue.task_done()
+                self._wake.set()
 
     @staticmethod
     def _resolve(input, trace, budget, config):
@@ -281,11 +313,11 @@ class TaskService:
         if not str(actor) or len(str(actor)) > 128:
             raise ValueError("invalid_task_actor")
         config = effective_settings(self.settings)
-        with self._condition:
+        with self._lock:
             existing = self.existing(input, actor, operation=operation, retry_of=retry_of, idempotency_key=idempotency_key)
             if existing is not None:
                 return existing
-            if self._closing or self._paused or admission.gate(self.root) or _generation() != self.generation:
+            if self._closing or self._service.done() or admission.gate(self.root) or _generation() != self.generation:
                 raise TaskUnavailable("recognition_unavailable")
             if len(self._tasks) >= self.running_limit+self.queue_limit:
                 raise ResourceBusy("recognition task queue is full")
@@ -308,8 +340,7 @@ class TaskService:
             self.hub.register(trace)
             self._tasks[task_id] = {"input": input, "trace": trace, "budget": budget, "config": config,
                 "heartbeat_at": time.monotonic(), "started": False, "operation": operation}
-            self._queue.append(task_id)
-            self._condition.notify_all()
+            self._loop.call_soon_threadsafe(self._push, task_id)
             return {"code": 0, "request_id": task_id, "status": "QUEUED", "http_status": 202}
 
     @staticmethod
@@ -407,7 +438,7 @@ class TaskService:
         return self.submit(input, actor, retry_of=task_id, idempotency_key=idempotency_key)
 
     def _command(self, action, task_id):
-        with self._condition:
+        with self._lock:
             task = self._tasks.get(task_id)
             if action == "cancel" and task is not None:
                 value = self.controls.get(task_id)
@@ -425,121 +456,125 @@ class TaskService:
         if first:
             task["trace"].emit("task", "cancel_requested", "cancelling", {"reason": reason, "remote_cancellation": "unknown"})
 
-    def _monitor(self):
-        heartbeat_at = time.monotonic()
-        recovered_at = heartbeat_at
+    async def _monitor(self):
+        heartbeat_at = recovered_at = time.monotonic()
         while True:
-            with self._condition:
-                if self._closing and not self._tasks:
-                    return
-                tasks = list(self._tasks.items())
-            paused = bool(admission.gate(self.root))
-            if paused and not self._paused:
-                from app.media.recognition.runtime import cancel_runtime
-                cancel_runtime()
-            self._paused = paused
+            self._wake.clear()
+            state = await asyncio.to_thread(self._poll, heartbeat_at, recovered_at)
+            if state is None:
+                return
+            heartbeat_at, recovered_at, active = state
+            # 空闲时只保留每分钟的恢复检查，提交和关停主动唤醒。
+            delay = self.poll if active else max(.1, 60-(time.monotonic()-recovered_at))
             try:
-                renew = time.monotonic()-heartbeat_at >= self.heartbeat_interval
-                statuses = self.controls.poll(self.owner, self.generation, self.lease, renew) if tasks else {}
-                if renew:
-                    heartbeat_at = time.monotonic()
+                await asyncio.wait_for(self._wake.wait(), delay)
+            except TimeoutError:
+                pass
+
+    def _poll(self, heartbeat_at, recovered_at):
+        with self._lock:
+            if self._closing and not self._tasks:
+                return None
+            tasks = list(self._tasks.items())
+        paused = bool(admission.gate(self.root))
+        if paused and not self._paused:
+            from app.media.recognition.runtime import cancel_runtime
+            cancel_runtime()
+        self._paused = paused
+        try:
+            renew = time.monotonic()-heartbeat_at >= self.heartbeat_interval
+            statuses = self.controls.poll(self.owner, self.generation, self.lease, renew) if tasks else {}
+            if renew:
+                heartbeat_at = time.monotonic()
+        except Exception:
+            statuses = None
+        for task_id, task in tasks:
+            try:
+                if statuses is not None:
+                    owned, reason = statuses.get(task_id, (False, "service_shutdown"))
+                    if renew and owned:
+                        task["heartbeat_at"] = heartbeat_at
+                    if not owned or reason:
+                        self._cancel(task, reason or "service_shutdown")
+                elif time.monotonic()-task["heartbeat_at"] >= self.lease:
+                    self._cancel(task, "service_shutdown")
+                if paused or self._closing:
+                    self._cancel(task, "service_shutdown")
             except Exception:
-                statuses = None
-            for task_id, task in tasks:
-                try:
-                    if statuses is not None:
-                        owned, reason = statuses.get(task_id, (False, "service_shutdown"))
-                        if renew and owned:
-                            task["heartbeat_at"] = heartbeat_at
-                        if not owned or reason:
-                            self._cancel(task, reason or "service_shutdown")
-                    elif time.monotonic()-task["heartbeat_at"] >= self.lease:
-                        self._cancel(task, "service_shutdown")
-                    if paused or self._closing:
-                        self._cancel(task, "service_shutdown")
-                except Exception:
-                    # 数据库缺失时绝不能授予无限期所有者租约。
-                    if time.monotonic()-task["heartbeat_at"] >= self.lease:
-                        self._cancel(task, "service_shutdown")
-            time.sleep(self.poll)
-            if time.monotonic()-recovered_at >= 60 and not paused:
+                # 数据库缺失时绝不能授予无限期所有者租约。
+                if time.monotonic()-task["heartbeat_at"] >= self.lease:
+                    self._cancel(task, "service_shutdown")
+        if time.monotonic()-recovered_at >= 60:
+            if not paused:
                 try:
                     recover_tasks(self.repository, self.root)
                 except Exception:
-                    pass  # 在不改变记录策略的前提下，有限次重试恢复。
-                recovered_at = time.monotonic()
+                    pass  # 下个恢复周期重试。
+            recovered_at = time.monotonic()
+        return heartbeat_at, recovered_at, bool(tasks)
 
-    def _work(self):
-        while True:
-            with self._condition:
-                while not self._queue and not self._closing:
-                    self._condition.wait(.1)
-                if not self._queue:
-                    return
-                task_id = self._queue.popleft()
-                task = self._tasks[task_id]
-                task["started"] = True
-            trace, budget = task["trace"], task["budget"]
+    def _work(self, task_id):
+        with self._lock:
+            task = self._tasks[task_id]
+            task["started"] = True
+        trace, budget = task["trace"], task["budget"]
+        try:
+            reason = self.controls.start(task_id, self.owner, self.generation)
+            if reason or admission.gate(self.root) or self._closing:
+                self._cancel(task, reason or "service_shutdown")
+            budget.check()
+            queued_ms = task["config"]["recognition"]["timeouts"].get("queue_ms")
+            if queued_ms is not None and time.monotonic_ns()-budget.started_ns >= queued_ms*1_000_000:
+                raise BudgetExceeded("queue")
+            trace.status = "RUNNING"
+            trace.emit("task", "task_running", "running", {})
+            operation = task["operation"]
+            if operation == "recognition":
+                result = self.runner(task["input"], trace, budget, task["config"])
+            else:
+                from app.media.recognition.records import v3_recognition_lease
+                from app.media.recognition.operations import run_operation
+                with v3_recognition_lease(budget):
+                    result = self.handlers.get(operation, lambda *args: run_operation(operation, *args))(
+                        task["input"], trace, budget, task["config"])
+            outcome = getattr(result, "outcome", result)
+            if not isinstance(outcome, RecognitionOutcome):
+                raise ValueError("invalid_task_result")
+        except (RecognitionCancelled, BudgetExceeded) as error:
+            outcome = RecognitionOutcome(task_id, RecognitionStatus.CANCELLED if isinstance(error, RecognitionCancelled)
+                else RecognitionStatus.TIMEOUT, failure_code=str(error))
+        except Exception as error:
+            from app.media.recognition.identity import OverrideConflict
+            from app.media.recognition.operations import OperationFailure
+            outcome = RecognitionOutcome(task_id, RecognitionStatus.FAILED,
+                failure_code="VALIDATION_CONFLICT" if isinstance(error, OverrideConflict) else error.code if isinstance(error, OperationFailure) else "recognition_task_failed")
+        try:
+            if trace.finished_at is None:
+                trace.finish(outcome)
+        except Exception:
+            trace.detach()  # 现在可以恢复最后一份有效暂存记录。
+        finally:
             try:
-                reason = self.controls.start(task_id, self.owner, self.generation)
-                if reason or admission.gate(self.root) or self._closing:
-                    self._cancel(task, reason or "service_shutdown")
-                budget.check()
-                queued_ms = task["config"]["recognition"]["timeouts"].get("queue_ms")
-                if queued_ms is not None and time.monotonic_ns()-budget.started_ns >= queued_ms*1_000_000:
-                    raise BudgetExceeded("queue")
-                trace.status = "RUNNING"
-                trace.emit("task", "task_running", "running", {})
-                operation = task["operation"]
-                if operation == "recognition":
-                    result = self.runner(task["input"], trace, budget, task["config"])
-                else:
-                    from app.media.recognition.records import v3_recognition_lease
-                    from app.media.recognition.operations import run_operation
-                    with v3_recognition_lease(budget):
-                        result = self.handlers.get(operation, lambda *args: run_operation(operation, *args))(
-                            task["input"], trace, budget, task["config"])
-                outcome = getattr(result, "outcome", result)
-                if not isinstance(outcome, RecognitionOutcome):
-                    raise ValueError("invalid_task_result")
-            except (RecognitionCancelled, BudgetExceeded) as error:
-                outcome = RecognitionOutcome(task_id, RecognitionStatus.CANCELLED if isinstance(error, RecognitionCancelled)
-                    else RecognitionStatus.TIMEOUT, failure_code=str(error))
-            except Exception as error:
-                from app.media.recognition.identity import OverrideConflict
-                from app.media.recognition.operations import OperationFailure
-                outcome = RecognitionOutcome(task_id, RecognitionStatus.FAILED,
-                    failure_code="VALIDATION_CONFLICT" if isinstance(error, OverrideConflict) else error.code if isinstance(error, OperationFailure) else "recognition_task_failed")
-            try:
-                if trace.finished_at is None:
-                    trace.finish(outcome)
+                self.controls.release(task_id, self.owner, self.generation)
             except Exception:
-                trace.detach()  # 现在可以恢复最后一份有效暂存记录。
+                pass  # 不续租：租约到期后，恢复流程会通过栅栏使此所有者失效。
             finally:
-                try:
-                    self.controls.release(task_id, self.owner, self.generation)
-                except Exception:
-                    pass  # 不续租：租约到期后，恢复流程会通过栅栏使此所有者失效。
-                finally:
-                    self.hub.release(trace)
-                    from app.db import close_db
-                    close_db()
-                    with self._condition:
-                        self._tasks.pop(task_id, None)
-                        task["input"] = None
-                        self._condition.notify_all()
+                self.hub.release(trace)
+                with self._lock:
+                    self._tasks.pop(task_id, None)
+                    task["input"] = None
 
     def shutdown(self, timeout=15):
-        with self._condition:
-            self._closing = True
-            for task in self._tasks.values():
-                self._cancel(task, "service_shutdown")
-            self._condition.notify_all()
-        deadline = time.monotonic()+timeout
-        for thread in self.threads+[self.monitor]:
-            thread.join(max(0, deadline-time.monotonic()))
-        if any(thread.is_alive() for thread in self.threads+[self.monitor]):
-            raise TimeoutError("recognition task resources not released")
+        with self._lock:
+            if not self._closing:
+                self._closing = True
+                for task in self._tasks.values():
+                    self._cancel(task, "service_shutdown")
+                for _ in range(self.running_limit):
+                    self._loop.call_soon_threadsafe(self._push, None)
+        self._service.result(timeout)
+        if self._runtime is not runtime:
+            self._runtime.stop()
         self.hub.close()
 
 

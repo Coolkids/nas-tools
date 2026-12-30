@@ -1,11 +1,12 @@
 """可续期且带栅栏的缓存租约，并可协作取消实际 I/O。"""
 
-from threading import Event, Thread, RLock
+from threading import RLock
 import sys
 import time
 import uuid
 import weakref
 
+from app.runtime.periodic import Periodic
 from app.media.recognition.budget import CancellationReason
 
 
@@ -35,8 +36,8 @@ class CacheLease:
         self.store, self.namespace, self.key, self.budget = store, namespace, key, budget
         self.allowed, self.seconds = allowed, seconds
         self.owner, self.fence = uuid.uuid4().hex, None
-        self.stopped, self.lost = Event(), False
-        self.thread = None
+        self.lost = False
+        self.heartbeat = None
 
     def __enter__(self):
         self.budget.check()
@@ -44,26 +45,28 @@ class CacheLease:
             return self
         self.fence = self.store.lease_acquire(self.namespace, self.key, self.owner, self.seconds)
         if self.fence:
-            self.thread = Thread(target=self._watch, daemon=True, name="recognition-refresh-lease")
-            self.thread.start()
+            self.renew_at = time.monotonic()+self.seconds/3
+            try:
+                self.heartbeat = Periodic(.05, self._watch)
+            except Exception:
+                self.__exit__()
+                raise
         return self
 
     def _watch(self):
-        renew_at = time.monotonic()+self.seconds/3
-        while not self.stopped.wait(.05):
-            if self.budget.cancellation.reason is not None:
-                return
-            try:
-                if not self.allowed():
-                    raise RuntimeError("refresh_disabled")
-                if time.monotonic() >= renew_at:
-                    if not self.store.lease_renew(self.namespace, self.key, self.owner, self.fence, self.seconds):
-                        raise RuntimeError("lease_lost")
-                    renew_at = time.monotonic()+self.seconds/3
-            except Exception:
-                self.lost = True
-                self.budget.cancellation.cancel(CancellationReason.USER_CANCELLED)
-                return
+        if self.budget.cancellation.reason is not None:
+            return False
+        try:
+            if not self.allowed():
+                raise RuntimeError("refresh_disabled")
+            if time.monotonic() >= self.renew_at:
+                if not self.store.lease_renew(self.namespace, self.key, self.owner, self.fence, self.seconds):
+                    raise RuntimeError("lease_lost")
+                self.renew_at = time.monotonic()+self.seconds/3
+        except Exception:
+            self.lost = True
+            self.budget.cancellation.cancel(CancellationReason.USER_CANCELLED)
+            return False
 
     def check(self):
         self.budget.check()
@@ -71,9 +74,8 @@ class CacheLease:
             raise RuntimeError("refresh_lease_unavailable")
 
     def __exit__(self, *_args):
-        self.stopped.set()
-        if self.thread is not None:
-            self.thread.join(1)
+        if self.heartbeat:
+            self.heartbeat.stop()
         if self.fence:
             try:
                 self.store.lease_release(self.namespace, self.key, self.owner, self.fence)

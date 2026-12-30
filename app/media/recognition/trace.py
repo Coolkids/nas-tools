@@ -5,11 +5,12 @@ from copy import deepcopy
 import json
 import os
 import re
-from threading import RLock, Thread
+from threading import RLock
 import time
 import uuid
 import weakref
 
+from app.runtime.periodic import Periodic
 from app.media.recognition.budget import RecognitionBudget, total_timeout_ms
 from app.media.recognition.outcome import admit_outcome
 from app.media.recognition.repository import RecognitionRepository, utc_now
@@ -19,12 +20,12 @@ from app.media.recognition.llm_usage import combine_usage
 
 _active = set()
 _lock = RLock()
-_heartbeats, _heartbeat_thread = weakref.WeakValueDictionary(), None
+_heartbeats, _heartbeat_timer = weakref.WeakValueDictionary(), None
 
 
 def _after_fork():
-    global _active, _heartbeats, _heartbeat_thread, _lock
-    _active, _heartbeats, _heartbeat_thread, _lock = set(), weakref.WeakValueDictionary(), None, RLock()
+    global _active, _heartbeats, _heartbeat_timer, _lock
+    _active, _heartbeats, _heartbeat_timer, _lock = set(), weakref.WeakValueDictionary(), None, RLock()
 
 
 if hasattr(os, "register_at_fork"):
@@ -33,31 +34,26 @@ FAILED = {"FAILED", "TIMEOUT", "REVIEW_REQUIRED"}
 SENSITIVE = re.compile(r"(?i)(?:api[_-]?key|authorization|password|secret|token|client[_-]?secret|credential|access[_-]?token|refresh[_-]?token)")
 
 
-def _heartbeat_loop():
-    last_gc = time.monotonic()
-    while True:
-        time.sleep(1)
-        with _lock:
-            traces = list(_heartbeats.values())
-        for trace in traces:
-            with trace._mutex:
-                if trace.finished_at is None:
-                    trace._task("RUNNING", time.time()+30)
-        if time.monotonic()-last_gc >= 60:
-            try:
-                RecognitionRepository().prune_tasks()
-            except Exception:
-                pass  # 仅用于重试运维垃圾回收，不会改变历史记录策略
-            last_gc = time.monotonic()
+def _heartbeat():
+    global _heartbeat_timer
+    with _lock:
+        traces = list(_heartbeats.values())
+        if not traces:
+            _heartbeat_timer = None
+            return False
+    for trace in traces:
+        with trace._mutex:
+            if trace.finished_at is None:
+                trace._task("RUNNING", time.time()+30)
 
 
 def _register_heartbeat(trace):
-    global _heartbeat_thread
+    global _heartbeat_timer
     with _lock:
         _heartbeats[trace.request_id] = trace
-        if _heartbeat_thread is None:
-            _heartbeat_thread = Thread(target=_heartbeat_loop, daemon=True, name="recognition-task-heartbeat")
-            _heartbeat_thread.start()
+        if _heartbeat_timer is None or _heartbeat_timer.done():
+            # 过期任务由识别队列的定期恢复统一清理。
+            _heartbeat_timer = Periodic(1, _heartbeat)
 
 
 def _owner_alive(bundle):

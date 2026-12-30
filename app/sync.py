@@ -8,6 +8,9 @@ from watchdog.observers.polling import PollingObserver
 
 import log
 from app.conf import ModuleConf
+from app.runtime.lifecycle import runtime
+from app.runtime.background import BackgroundBusy
+from app.services.transfers import scheduled_async
 from app.helper import DbHelper
 from config import RMT_MEDIAEXT, Config
 from app.filetransfer import FileTransfer
@@ -51,6 +54,7 @@ class Sync(object):
     _sync_sys = OsType.LINUX
     _synced_files = []
     _need_sync_paths = {}
+    _immediate = {}
 
     def __init__(self):
         self.init_config()
@@ -191,105 +195,90 @@ class Sync(object):
                 onlylink = target_dirs.get('onlylink')
                 sync_mode = target_dirs.get('syncmod')
 
-                # 只做硬链接，不做识别重命名
-                if onlylink:
-                    if self.dbhelper.is_sync_in_history(event_path, target_path):
-                        return
-                    log.info("【Sync】开始同步 %s" % event_path)
-                    ret, msg = self.filetransfer.link_sync_file(src_path=monitor_dir,
-                                                                in_file=event_path,
-                                                                target_dir=target_path,
-                                                                sync_transfer_mode=sync_mode)
-                    if ret != 0:
-                        log.warn("【Sync】%s 同步失败，错误码：%s" % (event_path, ret))
-                    elif not msg:
-                        self.dbhelper.insert_sync_history(event_path, monitor_dir, target_path)
-                        log.info("【Sync】%s 同步完成" % event_path)
-                # 识别转移
-                else:
-                    # 不是媒体文件不处理
+                if not onlylink:
                     name = os.path.basename(event_path)
-                    if not name:
+                    if not name or (name.lower() != "index.bdmv" and os.path.splitext(name)[-1].lower() not in RMT_MEDIAEXT):
                         return
-                    if name.lower() != "index.bdmv":
-                        ext = os.path.splitext(name)[-1]
-                        if ext.lower() not in RMT_MEDIAEXT:
-                            return
-                    # 监控根目录下的文件发生变化时直接发走
-                    if is_root_path:
-                        ret, ret_msg = self.filetransfer.transfer_media(in_from=SyncType.MON,
-                                                                        in_path=event_path,
-                                                                        target_dir=target_path,
-                                                                        unknown_dir=unknown_path,
-                                                                        rmt_mode=sync_mode)
-                        if not ret:
-                            log.warn("【Sync】%s 转移失败：%s" % (event_path, ret_msg))
-                    else:
-                        try:
-                            lock.acquire()
-                            if self._need_sync_paths.get(from_dir):
-                                files = self._need_sync_paths[from_dir].get('files')
-                                if not files:
-                                    files = [event_path]
-                                else:
-                                    if event_path not in files:
-                                        files.append(event_path)
-                                    else:
-                                        return
-                                self._need_sync_paths[from_dir].update({'files': files})
-                            else:
-                                self._need_sync_paths[from_dir] = {'target': target_path,
-                                                                   'unknown': unknown_path,
-                                                                   'syncmod': sync_mode,
-                                                                   'files': [event_path]}
-                        finally:
-                            lock.release()
+                    if not is_root_path:
+                        with lock:
+                            info = self._need_sync_paths.setdefault(from_dir, {
+                                'target': target_path, 'unknown': unknown_path, 'syncmod': sync_mode, 'files': []})
+                            if event_path not in info['files']:
+                                info['files'].append(event_path)
+                        return
+
+                # 根目录和纯链接事件立即调度，拥塞时由下一次定时扫描补领。
+                with lock:
+                    self._immediate[event_path] = (monitor_dir, target_path, unknown_path, sync_mode, onlylink)
+                if not runtime.running:
+                    self._flush_immediate()
+                else:
+                    try:
+                        runtime.dispatch("monitor", lambda resources: scheduled_async(resources, self._flush_immediate))
+                    except BackgroundBusy:
+                        pass
             except Exception as e:
                 ExceptionUtils.exception_traceback(e)
                 log.error("【Sync】发生错误：%s - %s" % (str(e), traceback.format_exc()))
 
-    def transfer_mon_files(self):
-        """
-        批量转移文件，由定时服务定期调用执行
-        """
-        try:
-            lock.acquire()
-            finished_paths = []
-            for path in list(self._need_sync_paths):
-                if not PathUtils.is_invalid_path(path) and os.path.exists(path):
-                    log.info("【Sync】开始转移监控目录文件...")
-                    target_info = self._need_sync_paths.get(path)
-                    bluray_dir = PathUtils.get_bluray_dir(path)
-                    if not bluray_dir:
-                        src_path = path
-                        files = target_info.get('files')
-                    else:
-                        src_path = bluray_dir
-                        files = None
-                    if src_path not in finished_paths:
-                        finished_paths.append(src_path)
-                    else:
+    def _flush_immediate(self):
+        with lock:
+            paths = list(self._immediate)
+        for path in paths:
+            with lock:
+                item = self._immediate.pop(path, None)
+            if item is None:
+                continue
+            monitor, target, unknown, mode, onlylink = item
+            try:
+                if onlylink:
+                    if self.dbhelper.is_sync_in_history(path, target):
                         continue
-                    target_path = target_info.get('target')
-                    unknown_path = target_info.get('unknown')
-                    sync_mode = target_info.get('syncmod')
-                    # 判断是否根目录
-                    is_root_path = False
-                    for m_path in self.sync_dir_config.keys():
-                        if os.path.normpath(m_path) == os.path.normpath(src_path):
-                            is_root_path = True
-                    ret, ret_msg = self.filetransfer.transfer_media(in_from=SyncType.MON,
-                                                                    in_path=src_path,
-                                                                    files=files,
-                                                                    target_dir=target_path,
-                                                                    unknown_dir=unknown_path,
-                                                                    rmt_mode=sync_mode,
-                                                                    root_path=is_root_path)
+                    ret, msg = self.filetransfer.link_sync_file(src_path=monitor, in_file=path,
+                        target_dir=target, sync_transfer_mode=mode)
+                    if ret != 0:
+                        log.warn("【Sync】%s 同步失败，错误码：%s" % (path, ret))
+                    elif not msg:
+                        self.dbhelper.insert_sync_history(path, monitor, target)
+                else:
+                    ret, msg = self.filetransfer.transfer_media(in_from=SyncType.MON, in_path=path,
+                        target_dir=target, unknown_dir=unknown, rmt_mode=mode)
                     if not ret:
-                        log.warn("【Sync】%s转移失败：%s" % (path, ret_msg))
-                self._need_sync_paths.pop(path)
-        finally:
-            lock.release()
+                        log.warn("【Sync】%s 转移失败：%s" % (path, msg))
+            except Exception as error:
+                ExceptionUtils.exception_traceback(error)
+
+    def transfer_mon_files(self):
+        """只持锁领取当前目录，转移期间的新事件留给下次调度。"""
+        self._flush_immediate()
+        with lock:
+            paths = list(self._need_sync_paths)
+        finished = set()
+        for path in paths:
+            with lock:
+                info = self._need_sync_paths.pop(path, None)
+            if not info:
+                continue
+            try:
+                if PathUtils.is_invalid_path(path) or not os.path.exists(path):
+                    continue
+                bluray = PathUtils.get_bluray_dir(path)
+                src = bluray or path
+                if src in finished:
+                    continue
+                finished.add(src)
+                root = any(os.path.normpath(m) == os.path.normpath(src) for m in self.sync_dir_config)
+                ret, msg = self.filetransfer.transfer_media(in_from=SyncType.MON, in_path=src,
+                    files=None if bluray else info['files'], target_dir=info['target'],
+                    unknown_dir=info['unknown'], rmt_mode=info['syncmod'], root_path=root)
+                if not ret:
+                    log.warn("【Sync】%s 转移失败：%s" % (path, msg))
+            except Exception:
+                # 保留失败批次，并合并转移期间新到的文件。
+                with lock:
+                    current = self._need_sync_paths.setdefault(path, info)
+                    current['files'] = list(dict.fromkeys(info['files'] + current['files']))
+                raise
 
     def run_service(self):
         """

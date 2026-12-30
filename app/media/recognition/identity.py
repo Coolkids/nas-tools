@@ -6,10 +6,10 @@ import hashlib
 import json
 import math
 import re
-from threading import Event, Thread
 import time
 
 from sqlalchemy import select
+from app.runtime.periodic import Periodic
 from app.db.models import RECOGNITIONOVERRIDE as OverrideRow
 from app.media.recognition.contracts import IdentityEntry
 from app.media.recognition.query_planner import canonical_title, query_planning_policy
@@ -245,7 +245,7 @@ class IdentityService:
     @contextmanager
     def singleflight(self, key, budget):
         import uuid
-        owner, stopped = uuid.uuid4().hex, Event()
+        owner = uuid.uuid4().hex
         namespace, fence = self.cache.namespace("identity"), None
         if not self.cache.enabled():
             yield None
@@ -255,20 +255,20 @@ class IdentityService:
             fence = self.cache.store.lease_acquire(namespace, key, owner, 30) or None
             if fence is None:
                 time.sleep(.02)
-        def heartbeat():
-            while not stopped.wait(5):
-                try:
-                    if not self.cache.store.lease_renew(namespace, key, owner, fence, 30):
-                        return
-                except Exception:
-                    return
-        thread = Thread(target=heartbeat, name="recognition-identity-lease", daemon=True)
-        thread.start()
+
+        def renew():
+            try:
+                return bool(self.cache.store.lease_renew(namespace, key, owner, fence, 30))
+            except Exception:
+                return False
+
+        heartbeat = None
         try:
+            heartbeat = Periodic(5, renew)
             yield (owner, fence)
         finally:
-            stopped.set()
-            thread.join(1)
+            if heartbeat:
+                heartbeat.stop()
             try:
                 self.cache.store.lease_release(namespace, key, owner, fence)
             except Exception:

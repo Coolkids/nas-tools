@@ -361,6 +361,9 @@ class WebAction:
         if name == "subscribe_search_all":
             service = await resources.database(Subscribe)
             await service.search_async(resources, state="R")
+        elif name == "douban":
+            service = await run_sync(resources, DoubanSync)
+            await service.sync_async(resources, lambda func, *args: run_sync(resources, func, *args))
         elif name == "pttransfer":
             await scheduled_async(resources, lambda: Downloader()._transfer_files())
         elif name == "sync":
@@ -369,7 +372,6 @@ class WebAction:
             # 同步业务可能再次提交异步搜索，在受限的后台任务内构造服务并清理数据库会话。
             actions = {
                 "autoremovetorrents": lambda: TorrentRemover().auto_remove_torrents(),
-                "douban": lambda: DoubanSync().sync(),
                 "database_statistics": lambda: Scheduler().refresh_database_statistics(),
                 "recognition_record_cleanup": lambda: Scheduler().cleanup_expired_recognition_records(),
                 "transfer_history_cleanup": lambda: Scheduler().cleanup_expired_transfer_history(),
@@ -5527,5 +5529,7 @@ class WebAction:
         """
         执行单个目录的目录同步
         """
-        Sync().transfer_all_sync(sid=data.get("sid"))
+        from app.services.transfers import scheduled
+        sid = data.get("sid")
+        scheduled(lambda: Sync().transfer_all_sync(sid=sid))
         return {"code": 0, "msg": "执行成功"}
