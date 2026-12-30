@@ -64,20 +64,26 @@ class _IIndexClient(metaclass=ABCMeta):
         """
         if not indexer or not key_word:
             return None
-        if filter_args is None:
-            filter_args = {}
-        # 不在设定搜索范围的站点过滤掉
-        if filter_args.get("site") and indexer.name not in filter_args.get("site"):
+        url = self.search_url(indexer, key_word, filter_args)
+        if not url:
             return []
-        # 计算耗时
-        start_time = datetime.datetime.now()
+        started = datetime.datetime.now()
+        results = self.__parse_torznabxml(url)
+        return self.finish_search(results, order_seq, indexer, filter_args, match_media, started)
+
+    def search_url(self, indexer, key_word, filter_args):
+        if filter_args and filter_args.get("site") and indexer.name not in filter_args["site"]:
+            return None
         log.info(f"【{self.index_type}】开始检索Indexer：{indexer.name} ...")
         # 特殊符号处理
         search_word = StringUtils.handler_special_chars(text=key_word,
                                                         replace_word=" ",
                                                         allow_space=True)
-        api_url = f"{indexer.domain}?apikey={self.api_key}&t=search&q={search_word}"
-        result_array = self.__parse_torznabxml(api_url)
+        return f"{indexer.domain}?apikey={self.api_key}&t=search&q={search_word}"
+
+    def finish_search(self, result_array, order_seq, indexer, filter_args, match_media, start_time):
+        if filter_args is None:
+            filter_args = {}
         if len(result_array) == 0:
             log.warn(f"【{self.index_type}】{indexer.name} 未检索到数据")
             self.progress.update(ptype='search', text=f"{indexer.name} 未检索到数据")
@@ -116,6 +122,11 @@ class _IIndexClient(metaclass=ABCMeta):
         if not xmls:
             return []
 
+        return _IIndexClient.parse_and_cache(cache_key, xmls)
+
+    @staticmethod
+    def parse_and_cache(cache_key, xmls):
+        from app.utils import TorznabCache
         torrents = []
         try:
             # 解析XML

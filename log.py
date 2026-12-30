@@ -11,6 +11,8 @@ import json
 from config import Config
 
 logging.getLogger('werkzeug').setLevel(logging.ERROR)
+# HTTPX 的请求日志包含索引器 API 密钥及搜索关键词。
+logging.getLogger("httpx").setLevel(logging.WARNING)
 lock = threading.Lock()
 LOG_QUEUE = deque(maxlen=2000)
 LOG_INDEX = 0

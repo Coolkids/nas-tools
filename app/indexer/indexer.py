@@ -3,6 +3,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import log
 from app.conf import ModuleConf
+from app.runtime.lifecycle import runtime
+from app.services.search import search_sites
 from app.helper import ProgressHelper, SubmoduleHelper
 from app.utils import ExceptionUtils, StringUtils
 from app.utils.commons import singleton
@@ -100,7 +102,9 @@ class Indexer(object):
         if not key_word:
             return []
 
-        indexers = self.get_indexers()
+        # 配置重载时，同一轮搜索始终使用发现站点时的客户端。
+        client = self._client
+        indexers = client.get_indexers() if client else []
         if not indexers:
             log.error(f"【{self._client_type.value}】没有有效的索引器配置！")
             return []
@@ -110,22 +114,48 @@ class Indexer(object):
             log.info(f"【{self._client_type.value}】开始检索 %s，站点：%s ..." % (key_word, filter_args.get("site")))
             self.progress.update(ptype='search', text="开始检索 %s，站点：%s ..." % (key_word, filter_args.get("site")))
         else:
-            log.info(f"【{self._client_type.value}】开始并行检索 %s，线程数：%s ..." % (key_word, len(indexers)))
-            self.progress.update(ptype='search', text="开始并行检索 %s，线程数：%s ..." % (key_word, len(indexers)))
-        # 多线程
+            log.info(f"【{self._client_type.value}】开始并行检索 %s，站点数：%s ..." % (key_word, len(indexers)))
+            self.progress.update(ptype='search', text="开始并行检索 %s，站点数：%s ..." % (key_word, len(indexers)))
         configured_workers = Config().get_config("pt").get("search_concurrency", 8)
         try:
             configured_workers = max(1, int(configured_workers))
         except (TypeError, ValueError):
             configured_workers = 8
         worker_count = min(len(indexers), configured_workers)
+        if runtime.running and Config().get_config("pt").get("async_search", True) and getattr(client, "schema", None) in {
+            "jackett", "prowlarr"
+        }:
+            # 每批预留网络与过滤时间；超时或关闭时不重放整轮搜索。
+            batches = (len(indexers) + worker_count - 1) // worker_count
+            ua = Config().get_ua()
+            try:
+                ret_array = runtime.call(
+                    lambda resources: search_sites(resources, client, indexers, worker_count, key_word,
+                                                   filter_args, match_media, self.progress, ua),
+                    timeout=120 * batches,
+                )
+            except Exception as exc:
+                log.error(f"【Indexer】异步搜索未完成：{type(exc).__name__}")
+                raise
+        else:
+            ret_array = self._search_sync(client, indexers, worker_count, key_word, filter_args, match_media, in_from)
+        # 计算耗时
+        end_time = datetime.datetime.now()
+        log.info(f"【{self._client_type.value}】所有站点检索完成，有效资源数：%s，总耗时 %s 秒"
+                 % (len(ret_array), (end_time - start_time).seconds))
+        self.progress.update(ptype='search', text="所有站点检索完成，有效资源数：%s，总耗时 %s 秒"
+                                                  % (len(ret_array), (end_time - start_time).seconds),
+                             value=100)
+        return ret_array
+
+    def _search_sync(self, client, indexers, worker_count, key_word, filter_args, match_media, in_from):
         ret_array = []
         finish_count = 0
         with ThreadPoolExecutor(max_workers=worker_count) as executor:
             all_task = []
             for index in indexers:
                 order_seq = 100 - int(index.pri)
-                all_task.append(executor.submit(self._client.search,
+                all_task.append(executor.submit(client.search,
                                                 order_seq, index, key_word,
                                                 filter_args, match_media, in_from))
             for future in as_completed(all_task):
@@ -138,11 +168,4 @@ class Indexer(object):
                 self.progress.update(ptype='search', value=round(100 * (finish_count / len(all_task))))
                 if result:
                     ret_array.extend(result)
-        # 计算耗时
-        end_time = datetime.datetime.now()
-        log.info(f"【{self._client_type.value}】所有站点检索完成，有效资源数：%s，总耗时 %s 秒"
-                 % (len(ret_array), (end_time - start_time).seconds))
-        self.progress.update(ptype='search', text="所有站点检索完成，有效资源数：%s，总耗时 %s 秒"
-                                                  % (len(ret_array), (end_time - start_time).seconds),
-                             value=100)
         return ret_array
