@@ -6,11 +6,13 @@ from contextvars import Context
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 
 from app.network_async.client import HttpPool
+from app.runtime.background import LIMITS, BackgroundBusy, run_job
 
 
 class Resources:
     def __init__(self, workers=8):
         self.http = HttpPool()
+        self.background_slots = {name: asyncio.Semaphore(limit) for name, (limit, _) in LIMITS.items()}
         self.diagnostic_slots = asyncio.Semaphore(4)
         self.subscription_lock = asyncio.Lock()
         self.subscription_slots = {True: asyncio.Semaphore(2), False: asyncio.Semaphore(5)}
@@ -59,6 +61,8 @@ class Runtime:
         self._lock = threading.RLock()
         self._capacity = threading.BoundedSemaphore(96)
         self._writes = set()
+        self._background = {name: set() for name in LIMITS}
+        self._draining = False
         self._thread = None
         self._loop = None
         self._stop = None
@@ -74,6 +78,7 @@ class Runtime:
                 if self._loop is None:
                     raise RuntimeError("异步运行时正在关闭")
                 return
+            self._draining = False
             ready = Future()
             self._thread = threading.Thread(target=self._run, args=(ready,), name="app-async", daemon=True)
             self._thread.start()
@@ -126,6 +131,24 @@ class Runtime:
                 future.add_done_callback(self._write_done)
             return future
 
+    def dispatch(self, group, factory):
+        """同步入口只接单，整项任务共用一个名额，拒绝时不会启动任何分支。"""
+        with self._lock:
+            jobs = self._background[group]
+            if self._draining or len(jobs) >= LIMITS[group][1]:
+                raise BackgroundBusy("后台任务繁忙，请稍后重试")
+            try:
+                future = self.submit(lambda resources: run_job(resources, group, factory), write=True)
+            except RuntimeError as error:
+                raise BackgroundBusy("后台服务暂不可用") from error
+            jobs.add(future)
+
+            def finished(done):
+                with self._lock:
+                    jobs.discard(done)
+
+            future.add_done_callback(finished)
+
     def _write_done(self, future):
         with self._lock:
             self._writes.discard(future)
@@ -146,6 +169,11 @@ class Runtime:
             thread = self._thread
             if thread is threading.current_thread():
                 raise RuntimeError("不能在应用循环内等待自身退出")
+            self._draining = True
+            jobs = [job for group in self._background.values() for job in group]
+        # 已接单的消息可能继续调用站点搜索或文件转移，先让这些任务完成。
+        wait(jobs)
+        with self._lock:
             loop = self._loop
             if loop is not None:
                 self._loop = None

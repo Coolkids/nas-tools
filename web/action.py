@@ -32,7 +32,7 @@ from app.filetransfer import FileTransfer
 from app.filter import Filter
 from app.helper.db_helper import DEFAULT_HISTORY_LIMITS, history_record_limit
 from app.db.statistics import database_statistics_schedule
-from app.helper import DbHelper, ProgressHelper, ThreadHelper, \
+from app.helper import DbHelper, ProgressHelper, \
     MetaHelper, WordsHelper
 from app.indexer import Indexer
 from app.media import Category, Media, Bangumi, DouBan
@@ -49,7 +49,10 @@ from app.speedlimiter import SpeedLimiter
 from app.utils import StringUtils, EpisodeFormat, RequestUtils, PathUtils, \
     SystemUtils, ExceptionUtils, Torrent
 from app.utils.types import RmtMode, OsType, SearchType, DownloaderType, SyncType, MediaType, MovieTypes, TvTypes
+from app.runtime.background import BackgroundBusy, run_sync
+from app.runtime.lifecycle import runtime
 from app.services.posters import fill_posters
+from app.services.transfers import scheduled_async
 from app.transfer_tasks import PathConflict, active_task, occupy
 from config import RMT_MEDIAEXT, TMDB_IMAGE_W500_URL, RMT_SUBEXT, Config
 from web.backend.search_torrents import search_media_by_message
@@ -330,30 +333,54 @@ class WebAction:
         if not msg:
             return
         commands = {
-            "/ptr": {"func": TorrentRemover().auto_remove_torrents, "desp": "删种"},
-            "/ptt": {"func": Downloader().transfer, "desp": "下载文件转移"},
-            "/rst": {"func": Sync().transfer_all_sync, "desp": "目录同步"},
-            "/db": {"func": DoubanSync().sync, "desp": "豆瓣同步"},
-            "/ssa": {"func": Subscribe().subscribe_search_all, "desp": "订阅搜索"},
-            "/tbl": {"func": WebAction().truncate_blacklist, "desp": "清理转移缓存"},
-            "/trh": {"func": WebAction().truncate_rsshistory, "desp": "清理RSS缓存"},
-            "/utf": {"func": WebAction().unidentification, "desp": "重新识别"}
+            "/ptr": ("autoremovetorrents", "删种"),
+            "/ptt": ("pttransfer", "下载文件转移"),
+            "/rst": ("sync", "目录同步"),
+            "/db": ("douban", "豆瓣同步"),
+            "/ssa": ("subscribe_search_all", "订阅搜索"),
+            "/tbl": ("truncate_blacklist", "清理转移缓存"),
+            "/trh": ("truncate_rsshistory", "清理RSS缓存"),
+            "/utf": ("unidentification", "重新识别"),
         }
-        command = commands.get(msg)
-        message = Message()
+        if msg not in commands:
+            runtime.dispatch("message", lambda _: run_sync(search_media_by_message, msg, in_from, user_id, user_name))
+            return
+        name, description = commands[msg]
 
-        if command:
-            # 启动服务
-            if msg == "/ssa":
-                Subscribe().enqueue_search(state="R")
-            else:
-                ThreadHelper().start_thread(command.get("func"), ())
-            message.send_channel_msg(
-                channel=in_from, title="正在运行 %s ..." % command.get("desp"), user_id=user_id)
+        async def execute(resources):
+            try:
+                await run_sync(lambda: Message().send_channel_msg(
+                    channel=in_from, title=f"正在运行 {description} ...", user_id=user_id))
+            except Exception as error:
+                log.warn(f"【消息】命令回执失败：{type(error).__name__}")
+            await WebAction._run_command(resources, name)
+
+        runtime.dispatch("command", execute)
+
+    @staticmethod
+    async def _run_command(resources, name):
+        if name == "subscribe_search_all":
+            service = await resources.database(Subscribe)
+            await service.search_async(resources, state="R")
+        elif name == "pttransfer":
+            await scheduled_async(resources, lambda: Downloader()._transfer_files())
+        elif name == "sync":
+            await scheduled_async(resources, lambda: Sync().transfer_all_sync())
         else:
-            # 站点检索或者添加订阅
-            ThreadHelper().start_thread(search_media_by_message,
-                                        (msg, in_from, user_id, user_name))
+            # 同步业务可能再次提交异步搜索，在受限的后台任务内构造服务并清理数据库会话。
+            actions = {
+                "autoremovetorrents": lambda: TorrentRemover().auto_remove_torrents(),
+                "douban": lambda: DoubanSync().sync(),
+                "database_statistics": lambda: Scheduler().refresh_database_statistics(),
+                "recognition_record_cleanup": lambda: Scheduler().cleanup_expired_recognition_records(),
+                "transfer_history_cleanup": lambda: Scheduler().cleanup_expired_transfer_history(),
+                "subscription_history_cleanup": lambda: Scheduler().cleanup_expired_subscription_history(),
+                "download_history_cleanup": lambda: Scheduler().cleanup_expired_download_history(),
+                "truncate_blacklist": lambda: WebAction().truncate_blacklist({}),
+                "truncate_rsshistory": lambda: WebAction().truncate_rsshistory({}),
+                "unidentification": lambda: WebAction().unidentification(),
+            }
+            await run_sync(actions[name])
 
     @staticmethod
     def set_config_value(cfg, cfg_key, cfg_value):
@@ -477,23 +504,15 @@ class WebAction:
         """
         启动定时服务
         """
-        commands = {
-            "autoremovetorrents": TorrentRemover().auto_remove_torrents,
-            "pttransfer": Downloader().transfer,
-            "sync": Sync().transfer_all_sync,
-            "douban": DoubanSync().sync,
-            "subscribe_search_all": Subscribe().subscribe_search_all,
-            "database_statistics": Scheduler().refresh_database_statistics,
-            "recognition_record_cleanup": Scheduler().cleanup_expired_recognition_records,
-            "transfer_history_cleanup": Scheduler().cleanup_expired_transfer_history,
-            "subscription_history_cleanup": Scheduler().cleanup_expired_subscription_history,
-            "download_history_cleanup": Scheduler().cleanup_expired_download_history,
-        }
         sch_item = data.get("item")
-        if sch_item == "subscribe_search_all":
-            Subscribe().enqueue_search(state="R")
-        elif sch_item and commands.get(sch_item):
-            ThreadHelper().start_thread(commands.get(sch_item), ())
+        if sch_item not in ("autoremovetorrents", "pttransfer", "sync", "douban", "subscribe_search_all",
+                            "database_statistics", "recognition_record_cleanup", "transfer_history_cleanup",
+                            "subscription_history_cleanup", "download_history_cleanup"):
+            return {"code": -1, "retmsg": "未知服务", "item": sch_item}
+        try:
+            runtime.dispatch("command", lambda resources: WebAction._run_command(resources, sch_item))
+        except BackgroundBusy as error:
+            return {"code": -1, "retmsg": str(error), "item": sch_item}
         return {"retmsg": "服务已启动", "item": sch_item}
 
     @staticmethod
@@ -3021,7 +3040,10 @@ class WebAction:
         """
         开始媒体库同步
         """
-        ThreadHelper().start_thread(MediaServer().sync_mediaserver, ())
+        try:
+            runtime.dispatch("mediasync", lambda _: run_sync(lambda: MediaServer().sync_mediaserver()))
+        except BackgroundBusy as error:
+            return {"code": -1, "msg": str(error)}
         return {"code": 0}
 
     @staticmethod

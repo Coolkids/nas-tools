@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import datetime
 import hashlib
@@ -25,7 +26,9 @@ from flask_login import LoginManager, login_user, login_required, current_user, 
 import log
 from app.conf import ModuleConf
 from app.db import close_db
-from app.helper import SecurityHelper, ThreadHelper
+from app.helper import SecurityHelper
+from app.runtime.background import BackgroundBusy
+from app.runtime.lifecycle import runtime
 from app.media.meta import MetaInfo
 from app.mediaserver import WebhookEvent
 from app.message import Message
@@ -431,49 +434,61 @@ def wechat():
                                                user_id=user_id,
                                                user_name=user_id)
             return make_response(content, 200)
+        except BackgroundBusy:
+            raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
             log.error("微信消息处理发生错误：%s - %s" % (str(err), traceback.format_exc()))
             return make_response("ok", 200)
 
 
-# Plex Webhook 接口
+@App.errorhandler(BackgroundBusy)
+def background_busy(error):
+    return str(error), 503, {"Retry-After": "5"}
+
+
+async def _handle_webhook(resources, channel, payload):
+    # 两个动作独立执行，单方失败不能中断另一方，也不能重放已成功的动作。
+    async def notify():
+        service = await resources.database(WebhookEvent)
+        await service.handle(resources, channel, payload)
+
+    def limit():
+        getattr(SpeedLimiter(), channel + "_action")(payload)
+
+    results = await asyncio.gather(notify(), resources.database(limit), return_exceptions=True)
+    for action, result in zip(("通知", "限速"), results):
+        if isinstance(result, Exception):
+            log.error(f"【Webhook】{channel} {action}处理失败：{type(result).__name__}")
+
+
+def _media_webhook(channel, field=None):
+    if not SecurityHelper().check_mediaserver_ip(request.remote_addr):
+        log.warn(f"非法IP地址的媒体服务器消息通知：{request.remote_addr}")
+        return '不允许的IP地址请求'
+    try:
+        payload = json.loads(request.form.get(field, "")) if field else request.get_json()
+    except ValueError:
+        return "无效的 Webhook 数据", 400
+    if not isinstance(payload, dict):
+        return "无效的 Webhook 数据", 400
+    runtime.dispatch(channel, lambda resources: _handle_webhook(resources, channel, payload))
+    return 'Ok'
+
+
 @App.route('/plex', methods=['POST'])
 def plex_webhook():
-    if not SecurityHelper().check_mediaserver_ip(request.remote_addr):
-        log.warn(f"非法IP地址的媒体服务器消息通知：{request.remote_addr}")
-        return '不允许的IP地址请求'
-    request_json = json.loads(request.form.get('payload', {}))
-    log.debug("收到Plex Webhook报文：%s" % str(request_json))
-    ThreadHelper().start_thread(WebhookEvent().plex_action, (request_json,))
-    ThreadHelper().start_thread(SpeedLimiter().plex_action, (request_json,))
-    return 'Ok'
+    return _media_webhook("plex", "payload")
 
 
-# Jellyfin Webhook 接口
 @App.route('/jellyfin', methods=['POST'])
 def jellyfin_webhook():
-    if not SecurityHelper().check_mediaserver_ip(request.remote_addr):
-        log.warn(f"非法IP地址的媒体服务器消息通知：{request.remote_addr}")
-        return '不允许的IP地址请求'
-    request_json = request.get_json()
-    log.debug("收到Jellyfin Webhook报文：%s" % str(request_json))
-    ThreadHelper().start_thread(WebhookEvent().jellyfin_action, (request_json,))
-    ThreadHelper().start_thread(SpeedLimiter().jellyfin_action, (request_json,))
-    return 'Ok'
+    return _media_webhook("jellyfin")
 
 
 @App.route('/emby', methods=['POST'])
-# Emby Webhook 接口
 def emby_webhook():
-    if not SecurityHelper().check_mediaserver_ip(request.remote_addr):
-        log.warn(f"非法IP地址的媒体服务器消息通知：{request.remote_addr}")
-        return '不允许的IP地址请求'
-    request_json = json.loads(request.form.get('data', {}))
-    log.debug("收到Emby Webhook报文：%s" % str(request_json))
-    ThreadHelper().start_thread(WebhookEvent().emby_action, (request_json,))
-    ThreadHelper().start_thread(SpeedLimiter().emby_action, (request_json,))
-    return 'Ok'
+    return _media_webhook("emby", "data")
 
 
 # Telegram消息响应
@@ -527,7 +542,7 @@ def telegram():
                     return '只有管理员才有权限执行此命令'
             else:
                 if not str(user_id) in interactive_client.get("client").get_users():
-                    message.send_channel_msg(channel=SearchType.TG,
+                    Message().send_channel_msg(channel=SearchType.TG,
                                              title="你不在用户白名单中，无法使用此机器人",
                                              user_id=user_id)
                     return '你不在用户白名单中，无法使用此机器人'

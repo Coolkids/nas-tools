@@ -1,16 +1,14 @@
-from threading import Event, Lock
+import asyncio
 from urllib.parse import urlencode
 
+import httpx
 import requests
 
 import log
-from app.helper import ThreadHelper
+from app.runtime.lifecycle import runtime
 from app.message.client._base import _IMessageClient
 from app.utils import RequestUtils, ExceptionUtils
 from config import Config
-
-lock = Lock()
-WEBHOOK_STATUS = False
 
 
 class Telegram(_IMessageClient):
@@ -23,10 +21,9 @@ class Telegram(_IMessageClient):
     _telegram_user_ids = []
     _telegram_admin_ids = []
     _domain = None
-    _message_proxy_event = None
+    _receiver = None
     _client_config = {}
     _interactive = False
-    _enabled = True
 
     def __init__(self, config):
         self._client_config = config
@@ -42,26 +39,13 @@ class Telegram(_IMessageClient):
             self._telegram_chat_id = self._client_config.get('chat_id')
             self._webhook = self._client_config.get('webhook')
             telegram_admin_ids = self._client_config.get('admin_ids')
-            if telegram_admin_ids:
-                self._telegram_admin_ids = telegram_admin_ids.split(",")
-            self._telegram_user_ids = self._telegram_admin_ids
+            self._telegram_admin_ids = telegram_admin_ids.split(",") if telegram_admin_ids else []
+            self._telegram_user_ids = self._telegram_admin_ids.copy()
             telegram_user_ids = self._client_config.get('user_ids')
             if telegram_user_ids:
                 self._telegram_user_ids.extend(telegram_user_ids.split(","))
-            if self._telegram_token and self._telegram_chat_id:
-                if self._webhook:
-                    if self._domain:
-                        self._webhook_url = "%s/telegram" % self._domain
-                        self.__set_bot_webhook()
-                    if self._message_proxy_event:
-                        self._message_proxy_event.set()
-                        self._message_proxy_event = None
-                elif self._interactive:
-                    self.__del_bot_webhook()
-                    if not self._message_proxy_event:
-                        event = Event()
-                        self._message_proxy_event = event
-                        ThreadHelper().start_thread(self.__start_telegram_message_proxy, [event])
+            if self._webhook and self._domain:
+                self._webhook_url = f"{self._domain}/telegram"
 
     @classmethod
     def match(cls, ctype):
@@ -191,7 +175,7 @@ class Telegram(_IMessageClient):
                     sc_url = "https://api.telegram.org/bot%s/sendPhoto" % self._telegram_token
                     data = {"chat_id": chat_id, "caption": caption, "parse_mode": "Markdown"}
                     files = {"photo": photo_req.content}
-                    res = requests.post(sc_url, proxies=proxies, data=data, files=files)
+                    res = requests.post(sc_url, proxies=proxies, data=data, files=files, timeout=20)
                     flag, msg = _res_parse(res)
                     if flag:
                         return flag, msg
@@ -202,116 +186,72 @@ class Telegram(_IMessageClient):
         flag, msg = _res_parse(res)
         return flag, msg
 
-    def __set_bot_webhook(self):
-        """
-        设置Telegram Webhook
-        """
-        if not self._webhook_url:
+    def start_service(self):
+        """仅在消息服务选定交互客户端后启动，测试配置不启动监听。"""
+        if not self._interactive or not self._telegram_token or not self._telegram_chat_id:
             return
-
+        if self._receiver and not self._receiver.done():
+            return
+        proxy = (Config().get_proxies() or {}).get("https") or None
+        port = Config().get_config("app").get("web_port") or 3000
         try:
-            lock.acquire()
-            global WEBHOOK_STATUS
-            if not WEBHOOK_STATUS:
-                WEBHOOK_STATUS = True
-            else:
-                return
-        finally:
-            lock.release()
+            self._receiver = runtime.submit(lambda _: self._receive(proxy, port))
+        except RuntimeError:
+            log.warn("【Telegram】异步服务不可用，未启动消息接收")
 
-        status = self.__get_bot_webhook()
-        if status and status != 1:
-            if status == 2:
-                self.__del_bot_webhook()
-            values = {"url": self._webhook_url, "allowed_updates": ["message"]}
-            sc_url = "https://api.telegram.org/bot%s/setWebhook?" % self._telegram_token
-            res = RequestUtils(proxies=Config().get_proxies()).get_res(sc_url + urlencode(values))
-            if res is not None:
-                json = res.json()
-                if json.get("ok"):
-                    log.info("【Telegram】Webhook 设置成功，地址为：%s" % self._webhook_url)
-                else:
-                    log.error("【Telegram】Webhook 设置失败：" % json.get("description"))
-            else:
-                log.error("【Telegram】Webhook 设置失败：网络连接故障！")
+    async def _receive(self, proxy, port):
+        base = f"https://api.telegram.org/bot{self._telegram_token}/"
+        try:
+            async with httpx.AsyncClient(base_url=base, proxy=proxy, timeout=15) as api:
+                if self._webhook:
+                    if not self._webhook_url:
+                        log.warn("【Telegram】未配置 Webhook 域名")
+                        return
+                    status = await api.get("getWebhookInfo")
+                    status.raise_for_status()
+                    if status.json().get("result", {}).get("url") != self._webhook_url:
+                        response = await api.post("setWebhook", json={
+                            "url": self._webhook_url, "allowed_updates": ["message"]})
+                        response.raise_for_status()
+                        if not response.json().get("ok"):
+                            log.error("【Telegram】Webhook 设置失败")
+                    return
+                async with httpx.AsyncClient(trust_env=False, timeout=10) as local:
+                    await self._poll(api, local, f"http://127.0.0.1:{port}/telegram")
+        except Exception as error:
+            # Telegram 接口地址含令牌，不记录 URL、报文或异常正文。
+            log.error(f"【Telegram】消息接收服务失败：{type(error).__name__}")
 
-    def __get_bot_webhook(self):
-        """
-        获取Telegram已设置的Webhook
-        :return: 状态：1-存在且相等，2-存在不相等，3-不存在，0-网络出错
-        """
-        sc_url = "https://api.telegram.org/bot%s/getWebhookInfo" % self._telegram_token
-        res = RequestUtils(proxies=Config().get_proxies()).get_res(sc_url)
-        if res is not None and res.json():
-            if res.json().get("ok"):
-                result = res.json().get("result") or {}
-                webhook_url = result.get("url") or ""
-                if webhook_url:
-                    log.info("【Telegram】Webhook 地址为：%s" % webhook_url)
-                pending_update_count = result.get("pending_update_count")
-                last_error_message = result.get("last_error_message")
-                if pending_update_count and last_error_message:
-                    log.warn("【Telegram】Webhook 有 %s 条消息挂起，最后一次失败原因为：%s" % (
-                        pending_update_count, last_error_message))
-                if webhook_url == self._webhook_url:
-                    return 1
-                else:
-                    return 2
-            else:
-                return 3
-        else:
-            return 0
-
-    def __del_bot_webhook(self):
-        """
-        删除Telegram Webhook
-        :return: 是否成功
-        """
-        sc_url = "https://api.telegram.org/bot%s/deleteWebhook" % self._telegram_token
-        res = RequestUtils(proxies=Config().get_proxies()).get_res(sc_url)
-        if res and res.json() and res.json().get("ok"):
-            return True
-        else:
-            return False
-
-    def __start_telegram_message_proxy(self, event: Event):
-        log.info("Telegram消息接收服务启动")
-
-        long_poll_timeout = 5
-
-        def consume_messages(_config, _offset, _sc_url, _ds_url):
-            try:
-                values = {"timeout": long_poll_timeout, "offset": _offset}
-                res = RequestUtils(proxies=_config.get_proxies()).get_res(_sc_url + urlencode(values))
-                if res and res.json():
-                    for msg in res.json().get("result", []):
-                        # 无论本地是否成功，先更新offset，即消息最多成功消费一次
-                        _offset = msg["update_id"] + 1
-                        log.debug("【Telegram】接收到消息: %s" % msg)
-                        local_res = requests.post(_ds_url, json=msg, timeout=10)
-                        log.debug("【Telegram】message: %s processed, response is: %s" % (msg, local_res.text))
-            except Exception as e:
-                ExceptionUtils.exception_traceback(e)
-                log.error("【Telegram】消息接收出现错误: %s" % e)
-            return _offset
-
+    @staticmethod
+    async def _poll(api, local, destination):
         offset = 0
+        configured = False
+        delay = 1
         while True:
-            _config = Config()
-            web_port = _config.get_config("app").get("web_port")
-            sc_url = "https://api.telegram.org/bot%s/getUpdates?" % self._telegram_token
-            ds_url = "http://127.0.0.1:%s/telegram" % web_port
-            if not self._enabled:
-                log.info("Telegram消息接收服务已停止")
-                break
-
-            i = 0
-            while i < 20 and not event.is_set():
-                offset = consume_messages(_config, offset, sc_url, ds_url)
-                i = i + 1
+            try:
+                if not configured:
+                    response = await api.post("deleteWebhook")
+                    response.raise_for_status()
+                    if not response.json().get("ok"):
+                        raise ValueError("注销 Webhook 失败")
+                    configured = True
+                response = await api.get("getUpdates", params={"timeout": 5, "offset": offset})
+                response.raise_for_status()
+                data = response.json()
+                if not data.get("ok"):
+                    raise ValueError("读取消息失败")
+                for message in data["result"]:
+                    # 保留原有最多一次转发语义，本地请求超时不重复执行命令。
+                    offset = message["update_id"] + 1
+                    result = await local.post(destination, json=message)
+                    result.raise_for_status()
+                delay = 1
+            except Exception as error:
+                log.warn(f"【Telegram】接收消息失败：{type(error).__name__}，{delay} 秒后重试")
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 30)
 
     def stop_service(self):
-        """
-        停止服务
-        """
-        self._enabled = False
+        if self._receiver:
+            self._receiver.cancel()
+            self._receiver = None

@@ -74,6 +74,11 @@ class Message(object):
             if client.get("interactive"):
                 self._active_interactive_clients[client.get("search_type")] = client
 
+        # 配置重载时仅启动最终选中的交互客户端，避免重复轮询。
+        telegram = self._active_interactive_clients.get(SearchType.TG)
+        if telegram and telegram.get("client"):
+            telegram["client"].start_service()
+
     def __build_class(self, ctype, conf):
         for message_schema in self._message_schemas:
             try:

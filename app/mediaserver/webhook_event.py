@@ -68,7 +68,7 @@ class WebhookEvent:
                 eventItem['item_path'] = message.get('Item', {}).get('Path')
                 eventItem['item_id'] = message.get('Item', {}).get('Id')
                 eventItem['tmdb_id'] = message.get('Item', {}).get('ProviderIds', {}).get('Tmdb')
-                if len(message.get('Item', {}).get('Overview')) > 100:
+                if len(message["Item"].get("Overview") or "") > 100:
                     eventItem['overview'] = str(message.get('Item', {}).get('Overview'))[:100] + "..."
                 else:
                     eventItem['overview'] = message.get('Item', {}).get('Overview')
@@ -82,34 +82,23 @@ class WebhookEvent:
 
         return eventItem
 
-    def plex_action(self, message):
-        """
-        执行Plex webhook动作
-        """
-        event_info = self.__parse_plex_msg(message)
-        if event_info.get("event") in ["media.play", "media.stop"]:
-            self.send_webhook_message(event_info, 'plex')
-
-    def jellyfin_action(self, message):
-        """
-        执行Jellyfin webhook动作
-        """
-        event_info = self.__parse_jellyfin_msg(message)
-        if event_info.get("event") in ["PlaybackStart", "PlaybackStop"]:
-            self.send_webhook_message(event_info, 'jellyfin')
-
-    def emby_action(self, message):
-        """
-        执行Emby webhook动作
-        """
-        event_info = self.__parse_emby_msg(message)
-        if event_info.get("event") == "system.webhooktest":
+    async def handle(self, resources, channel, payload):
+        parsers = {
+            "plex": (self.__parse_plex_msg, ("media.play", "media.stop")),
+            "jellyfin": (self.__parse_jellyfin_msg, ("PlaybackStart", "PlaybackStop")),
+            "emby": (self.__parse_emby_msg, ("playback.start", "playback.stop",
+                                             "user.authenticated", "user.authenticationfailed")),
+        }
+        parse, events = parsers[channel]
+        info = parse(payload)
+        if info.get("event") not in events:
             return
-        elif event_info.get("event") in ["playback.start",
-                                         "playback.stop",
-                                         "user.authenticated",
-                                         "user.authenticationfailed"]:
-            self.send_webhook_message(event_info, 'emby')
+        if self.is_ignore_webhook_message(info.get("user_name"), info.get("device_name")):
+            return
+        if info.get("ip"):
+            info["location"] = await WebUtils.get_location(resources, info["ip"])
+        # 媒体服务器 SDK、消息渠道及数据库仍使用同步接口。
+        await resources.database(self.send_webhook_message, info, channel)
 
     def send_webhook_message(self, event_info, channel):
         """
@@ -135,9 +124,6 @@ class WebhookEvent:
             "jellyfin": "https://play-lh.googleusercontent.com/SCsUK3hCCRqkJbmLDctNYCfehLxsS4ggD1ZPHIFrrAN1Tn9yhjmGMPep2D9lMaaa9eQi"
         }
 
-        if self.is_ignore_webhook_message(event_info.get('user_name'), event_info.get('device_name')):
-            return
-
         # 消息标题
         if event_info.get('item_type') == "TV":
             message_title = f"{_webhook_actions.get(event_info.get('event'))}剧集 {event_info.get('item_name')}"
@@ -147,12 +133,13 @@ class WebhookEvent:
             message_title = f"{_webhook_actions.get(event_info.get('event'))}"
 
         # 消息内容
-        if {event_info.get('user_name')}:
-            message_texts = [f"用户：{event_info.get('user_name')}"]
+        message_texts = []
+        if event_info.get('user_name'):
+            message_texts.append(f"用户：{event_info.get('user_name')}")
         if event_info.get('device_name'):
             message_texts.append(f"设备：{event_info.get('client')} {event_info.get('device_name')}")
         if event_info.get('ip'):
-            message_texts.append(f"位置：{event_info.get('ip')} {WebUtils.get_location(event_info.get('ip'))}")
+            message_texts.append(f"位置：{event_info.get('ip')} {event_info.get('location', '')}")
         if event_info.get('percentage'):
             percentage = round(float(event_info.get('percentage')), 2)
             message_texts.append(f"进度：{percentage}%")
@@ -193,6 +180,6 @@ class WebhookEvent:
             return False
         if user_name in webhook_ignore or \
                 device_name in webhook_ignore or \
-                (user_name + ':' + device_name) in webhook_ignore:
+                (user_name and device_name and user_name + ':' + device_name in webhook_ignore):
             return True
         return False

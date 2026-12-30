@@ -1,12 +1,13 @@
 import copy
 import re
+from urllib.parse import quote_plus
 from app.utils.persistent_cache import persistent_memoize
 import cn2an
 
 from app.media import Media, Bangumi, DouBan
 from app.media.meta import MetaInfo
 from app.media.meta._base import MetaBase
-from app.utils import StringUtils, ExceptionUtils, SystemUtils, RequestUtils
+from app.utils import StringUtils, SystemUtils, RequestUtils
 from app.utils.types import MediaType
 from config import Config
 from version import APP_VERSION
@@ -15,22 +16,20 @@ from version import APP_VERSION
 class WebUtils:
 
     @staticmethod
-    def get_location(ip):
+    async def get_location(resources, ip):
         """
         根据IP址查询真实地址
         """
         url = 'https://sp0.baidu.com/8aQDcjqpAAV3otqbppnN2DJv/api.php?co=&resource_id=6006&t=1529895387942&ie=utf8' \
               '&oe=gbk&cb=op_aladdin_callback&format=json&tn=baidu&' \
-              'cb=jQuery110203920624944751099_1529894588086&_=1529894588088&query=%s' % ip
-        r = RequestUtils().get_res(url)
-        r.encoding = 'gbk'
-        html = r.text
+              'cb=jQuery110203920624944751099_1529894588086&_=1529894588088&query=%s' % quote_plus(str(ip))
         try:
-            c1 = html.split('location":"')[1]
-            c2 = c1.split('","')[0]
-            return c2
-        except Exception as err:
-            ExceptionUtils.exception_traceback(err)
+            response = await resources.http.read_shared(url, headers={"User-Agent": Config().get_ua()},
+                                                        timeout=5, max_bytes=256 * 1024)
+            html = response.body.decode("gbk", errors="replace")
+            return html.split('location":"', 1)[1].split('"', 1)[0]
+        except Exception:
+            # 定位是可选信息，网络故障或格式变化不应阻止播放通知。
             return ""
 
     @staticmethod
