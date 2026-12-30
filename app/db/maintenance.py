@@ -400,7 +400,7 @@ def get_database_info():
             key: value for key, value in metrics.items()
             if key.startswith("sqlite_write_") or key in (
                 "sqlite_busy_errors", "sqlite_busy_snapshot_errors", "sqlite_pending_write_conflicts",
-                "sqlite_unguarded_writes", "sql_count", "sql_seconds", "sql_max_seconds", "sql_errors")
+                "sqlite_unguarded_writes", "retries", "sql_count", "sql_seconds", "sql_max_seconds", "sql_errors")
         }
     else:
         status["sqlite"] = None

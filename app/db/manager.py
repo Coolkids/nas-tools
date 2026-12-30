@@ -17,6 +17,7 @@ from app.db.backends import create_backend
 from app.db.contracts import DatabaseStatus
 from app.db.models import validate_string_lengths
 from app.db.sqlite_queue import SQLiteWriteQueue
+from app.db.sqlite_watch import SQLiteWriteTimeout, SQLiteWriteWatch, arm_statement, check_deadline, disarm
 from app.utils.storage_jobs import STORAGE_JOBS
 
 
@@ -32,6 +33,8 @@ class DatabaseManager:
         self._lock = RLock()
         self._writes = SQLiteWriteQueue()
         self._writer = local()
+        self._watch = SQLiteWriteWatch()
+        self._write_fault = False
         self._engine = None
         self._backend = None
         self._settings = None
@@ -58,6 +61,7 @@ class DatabaseManager:
             "pool_acquisition_seconds": 0.0,
             "pool_acquisition_max_seconds": 0.0,
             "reported_rowcount": 0,
+            "sqlite_write_rollback_failures": 0,
             "sqlite_busy_errors": 0,
             "sqlite_busy_snapshot_errors": 0,
             "sqlite_pending_write_conflicts": 0,
@@ -122,6 +126,9 @@ class DatabaseManager:
                 set_wait_observer(self._record_pool_acquisition)
             event.listen(engine, "connect",
                          lambda connection, record: backend.configure_connection(connection))
+            if backend.name == "sqlite":
+                event.listen(engine, "commit", self._before_sqlite_commit)
+                event.listen(engine, "rollback", self._before_sqlite_rollback)
             event.listen(engine, "before_cursor_execute", self._before_cursor_execute)
             event.listen(engine, "after_cursor_execute", self._after_cursor_execute)
             event.listen(engine, "handle_error", self._handle_sql_error)
@@ -315,9 +322,26 @@ class DatabaseManager:
     def record_exclusive_maintenance(self, elapsed):
         self._record_metric("exclusive_maintenance_seconds", max(0.0, elapsed))
 
+    @staticmethod
+    def _before_sqlite_rollback(connection):
+        if not connection.invalidated:
+            disarm(connection.connection.driver_connection, connection.info)
+
+    @staticmethod
+    def _before_sqlite_commit(connection):
+        deadline = disarm(connection.connection.driver_connection, connection.info)
+        try:
+            check_deadline(deadline)
+        except SQLiteWriteTimeout:
+            # 提交事件抛错后底层事务可能仍然存在，丢弃连接以确保不会提交。
+            connection.invalidate()
+            raise
+
     def _before_cursor_execute(self, connection, cursor, statement, parameters,
                                context, executemany):
-        # Keep only timing and row counts; SQL and bound values may contain secrets.
+        deadline = getattr(self._writer, "deadline", None)
+        if deadline is not None:
+            arm_statement(connection, deadline)
         context._nas_tools_started_at = time.perf_counter()
 
     def _after_cursor_execute(self, connection, cursor, statement, parameters,
@@ -355,11 +379,22 @@ class DatabaseManager:
                     or error_code in {1205, 1213}):
                 self._metrics["lock_conflict_errors"] += 1
 
+        deadline = getattr(self._writer, "deadline", None)
+        if deadline is not None:
+            if exception_context.execution_context is None or code == sqlite3.SQLITE_INTERRUPT:
+                # 中断 DML 时 SQLite 可能已自行回滚。丢弃连接，避免二次回滚覆盖原异常。
+                exception_context.is_disconnect = True
+                exception_context.invalidate_pool_on_disconnect = False
+            if code in (sqlite3.SQLITE_INTERRUPT, sqlite3.SQLITE_BUSY) and time.monotonic() >= deadline:
+                return SQLiteWriteTimeout("SQLite 写事务超时，已停止执行 SQL")
+
     def _on_connection_checkout(self, dbapi_connection, connection_record,
                                 connection_proxy):
         self._record_metric("connection_checkouts")
 
     def _on_connection_checkin(self, dbapi_connection, connection_record):
+        if dbapi_connection is not None and "sqlite_write_deadline" in connection_record.info:
+            disarm(dbapi_connection, connection_record.info)
         self._record_metric("connection_checkins")
 
     def metrics(self):
@@ -370,6 +405,8 @@ class DatabaseManager:
                 self._engine.pool.checkedout() if self._engine is not None else 0)
         if self._engine is not None and self._settings.get("type") == "sqlite":
             result.update(self._writes.metrics())
+            result.update(self._watch.metrics())
+            result["sqlite_write_fault"] = self._write_fault
             path = self._engine.url.database
             try:
                 result["sqlite_wal_bytes"] = (os.path.getsize(path + "-wal")
@@ -422,7 +459,7 @@ class DatabaseManager:
         return create_backend(engine.dialect.name).release(engine)
 
     @contextmanager
-    def write_slot(self, *, scope="session"):
+    def write_slot(self, *, scope="session", background=False):
         """Queue before opening the write snapshot, including reads used for decisions."""
         if self.backend.name != "sqlite" or STORAGE_JOBS.owns_exclusive_lock():
             yield
@@ -434,6 +471,8 @@ class DatabaseManager:
                 raise RuntimeError("SQLite 禁止跨连接嵌套写事务")
             yield
             return
+        if background:
+            self._watch.check_priority()
         if self._session.registry.has():
             session = self._session()
             tx = session.get_transaction()
@@ -451,11 +490,16 @@ class DatabaseManager:
                 # 提交后保留的对象需在新事务内重新加载。
                 session.expire_all()
         with self._writes.enter():
+            if self._write_fault:
+                raise RuntimeError("SQLite 无法确认旧写连接已释放，请重启服务后再写入")
+            self._writer.deadline = self._watch.start(scope)
             self._writer.scope = scope
             try:
                 yield
             finally:
                 self._writer.scope = None
+                self._writer.deadline = None
+                self._watch.finish()
 
     @contextmanager
     def read_transaction(self):
@@ -469,9 +513,9 @@ class DatabaseManager:
                 yield session
 
     @contextmanager
-    def transaction(self):
-        """Own one commit for the outermost unit of work on this scoped session."""
-        with self.write_slot():
+    def transaction(self, *, background=False):
+        """最外层事务负责提交或回滚，在清理完成后归还写入资格。"""
+        with self.write_slot(background=background):
             session = self.session
             depth = int(session.info.get(TRANSACTION_DEPTH_KEY, 0))
             session.info[TRANSACTION_DEPTH_KEY] = depth + 1
@@ -481,12 +525,26 @@ class DatabaseManager:
             try:
                 yield session
                 if depth == 0:
+                    check_deadline(getattr(self._writer, "deadline", None))
                     session.commit()
                     self._commit_count += 1
             except rollback_on:
-                session.rollback()
                 if depth == 0:
                     self._record_metric("rollback_count")
+                try:
+                    session.rollback()
+                except BaseException as error:
+                    if self._backend.name != "sqlite":
+                        raise
+                    self._record_metric("sqlite_write_rollback_failures")
+                    try:
+                        session.invalidate()
+                    except BaseException:
+                        # 连接状态无法确认时，排队中的线程也不能开始下一笔写入。
+                        self._write_fault = True
+                        logging.getLogger(__name__).critical("SQLite 回滚及连接失效均失败，已停止主库写入")
+                        raise
+                    raise RuntimeError("SQLite 回滚失败，已废弃当前连接") from error
                 raise
             finally:
                 if depth == 0:
@@ -500,6 +558,29 @@ class DatabaseManager:
                     session.info[TRANSACTION_DEPTH_KEY] = depth
                 else:
                     session.info.pop(TRANSACTION_DEPTH_KEY, None)
+
+    def run_transaction(self, operation, *, retry_safe=False, attempts=3):
+        """只重放明确允许重试的完整操作，每次退避都在释放写入资格之后。"""
+        session = self.session
+        sqlite = self._backend.name == "sqlite"
+        nested = session.info.get(TRANSACTION_DEPTH_KEY) or getattr(self._writer, "scope", None)
+        # 外部暂存对象无法由回调重建，回滚后不能直接重放。
+        replay = retry_safe and not nested and not (session.new or session.dirty or session.deleted)
+        for attempt in range(max(1, attempts)):
+            committing = False
+            try:
+                with self.transaction() as writer:
+                    result = operation(writer)
+                    if sqlite and replay:
+                        writer.flush()
+                    committing = True
+                return result
+            except DBAPIError as error:
+                if (not replay or attempt + 1 >= attempts or error.connection_invalidated
+                        or (sqlite and committing) or not self.is_retryable_transaction_error(error)):
+                    raise
+                self.record_retry()
+                time.sleep(0.5 * 2 ** attempt)
 
     @property
     def commit_count(self):

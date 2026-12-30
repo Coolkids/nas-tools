@@ -86,7 +86,10 @@ class DbHelper:
         log.info("【历史清理】开始清理%s，保留 %s %s，最多保留 %s 条，清理 %s 之前的记录" % (
             label, retention_value, "天" if retention_unit == "day" else "个月", max_records, older_than))
         sqlite = self._db.database_manager.backend.name == "sqlite"
-        batch = self._db.transaction if sqlite else nullcontext
+
+        def batch():
+            return self._db.database_manager.transaction(background=True) if sqlite else nullcontext()
+
         deleted_count = 0
         last_id = 0
         while True:
@@ -965,8 +968,15 @@ class DbHelper:
             query = query.filter(RSSMOVIES.ID != int(rssid))
         return query.first() is not None
 
+    def insert_rss_movie(self, media_info, *args, **kwargs):
+        if not media_info or not media_info.title:
+            return -1
+        # 图片可能需要请求外部服务，必须在排队前准备，重试时复用结果。
+        image = media_info.get_message_image()
+        return self._insert_rss_movie(media_info, image, *args, **kwargs)
+
     @DbPersist(_db, retry_safe=True)
-    def insert_rss_movie(self, media_info,
+    def _insert_rss_movie(self, media_info, image,
                          state='D',
                          search_sites=None,
                          over_edition=0,
@@ -985,10 +995,6 @@ class DbHelper:
         """
         if search_sites is None:
             search_sites = []
-        if not media_info:
-            return -1
-        if not media_info.title:
-            return -1
         self.lock_subscription_writes(self._db.session)
         if (self.is_exists_rss_movie(media_info.title, media_info.year, rssid)
                 or self._same_subscription(RSSMOVIES, media_info, rssid)):
@@ -1001,7 +1007,7 @@ class DbHelper:
             NAME=media_info.title,
             YEAR=str(media_info.year) if media_info.year is not None else None,
             TMDBID=self._identifier_string(media_info.tmdb_id),
-            IMAGE=media_info.get_message_image(),
+            IMAGE=image,
             SEARCH_SITES=json.dumps(search_sites),
             OVER_EDITION=self._optional_integer(over_edition) or 0,
             FILTER_RESTYPE=filter_restype,
@@ -1194,9 +1200,15 @@ class DbHelper:
             filters.append(RSSTVS.ID != int(rssid))
         return self._db.query(RSSTVS).filter(*filters).count() > 0
 
+    def insert_rss_tv(self, media_info, *args, **kwargs):
+        if not media_info or not media_info.title:
+            return -1
+        # 图片可能需要请求外部服务，必须在排队前准备，重试时复用结果。
+        image = media_info.get_message_image()
+        return self._insert_rss_tv(media_info, image, *args, **kwargs)
+
     @DbPersist(_db, retry_safe=True)
-    def insert_rss_tv(self,
-                      media_info,
+    def _insert_rss_tv(self, media_info, image,
                       total,
                       lack=0,
                       state="D",
@@ -1220,10 +1232,6 @@ class DbHelper:
         """
         if search_sites is None:
             search_sites = []
-        if not media_info:
-            return -1
-        if not media_info.title:
-            return -1
         if fuzzy_match and media_info.begin_season is None:
             season_str = ""
         else:
@@ -1242,7 +1250,7 @@ class DbHelper:
             YEAR=str(media_info.year) if media_info.year is not None else None,
             SEASON=season_str,
             TMDBID=self._identifier_string(media_info.tmdb_id),
-            IMAGE=media_info.get_message_image(),
+            IMAGE=image,
             SEARCH_SITES=json.dumps(search_sites),
             OVER_EDITION=self._optional_integer(over_edition) or 0,
             FILTER_RESTYPE=filter_restype,

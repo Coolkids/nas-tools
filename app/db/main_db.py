@@ -1,8 +1,6 @@
 import logging
-from contextlib import nullcontext
 import os
 import threading
-import time
 from sqlalchemy import text
 
 from app.db.models import Base
@@ -199,32 +197,22 @@ class DbPersist(object):
         def persist(*args, **kwargs):
             session = self.db.session
             nested = bool(session.info.get(TRANSACTION_DEPTH_KEY, 0))
-            for attempt in range(self.retries):
-                try:
-                    # Each cleanup batch owns its transaction and rejoins the FIFO.
-                    batches = self.sqlite_batches and DATABASE.backend.name == "sqlite"
-                    with nullcontext() if batches else DATABASE.transaction():
-                        ret = f(*args, **kwargs)
-                    return True if ret is None else ret
-                except SQLiteWriteBoundaryError:
+            try:
+                if self.sqlite_batches and DATABASE.backend.name == "sqlite":
+                    # 每批独立提交，不能在失败时重放已完成的批次。
+                    ret = f(*args, **kwargs)
+                else:
+                    ret = DATABASE.run_transaction(
+                        lambda session: f(*args, **kwargs),
+                        retry_safe=self.retry_safe, attempts=self.retries)
+                return True if ret is None else ret
+            except SQLiteWriteBoundaryError:
+                raise
+            except Exception as error:
+                if nested:
                     raise
-                except Exception as e:
-                    if nested:
-                        # 保持外层事务单元的原子性，并由外层调用者负责回滚。
-                        raise
-                    if not self.retry_safe or not DATABASE.is_retryable_transaction_error(e):
-                        ExceptionUtils.exception_traceback(e)
-                        self.db.rollback()
-                        return False
-                    DATABASE.record_retry()
-                    self.db.rollback()
-                    if attempt < self.retries - 1:
-                        time.sleep(0.5 * (2 ** attempt))
-                    else:
-                        ExceptionUtils.exception_traceback(e)
-                        return False
-            return False
-
+                ExceptionUtils.exception_traceback(error)
+                return False
         return persist
 
 
