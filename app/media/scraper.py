@@ -1,16 +1,19 @@
 import os.path
 import time
+from functools import cache
+from itertools import batched
+from urllib.parse import urlsplit
 from xml.dom import minidom
 
 import log
 from app.helper import FfmpegHelper
 from app.media.douban import DouBan
 from config import TMDB_IMAGE_W500_URL
-from app.utils import DomUtils, RequestUtils, ExceptionUtils
+from app.services.reads import read_many
+from app.utils import DomUtils
 from app.utils.types import MediaType
 from app.media import Media
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
 
 class Scraper:
     media = None
@@ -258,30 +261,30 @@ class Scraper:
         self.__save_nfo(doc, os.path.join(out_path, os.path.join(out_path, "%s.nfo" % file_name)))
 
     @staticmethod
-    def __save_image(url, out_path, itype=''):
-        """
-        下载poster.jpg并保存
-        """
-        if not url or not out_path:
-            return
-        if itype:
-            image_path = os.path.join(out_path, "%s.%s" % (itype, str(url).split('.')[-1]))
-        else:
-            image_path = out_path
-        if os.path.exists(image_path):
-            return
-        try:
-            log.info(f"【Scraper】正在下载{itype}图片：{url} ...")
-            r = RequestUtils().get_res(url)
-            if r:
-                with open(file=image_path,
-                          mode="wb") as img:
-                    img.write(r.content)
-                log.info(f"【Scraper】{itype}图片已保存：{out_path}")
-            else:
-                log.info(f"【Scraper】{itype}图片下载失败，请检查网络连通性")
-        except Exception as err:
-            ExceptionUtils.exception_traceback(err)
+    def __download_images(images):
+        # 限制每轮驻留内存的图片数量。网络并发和同站限流由应用的异步 HTTP 池管理。
+        for batch in batched(images.items(), 5):
+            for (path, _), response in zip(batch, read_many([url for _, url in batch], timeout=30)):
+                if response is None or not response.content:
+                    log.warn(f"【Scraper】图片下载失败：{path}")
+                    continue
+                created = False
+                try:
+                    # 在文件转移线程写盘，不占用事件循环，也不覆盖并发生成的图片。
+                    with open(path, "xb") as image:
+                        created = True
+                        image.write(response.content)
+                    log.info(f"【Scraper】图片已保存：{path}")
+                except FileExistsError:
+                    continue
+                except OSError as error:
+                    if created:
+                        # 清理本次未写完的图片，以便下一次刮削重试。
+                        try:
+                            os.unlink(path)
+                        except OSError as cleanup_error:
+                            log.warn(f"【Scraper】清理残缺图片失败：{cleanup_error}")
+                    log.error(f"【Scraper】图片保存失败：{path}，{error}")
 
     @staticmethod
     def __save_nfo(doc, out_file):
@@ -290,293 +293,116 @@ class Scraper:
             xml_file.write(xml_str)
 
     def gen_scraper_files(self, media, scraper_nfo, scraper_pic, dir_path, file_name, file_ext):
-        """
-        刮削元数据
-        :param media: 已识别的媒体信息
-        :param scraper_nfo: NFO刮削配置
-        :param scraper_pic: 图片刮削配置
-        :param dir_path: 文件路径
-        :param file_name: 文件名，不含后缀
-        :param file_ext: 文件后缀
-        """
-        if not scraper_nfo:
-            scraper_nfo = {}
-        if not scraper_pic:
-            scraper_pic = {}
+        """文件转移线程负责元数据与落盘，图片统一交给应用循环并发下载。"""
+        movie = media.type == MediaType.MOVIE
+        kind = "movie" if movie else "tv"
+        nfo = (scraper_nfo or {}).get(kind) or {}
+        pictures = (scraper_pic or {}).get(kind) or {}
+        root = dir_path if movie else os.path.dirname(dir_path)
+        images = {}
 
-        try:
-            with ThreadPoolExecutor(max_workers=5) as pool:
-                tasks = []
-                # 电影
-                if media.type == MediaType.MOVIE:
-                    scraper_movie_nfo = scraper_nfo.get("movie")
-                    scraper_movie_pic = scraper_pic.get("movie")
+        def collect(url, directory, name):
+            if not url:
+                return
+            extension = os.path.splitext(urlsplit(url).path)[1]
+            path = os.path.join(directory, name + (extension or ".jpg"))
+            if not os.path.exists(path):
+                images[path] = url
 
-                    #  movie nfo
-                    if scraper_movie_nfo.get("basic") or scraper_movie_nfo.get("credits"):
-                        # 已存在时不处理
-                        if not os.path.exists(os.path.join(dir_path, "movie.nfo")) \
-                                and not os.path.exists(os.path.join(dir_path, "%s.nfo" % file_name)):
-                            # 查询Douban信息
-                            if scraper_movie_nfo.get("credits") and scraper_movie_nfo.get("credits_chinese"):
-                                doubaninfo = self.douban.get_douban_info(media)
-                            else:
-                                doubaninfo = None
-                            #  生成电影描述文件
-                            '''
-                                def gen_movie_nfo_file(self,
-                                   tmdbinfo: dict,
-                                   doubaninfo: dict,
-                                   scraper_movie_nfo: dict,
-                                   out_path,
-                                   file_name):
-                            '''
-                            tasks.append(pool.submit(
-                                self.gen_movie_nfo_file,
-                                media.tmdb_info,doubaninfo,scraper_movie_nfo,dir_path,file_name
-                            ))
-                    # poster
-                    if scraper_movie_pic.get("poster"):
-                        tasks.append(pool.submit(
-                            self.__save_image,
-                            media.get_poster_image(original=True),
-                            dir_path,
-                            "poster"
-                        ))
-                    # backdrop
-                    if scraper_movie_pic.get("backdrop"):
-                        tasks.append(pool.submit(
-                            self.__save_image,
-                            media.get_backdrop_image(default=False, original=True),
-                            dir_path,
-                            "fanart"
-                        ))
-                    # background
-                    if scraper_movie_pic.get("background"):
-                        tasks.append(pool.submit(
-                            self.__save_image,
-                            media.fanart.get_background(media_type=media.type, queryid=media.tmdb_id),
-                            dir_path,
-                            "background"
-                        ))
-                    # logo
-                    if scraper_movie_pic.get("logo"):
-                        tasks.append(pool.submit(
-                            self.__save_image,
-                            media.fanart.get_logo(media_type=media.type, queryid=media.tmdb_id),
-                            dir_path,
-                            "logo"
-                        ))
-                    # disc
-                    if scraper_movie_pic.get("disc"):
-                        tasks.append(pool.submit(
-                            self.__save_image,
-                            media.fanart.get_disc(media_type=media.type, queryid=media.tmdb_id),
-                            dir_path,
-                            "disc"
-                        ))
-                    # banner
-                    if scraper_movie_pic.get("banner"):
-                        tasks.append(pool.submit(
-                            self.__save_image,
-                            media.fanart.get_banner(media_type=media.type, queryid=media.tmdb_id),
-                            dir_path,
-                            "banner"
-                        ))
-                    # thumb
-                    if scraper_movie_pic.get("thumb"):
-                        tasks.append(pool.submit(
-                            self.__save_image,
-                            media.fanart.get_thumb(media_type=media.type, queryid=media.tmdb_id),
-                            dir_path,
-                            "thumb"
-                        ))
-                # 电视剧
+        def generate_nfo():
+            if not (nfo.get("basic") or nfo.get("credits")):
+                return
+            if os.path.exists(os.path.join(root, "movie.nfo" if movie else "tvshow.nfo")):
+                return
+            if movie and os.path.exists(os.path.join(root, file_name + ".nfo")):
+                return
+            douban = None
+            if nfo.get("credits") and nfo.get("credits_chinese"):
+                douban = self.douban.get_douban_info(media)
+            if movie:
+                self.gen_movie_nfo_file(media.tmdb_info, douban, nfo, root, file_name)
+            else:
+                self.gen_tv_nfo_file(media.tmdb_info, douban, nfo, root)
+
+        def run_task(func, *args):
+            try:
+                func(*args)
+            except Exception as error:
+                log.error(f"【Scraper】刮削子任务 {func.__name__} 失败：{type(error).__name__}")
+
+        def artwork(key, name, method):
+            if key == "poster":
+                collect(media.get_poster_image(original=True), root, name)
+            elif key == "backdrop":
+                collect(media.get_backdrop_image(default=False, original=True), root, name)
+            else:
+                queryid = media.tmdb_id if movie else media.tvdb_id
+                url = getattr(media.fanart, method)(media_type=media.type, queryid=queryid)
+                collect(url, dir_path, name)
+
+        run_task(generate_nfo)
+        # 保持已有电影、剧集目录和图片命名规则。
+        for key, name, method in (
+            ("poster", "poster", None),
+            ("backdrop", "fanart", None),
+            ("background", "background" if movie else "show", "get_background"),
+            ("logo", "logo", "get_logo"),
+            ("disc", "disc", "get_disc") if movie else ("clearart", "clearart", "get_disc"),
+            ("banner", "banner", "get_banner"),
+            ("thumb", "thumb", "get_thumb"),
+        ):
+            if pictures.get(key):
+                run_task(artwork, key, name, method)
+
+        if not movie:
+            @cache
+            def season_detail():
+                return self.media.get_tmdb_tv_season_detail(
+                    tmdbid=media.tmdb_id, season=int(media.get_season_seq()))
+
+            def season_nfo():
+                if not os.path.exists(os.path.join(dir_path, "season.nfo")) and season_detail():
+                    self.gen_tv_season_nfo_file(season_detail(), int(media.get_season_seq()), dir_path)
+
+            def episode_nfo():
+                if not os.path.exists(os.path.join(dir_path, file_name + ".nfo")) and season_detail():
+                    self.gen_tv_episode_nfo_file(season_detail(), nfo, int(media.get_season_seq()),
+                                                 int(media.get_episode_seq()), dir_path, file_name)
+
+            def season_artwork(key, suffix):
+                season = media.get_season_seq()
+                lookup = getattr(media.fanart, "get_season" + key)
+                url = lookup(media_type=media.type, queryid=media.tvdb_id, season=season)
+                if not url and key == "poster":
+                    poster = (season_detail() or {}).get("poster_path")
+                    if poster:
+                        url = TMDB_IMAGE_W500_URL % poster
+                collect(url, root, f"season{season.zfill(2)}-{suffix}")
+
+            def episode_thumb():
+                path = os.path.join(dir_path, file_name + "-thumb.jpg")
+                if os.path.exists(path):
+                    return
+                url = self.media.get_episode_images(tv_id=media.tmdb_id, season_id=media.get_season_seq(),
+                                                    episode_id=media.get_episode_seq(), orginal=True)
+                if url:
+                    images[path] = url
                 else:
-                    scraper_tv_nfo = scraper_nfo.get("tv")
-                    scraper_tv_pic = scraper_pic.get("tv")
+                    video = os.path.join(dir_path, file_name + file_ext)
+                    if not FfmpegHelper.get_thumb_image_from_video(video_path=video, image_path=path):
+                        log.warn(f"【Scraper】无法从视频生成缩略图：{video}")
 
-                    # tv nfo
-                    if not os.path.exists(os.path.join(os.path.dirname(dir_path), "tvshow.nfo")):
-                        if scraper_tv_nfo.get("basic") or scraper_tv_nfo.get("credits"):
-                            # 查询Douban信息
-                            if scraper_tv_nfo.get("credits") and scraper_tv_nfo.get("credits_chinese"):
-                                doubaninfo = self.douban.get_douban_info(media)
-                            else:
-                                doubaninfo = None
-                            # 根目录描述文件
-                            tasks.append(pool.submit(
-                                self.gen_tv_nfo_file,
-                                media.tmdb_info, doubaninfo, scraper_tv_nfo, os.path.dirname(dir_path)
-                            ))
-                    # poster
-                    if scraper_tv_pic.get("poster"):
-                        tasks.append(pool.submit(
-                            self.__save_image,
-                            media.get_poster_image(original=True),
-                            os.path.dirname(dir_path),
-                            "poster"
-                        ))
-                    # backdrop
-                    if scraper_tv_pic.get("backdrop"):
-                        tasks.append(pool.submit(
-                            self.__save_image,
-                            media.get_backdrop_image(default=False, original=True),
-                            os.path.dirname(dir_path),
-                            "fanart"
-                        ))
-                    # background
-                    if scraper_tv_pic.get("background"):
-                        tasks.append(pool.submit(
-                            self.__save_image,
-                            media.fanart.get_background(media_type=media.type, queryid=media.tvdb_id),
-                            dir_path,
-                            "show"
-                        ))
-                    # logo
-                    if scraper_tv_pic.get("logo"):
-                        tasks.append(pool.submit(
-                            self.__save_image,
-                            media.fanart.get_logo(media_type=media.type, queryid=media.tvdb_id),
-                            dir_path,
-                            "logo"
-                        ))
-                    # clearart
-                    if scraper_tv_pic.get("clearart"):
-                        tasks.append(pool.submit(
-                            self.__save_image,
-                            media.fanart.get_disc(media_type=media.type, queryid=media.tvdb_id),
-                            dir_path,
-                            "clearart"
-                        ))
-                    # banner
-                    if scraper_tv_pic.get("banner"):
-                        tasks.append(pool.submit(
-                            self.__save_image,
-                            media.fanart.get_banner(media_type=media.type, queryid=media.tvdb_id),
-                            dir_path,
-                            "banner"
-                        ))
-                    # thumb
-                    if scraper_tv_pic.get("thumb"):
-                        tasks.append(pool.submit(
-                            self.__save_image,
-                            media.fanart.get_thumb(media_type=media.type, queryid=media.tvdb_id),
-                            dir_path,
-                            "thumb"
-                        ))
+            if nfo.get("season_basic"):
+                run_task(season_nfo)
+            if nfo.get("episode_basic") or nfo.get("episode_credits"):
+                run_task(episode_nfo)
+            for key, suffix in (("poster", "poster"), ("banner", "banner"), ("thumb", "landscape")):
+                if pictures.get("season_" + key):
+                    run_task(season_artwork, key, suffix)
+            if pictures.get("episode_thumb"):
+                run_task(episode_thumb)
 
-                    # season nfo
-                    if scraper_tv_nfo.get("season_basic"):
-                        if not os.path.exists(os.path.join(dir_path, "season.nfo")):
-                            # season nfo
-                            def season_basic_task():
-                                seasoninfo = self.media.get_tmdb_tv_season_detail(tmdbid=media.tmdb_id,
-                                                                                  season=int(media.get_season_seq()))
-                                if seasoninfo:
-                                    self.gen_tv_season_nfo_file(seasoninfo, int(media.get_season_seq()), dir_path)
-
-                            tasks.append(pool.submit(season_basic_task))
-
-                    # episode nfo
-                    if scraper_tv_nfo.get("episode_basic") \
-                            or scraper_tv_nfo.get("episode_credits"):
-                        if not os.path.exists(os.path.join(dir_path, "%s.nfo" % file_name)):
-
-                            def episode_basic_task():
-                                seasoninfo = self.media.get_tmdb_tv_season_detail(tmdbid=media.tmdb_id,
-                                                                                        season=int(media.get_season_seq()))
-                                if seasoninfo:
-                                    self.gen_tv_episode_nfo_file(tmdbinfo=seasoninfo,
-                                                                 scraper_tv_nfo=scraper_tv_nfo,
-                                                                 season=int(media.get_season_seq()),
-                                                                 episode=int(media.get_episode_seq()),
-                                                                 out_path=dir_path,
-                                                                 file_name=file_name)
-
-                            tasks.append(pool.submit(episode_basic_task))
-
-                    # season poster
-                    if scraper_tv_pic.get("season_poster"):
-                        def season_poster_task():
-                            season_poster = "season%s-poster" % media.get_season_seq().rjust(2, '0')
-                            seasonposter = media.fanart.get_seasonposter(media_type=media.type,
-                                                                         queryid=media.tvdb_id,
-                                                                         season=media.get_season_seq())
-
-                            if seasonposter:
-                                self.__save_image(seasonposter,
-                                                  os.path.dirname(dir_path),
-                                                  season_poster)
-                            else:
-                                season_info = self.media.get_tmdb_tv_season_detail(tmdbid=media.tmdb_id,
-                                                                                  season=int(media.get_season_seq()))
-                                if season_info:
-                                    self.__save_image(TMDB_IMAGE_W500_URL % season_info.get("poster_path"),
-                                                      os.path.dirname(dir_path),
-                                                      season_poster)
-
-                        tasks.append(pool.submit(season_poster_task))
-
-
-
-                    # season banner
-                    if scraper_tv_pic.get("season_banner"):
-                        def season_banner_task():
-                            seasonbanner = media.fanart.get_seasonbanner(media_type=media.type,
-                                                                         queryid=media.tvdb_id,
-                                                                         season=media.get_season_seq())
-                            if seasonbanner:
-                                self.__save_image(seasonbanner,
-                                                  os.path.dirname(dir_path),
-                                                  "season%s-banner" % media.get_season_seq().rjust(2, '0'))
-
-                        tasks.append(pool.submit(season_banner_task))
-
-                    # season thumb
-                    if scraper_tv_pic.get("season_thumb"):
-                        def season_thumb_task():
-                            seasonthumb = media.fanart.get_seasonthumb(media_type=media.type,
-                                                                       queryid=media.tvdb_id,
-                                                                       season=media.get_season_seq())
-                            if seasonthumb:
-                                self.__save_image(seasonthumb,
-                                                  os.path.dirname(dir_path),
-                                                  "season%s-landscape" % media.get_season_seq().rjust(2, '0'))
-
-                        tasks.append(pool.submit(season_thumb_task))
-
-                    # episode thumb
-                    if scraper_tv_pic.get("episode_thumb"):
-                        def episode_thumb_task():
-                            episode_thumb = os.path.join(dir_path, file_name + "-thumb.jpg")
-                            if not os.path.exists(episode_thumb):
-                                # 优先从TMDB查询
-                                episode_image = self.media.get_episode_images(tv_id=media.tmdb_id,
-                                                                              season_id=media.get_season_seq(),
-                                                                              episode_id=media.get_episode_seq(),
-                                                                              orginal=True)
-                                if episode_image:
-                                    self.__save_image(episode_image, episode_thumb)
-                                else:
-                                    # 从视频文件生成缩略图
-                                    video_path = os.path.join(dir_path, file_name + file_ext)
-                                    log.info(f"【Scraper】正在生成缩略图：{video_path} ...")
-                                    FfmpegHelper().get_thumb_image_from_video(video_path=video_path,
-                                                                              image_path=episode_thumb)
-                                    log.info(f"【Scraper】缩略图生成完成：{episode_thumb}")
-
-                        tasks.append(pool.submit(episode_thumb_task))
-
-                for f in as_completed(tasks):
-                    try:
-                        f.result()
-                    except Exception as e1:
-                        log.error(f"【Scraper】刮削元数据子任务发生异常", e1)
-
-        except Exception as e:
-            ExceptionUtils.exception_traceback(e)
-            log.error(f"【Scraper】刮削元数据发生异常", e)
+        run_task(self.__download_images, images)
 
     def __gen_people_chinese_info(self, directors, actors, doubaninfo):
         """
