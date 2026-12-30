@@ -3,14 +3,17 @@ from urllib.parse import urlencode
 
 import log
 from config import Config
-from app.mediaserver.client._base import (_IMediaClient, MEDIA_SYNC_PAGE_SIZE,
+from app.services.reads import read_external
+from app.mediaserver.client._base import (_HttpMediaClient, MEDIA_SYNC_PAGE_SIZE,
                                           _get_media_sync_page)
 from app.utils.types import MediaServerType
 from app.utils import RequestUtils, SystemUtils, ExceptionUtils
 
 
-class Jellyfin(_IMediaClient):
+class Jellyfin(_HttpMediaClient):
     schema = "jellyfin"
+    _counts_path = "Items/Counts"
+    _users_path = "Users"
     server_type = MediaServerType.JELLYFIN.value
     _client_config = {}
 
@@ -56,7 +59,7 @@ class Jellyfin(_IMediaClient):
             return []
         req_url = "%sLibrary/VirtualFolders?api_key=%s" % (self._host, self._apikey)
         try:
-            res = RequestUtils().get_res(req_url)
+            res = read_external(req_url)
             if res:
                 return res.json()
             else:
@@ -67,17 +70,21 @@ class Jellyfin(_IMediaClient):
             log.error(f"【{self.server_type}】连接Library/VirtualFolders 出错：" + str(e))
             return []
 
+    @staticmethod
+    def _parse_user_count(data):
+        return len(data)
+
     def get_user_count(self):
         """
         获得用户数量
         """
         if not self._host or not self._apikey:
             return 0
-        req_url = "%sUsers?api_key=%s" % (self._host, self._apikey)
+        req_url = self._stats_url(self._users_path)
         try:
-            res = RequestUtils().get_res(req_url)
+            res = read_external(req_url)
             if res:
-                return len(res.json())
+                return self._parse_user_count(res.json())
             else:
                 log.error(f"【{self.server_type}】Users 未获取到返回数据")
                 return 0
@@ -92,9 +99,9 @@ class Jellyfin(_IMediaClient):
         """
         if not self._host or not self._apikey:
             return None
-        req_url = "%sUsers?api_key=%s" % (self._host, self._apikey)
+        req_url = self._stats_url(self._users_path)
         try:
-            res = RequestUtils().get_res(req_url)
+            res = read_external(req_url)
             if res:
                 users = res.json()
                 for user in users:
@@ -116,7 +123,7 @@ class Jellyfin(_IMediaClient):
         req_url = "%sSystem/ActivityLog/Entries?api_key=%s&Limit=%s" % (self._host, self._apikey, num)
         ret_array = []
         try:
-            res = RequestUtils().get_res(req_url)
+            res = read_external(req_url)
             if res:
                 ret_json = res.json()
                 items = ret_json.get('Items')
@@ -150,9 +157,9 @@ class Jellyfin(_IMediaClient):
         """
         if not self._host or not self._apikey:
             return None
-        req_url = "%sItems/Counts?api_key=%s" % (self._host, self._apikey)
+        req_url = self._stats_url(self._counts_path)
         try:
-            res = RequestUtils().get_res(req_url)
+            res = read_external(req_url)
             if res:
                 return res.json()
             else:
@@ -172,7 +179,7 @@ class Jellyfin(_IMediaClient):
         req_url = "%sUsers/%s/Items?api_key=%s&searchTerm=%s&IncludeItemTypes=Series&Limit=10&Recursive=true" % (
             self._host, self._user, self._apikey, name)
         try:
-            res = RequestUtils().get_res(req_url)
+            res = read_external(req_url)
             if res:
                 res_items = res.json().get("Items")
                 if res_items:
@@ -202,7 +209,7 @@ class Jellyfin(_IMediaClient):
         req_url = "%sShows/%s/Seasons?api_key=%s&userId=%s" % (
             self._host, series_id, self._apikey, self._user)
         try:
-            res = RequestUtils().get_res(req_url)
+            res = read_external(req_url)
             if res:
                 res_items = res.json().get("Items")
                 if res_items:
@@ -227,7 +234,7 @@ class Jellyfin(_IMediaClient):
         req_url = "%sUsers/%s/Items?api_key=%s&searchTerm=%s&IncludeItemTypes=Movie&Limit=10&Recursive=true" % (
             self._host, self._user, self._apikey, title)
         try:
-            res = RequestUtils().get_res(req_url)
+            res = read_external(req_url)
             if res:
                 res_items = res.json().get("Items")
                 if res_items:
@@ -269,7 +276,7 @@ class Jellyfin(_IMediaClient):
         req_url = "%sShows/%s/Episodes?seasonId=%s&&userId=%s&isMissing=false&api_key=%s" % (
             self._host, series_id, season_id, self._user, self._apikey)
         try:
-            res_json = RequestUtils().get_res(req_url)
+            res_json = read_external(req_url)
             if res_json:
                 res_items = res_json.json().get("Items")
                 exists_episodes = []
@@ -309,7 +316,7 @@ class Jellyfin(_IMediaClient):
             return None
         req_url = "%sItems/%s/RemoteImages?api_key=%s" % (self._host, item_id, self._apikey)
         try:
-            res = RequestUtils().get_res(req_url)
+            res = read_external(req_url)
             if res:
                 images = res.json().get("Images")
                 for image in images:
@@ -376,7 +383,7 @@ class Jellyfin(_IMediaClient):
         req_url = "%sUsers/%s/Items/%s?api_key=%s" % (
             self._host, self._user, itemid, self._apikey)
         try:
-            res = RequestUtils().get_res(req_url)
+            res = read_external(req_url)
             if res and res.status_code == 200:
                 return res.json()
         except Exception as e:

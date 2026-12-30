@@ -2,7 +2,7 @@ from app.utils import ExceptionUtils
 from app.utils.types import IndexerType
 from config import Config
 from app.indexer.client._base import _IIndexClient
-from app.utils import RequestUtils
+from app.services.reads import read_external
 from app.helper import IndexerConf
 
 
@@ -51,7 +51,7 @@ class Prowlarr(_IIndexClient):
             return []
         indexer_query_url = f"{self.host}api/v1/indexer?apikey={self.api_key}"
         try:
-            ret = RequestUtils(timeout=15).get_res(indexer_query_url)
+            ret = read_external(indexer_query_url, timeout=15, feature="async_search")
         except Exception as e2:
             ExceptionUtils.exception_traceback(e2)
             return []

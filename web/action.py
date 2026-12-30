@@ -3869,9 +3869,7 @@ class WebAction:
         server_config = Config().get_config(server_type) or {}
         if not server_config.get('host') and not (server_type == 'plex' and server_config.get('username')):
             return {"code": -1, "reason": "not_configured", "msg": "尚未配置媒体服务器"}
-        MediaServerClient = MediaServer()
-        media_counts = MediaServerClient.get_medias_count()
-        UserCount = MediaServerClient.get_user_count()
+        media_counts, UserCount = MediaServer().get_library_counts()
         if media_counts:
             return {
                 "code": 0,

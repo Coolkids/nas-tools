@@ -1,0 +1,51 @@
+"""同步业务入口的只读 HTTP 适配。仅用于无需登录态的 GET。"""
+
+import asyncio
+
+import requests
+
+import log
+from app.runtime.lifecycle import runtime
+from config import Config
+
+
+def enabled(feature):
+    return runtime.running and (Config().get_config("pt") or {}).get(feature, True)
+
+
+def _response(result):
+    if isinstance(result, BaseException):
+        # 在入口线程记录失败，地址和异常正文可能包含访问令牌。
+        log.warn(f"【异步读取】请求失败：{type(result).__name__}")
+        return None
+    # 每个调用者独立设置编码，兼容 RSS 的 apparent_encoding 和旧版缓存。
+    response = requests.Response()
+    response.status_code = result.status
+    response._content = result.body
+    response._content_consumed = True
+    response.headers["Content-Type"] = result.content_type
+    response.encoding = requests.utils.get_encoding_from_headers(response.headers)
+    return response
+
+
+def read_many(urls, timeout=5):
+    """并发读取一组独立的资源，返回顺序与输入相同，单项异常不影响其他项。"""
+    headers = {"User-Agent": Config().get_ua(), "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"}
+
+    async def load(resources):
+        reads = [resources.http.read_shared(url, headers=headers, timeout=timeout) for url in urls]
+        return await asyncio.gather(*reads, return_exceptions=True)
+
+    try:
+        results = runtime.call(load, timeout=timeout + 1)
+    except (TimeoutError, RuntimeError) as exc:
+        log.warn(f"【异步读取】任务未完成：{type(exc).__name__}")
+        return [None] * len(urls)
+    return [_response(result) for result in results]
+
+
+def read_external(url, *, timeout=5, feature="async_external"):
+    if enabled(feature):
+        return read_many([url], timeout)[0]
+    from app.utils import RequestUtils
+    return RequestUtils(timeout=timeout).get_res(url)

@@ -194,6 +194,10 @@ pt:
   search_indexer: builtin
   # Jackett 和 Prowlarr 并发检索使用异步 HTTP，关闭后使用原同步线程池
   async_search: true
+  # 自定义订阅定时抓取和手动预览使用异步 HTTP
+  async_rss: true
+  # 媒体服务器和外部元数据的无登录态只读请求使用异步 HTTP
+  async_external: true
   # 【内建索引器使用的站点】：只有在该站点列表中内建索引器搜索时才会使用
   indexer_sites:
   # 【远程搜索自动择优下载开关】：如开启则微信等渠道搜索后会自动择优选择一项下载，如不开启则需要手工点击进入WEB页面选择下载

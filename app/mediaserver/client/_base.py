@@ -3,6 +3,9 @@ from abc import ABCMeta, abstractmethod
 
 import requests
 
+import log
+from app.services.reads import enabled, read_many
+
 
 def _get_media_sync_page(url, client_name, request_utils, attempts=3):
     """对媒体全量同步的瞬时网络错误和服务端拥塞作有限重试。"""
@@ -29,6 +32,9 @@ MEDIA_SYNC_PAGE_SIZE = 500
 
 
 class _IMediaClient(metaclass=ABCMeta):
+
+    def get_library_counts(self):
+        return self.get_medias_count(), self.get_user_count()
 
     @abstractmethod
     def match(self, ctype):
@@ -133,3 +139,26 @@ class _IMediaClient(metaclass=ABCMeta):
         获取正在播放的会话
         """
         pass
+
+
+class _HttpMediaClient(_IMediaClient):
+    """Emby 和 Jellyfin 的独立统计请求可并行读取。"""
+
+    def _stats_url(self, path):
+        return f"{self._host}{path}?api_key={self._apikey}"
+
+    def get_library_counts(self):
+        if not self._host or not self._apikey or not enabled("async_external"):
+            return super().get_library_counts()
+        counts, users = read_many([self._stats_url(self._counts_path), self._stats_url(self._users_path)])
+        try:
+            media = counts.json() if counts else {}
+        except ValueError:
+            log.warn(f"【{self.server_type}】媒体数量响应无法解析")
+            media = {}
+        try:
+            user_count = self._parse_user_count(users.json()) if users else 0
+        except (ValueError, TypeError, AttributeError):
+            log.warn(f"【{self.server_type}】用户数量响应无法解析")
+            user_count = 0
+        return media, user_count

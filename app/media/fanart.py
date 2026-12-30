@@ -1,5 +1,6 @@
 from app.utils.persistent_cache import persistent_memoize
 
+from app.services.reads import read_external
 from app.utils import RequestUtils, ExceptionUtils
 from app.utils.types import MediaType
 from config import Config, FANART_MOVIE_API_URL, FANART_TV_API_URL
@@ -68,6 +69,8 @@ class Fanart:
         else:
             image_url = FANART_TV_API_URL % queryid
         try:
+            if not cls._proxies or (isinstance(cls._proxies, dict) and not any(cls._proxies.values())):
+                return read_external(image_url)
             return RequestUtils(proxies=cls._proxies, timeout=5).get_res(image_url)
         except Exception as err:
             ExceptionUtils.exception_traceback(err)

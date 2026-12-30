@@ -217,6 +217,10 @@ class MediaServer:
             return []
         return self.server.get_activity_log(limit)
 
+    def get_library_counts(self):
+        server = self.server
+        return server.get_library_counts() if server else (None, 0)
+
     def get_user_count(self):
         """
         获取媒体服务器的总用户数

@@ -19,8 +19,9 @@ from app.media.recognition.records import (
 )
 from app.message import Message
 from app.searcher import Searcher
+from app.services.reads import read_external
 from app.subscribe import Subscribe
-from app.utils import RequestUtils, StringUtils, ExceptionUtils
+from app.utils import StringUtils, ExceptionUtils
 from app.utils.commons import singleton
 from app.utils.types import MediaType, SearchType
 from config import Config
@@ -485,7 +486,7 @@ class RssChecker(object):
             rss_url = "%s?%s" % (rss_url, param_url) if rss_url.find("?") == -1 else "%s&%s" % (rss_url, param_url)
         # 请求数据
         try:
-            ret = RequestUtils().get_res(rss_url)
+            ret = read_external(rss_url, feature="async_rss")
             if not ret:
                 return []
             ret.encoding = ret.apparent_encoding

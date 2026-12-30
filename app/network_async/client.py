@@ -2,8 +2,17 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 
 import httpx
+
+
+@dataclass(frozen=True)
+class ReadResult:
+    status: int
+    body: bytes
+    content_type: str
+    encoding: str
 
 
 async def _strip_cookies(request):
@@ -15,6 +24,7 @@ class HttpPool:
         self._capacity = limit + backlog
         self._global = asyncio.Semaphore(limit)
         self._sites = {}
+        self._pending = {}
         self._per_site = per_site
         self._client = httpx.AsyncClient(
             limits=httpx.Limits(max_connections=limit, max_keepalive_connections=limit),
@@ -41,6 +51,29 @@ class HttpPool:
             self._capacity += 1
 
     async def get_text(self, url, *, site, headers=None, timeout=30, max_bytes=16 << 20):
+        result = await self._read(url, site, headers, timeout, max_bytes)
+        return result.body.decode(result.encoding, errors="replace")
+
+    async def read_shared(self, url, *, headers, timeout=5, max_bytes=16 << 20):
+        """只合并同一地址、凭据和请求选项的在途读取，完成后不缓存。"""
+        target = httpx.URL(url)
+        site = (target.scheme, target.host, target.port)
+        key = (url, tuple(sorted(headers.items())), timeout, max_bytes)
+        task = self._pending.get(key)
+        if task is None:
+            task = asyncio.create_task(self._read(url, site, headers, timeout, max_bytes))
+            self._pending[key] = task
+
+            def done(future):
+                self._pending.pop(key, None)
+                # 最后一个等待者也可能已取消，仍需回收请求异常。
+                if not future.cancelled():
+                    future.exception()
+
+            task.add_done_callback(done)
+        return await asyncio.shield(task)
+
+    async def _read(self, url, site, headers, timeout, max_bytes):
         async with asyncio.timeout(timeout), self._slot(site):
             # 仅允许同源跳转，避免向其他服务发送索引器密钥。
             target = httpx.URL(url)
@@ -58,7 +91,8 @@ class HttpPool:
                         if len(body) + len(chunk) > max_bytes:
                             raise ValueError("响应超过大小限制")
                         body.extend(chunk)
-                    return body.decode(response.encoding or "utf-8", errors="replace")
+                    return ReadResult(response.status_code, bytes(body), response.headers.get("content-type", ""),
+                                      response.encoding or "utf-8")
             raise ValueError("重定向次数过多")
 
     async def close(self):
