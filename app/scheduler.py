@@ -1,4 +1,5 @@
 import datetime
+import logging
 import traceback
 import re
 
@@ -18,6 +19,17 @@ from app.utils.storage_jobs import STORAGE_JOBS
 from config import PT_TRANSFER_INTERVAL, METAINFO_SAVE_INTERVAL, \
     SYNC_TRANSFER_INTERVAL, RSS_CHECK_INTERVAL, \
     RSS_REFRESH_TMDB_INTERVAL, META_DELETE_UNKNOWN_INTERVAL, REFRESH_WALLPAPER_INTERVAL, Config
+
+
+def _filter_hot_refresh_control_log(record):
+    """仅过滤热刷新控制任务每五秒产生的执行开始和成功日志。"""
+    return not (
+        record.levelno == logging.INFO
+        and isinstance(record.args, tuple)
+        and record.args
+        and getattr(record.args[0], "id", None) == "recognition_hot_refresh_control"
+        and (record.msg.startswith('Running job "') or record.msg.endswith(" executed successfully"))
+    )
 
 
 def subscription_cron(expression, timezone=None):
@@ -105,6 +117,7 @@ class Scheduler:
         self.init_config()
         from app.media.recognition.refresh_worker import start_refresh_service
         start_refresh_service()
+        logging.getLogger("apscheduler.executors.default").addFilter(_filter_hot_refresh_control_log)
         self.SCHEDULER = PersistentBackgroundScheduler(namespace='main', timezone=Config().get_timezone(),
                                              executors={
                                                  'default': ThreadPoolExecutor(20)
