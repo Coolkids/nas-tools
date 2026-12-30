@@ -8,7 +8,7 @@ import math
 import re
 import time
 
-from flask import Blueprint, Response, current_app, request, stream_with_context
+from flask import Blueprint, current_app, request
 from flask_login import current_user
 from werkzeug.exceptions import HTTPException
 
@@ -308,25 +308,33 @@ def stream(request_id):
     if set(request.args)-{"after_seq"}:
         raise ValueError("invalid_query_fields")
     who = actor()
-    cursor = integer(request.args.get("after_seq", request.headers.get("Last-Event-ID")), 0)
+    start_seq = integer(request.args.get("after_seq", request.headers.get("Last-Event-ID")), 0)
     initial = read_detail(request_id, who)
-    if cursor > initial["last_seq"]:
+    if start_seq > initial["last_seq"]:
         raise BrowserAPIError("EVENT_CURSOR_AHEAD", "事件游标超出当前记录范围", 409)
     heartbeat = max(.05, float(current_app.config.get("RECOGNITION_SSE_HEARTBEAT_SECONDS", 15)))
     poll = max(.01, float(current_app.config.get("RECOGNITION_SSE_POLL_SECONDS", .25)))
-    def frames():
-        nonlocal cursor
+
+    app = current_app._get_current_object()
+
+    def read_page(after_seq):
+        with app.app_context():
+            return events_data(request_id, who, after_seq, 200)
+
+    async def native(resources):
+        cursor = start_seq
         snapshot = {key: value for key, value in initial.items() if key not in {"events", "candidates"}}
         yield frame("snapshot", snapshot)
         last_heartbeat = time.monotonic()
         while True:
             try:
-                page = events_data(request_id, who, cursor, 200)
+                page = await resources.database(read_page, cursor)
             except BrowserAPIError as error:
                 yield frame("unavailable", {"code": error.code, "message": error.message})
                 return
             except Exception as error:
-                value, _status = operation_error(error)
+                with app.app_context():
+                    value, _status = operation_error(error)
                 yield frame("unavailable", value)
                 return
             if page["reset_required"]:
@@ -343,42 +351,9 @@ def stream(request_id):
                 yield frame("heartbeat", {"last_seq": cursor})
                 last_heartbeat = time.monotonic()
             if not page["has_more"]:
-                yield None
-
-    app = current_app._get_current_object()
-
-    async def native(resources):
-        iterator = frames()
-        end = object()
-
-        def advance():
-            with app.app_context():
-                return next(iterator, end)
-
-        while True:
-            item = await resources.database(advance)
-            if item is end:
-                return
-            if item is None:
                 await asyncio.sleep(poll)
-            else:
-                yield item
 
-    response = stream_response(native)
-    if response is not None:
-        return response
-
-    @stream_with_context
-    def generate():
-        for item in frames():
-            if item is None:
-                time.sleep(poll)
-            else:
-                yield item
-
-    response = Response(generate(), mimetype="text/event-stream")
-    response.headers.update({"Cache-Control": "no-cache, no-store", "X-Accel-Buffering": "no", "Vary": "Cookie"})
-    return response
+    return stream_response(native)
 
 
 @routes.route("/recognition-settings", methods=["GET", "PUT"])

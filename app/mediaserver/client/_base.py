@@ -4,7 +4,7 @@ from abc import ABCMeta, abstractmethod
 import requests
 
 import log
-from app.services.reads import enabled, read_many
+from app.services.reads import read_many
 
 
 def _get_media_sync_page(url, client_name, request_utils, attempts=3):
@@ -148,7 +148,7 @@ class _HttpMediaClient(_IMediaClient):
         return f"{self._host}{path}?api_key={self._apikey}"
 
     def get_library_counts(self):
-        if not self._host or not self._apikey or not enabled("async_external"):
+        if not self._host or not self._apikey:
             return super().get_library_counts()
         counts, users = read_many([self._stats_url(self._counts_path), self._stats_url(self._users_path)])
         try:

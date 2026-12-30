@@ -4,15 +4,12 @@ import json
 import time
 from threading import Lock
 
-from flask import Blueprint, Response, request, stream_with_context
+from flask import Blueprint, request
 
 import log
-from app.db import close_db
 from app.downloader import Downloader
 from app.downloader.task_metadata import download_snapshot
-from app.runtime.lifecycle import runtime
-from app.services.streams import FeedUnavailable, SnapshotFeed
-from config import Config
+from app.services.streams import SnapshotFeed
 from web.asgi import stream_response
 from web.browser_security import BrowserAPIError, session_route
 
@@ -62,37 +59,4 @@ _feed = SnapshotFeed(_collect, interval=2)
 def stream():
     summary = request.args.get("summary") == "1"
 
-    enabled = Config().get_config("pt").get("async_downloads", True)
-    feed = _feed if enabled else SnapshotFeed(_collect, interval=2)
-    response = stream_response(lambda resources: feed.async_stream(resources, summary))
-    if response is not None:
-        return response
-
-    @stream_with_context
-    def generate():
-        if runtime.running and enabled:
-            try:
-                yield from _feed.stream(summary)
-                return
-            except FeedUnavailable:
-                # 运行时切换或满载时，本次连接沿用同步推送。
-                pass
-        previous = None
-        heartbeat = time.monotonic()
-        while True:
-            try:
-                snapshot = _snapshot(current_tasks(), summary)
-            finally:
-                close_db()
-            if snapshot != previous:
-                yield f"data: {snapshot}\n\n"
-                previous = snapshot
-                heartbeat = time.monotonic()
-            elif time.monotonic() - heartbeat >= 15:
-                yield ": heartbeat\n\n"
-                heartbeat = time.monotonic()
-            time.sleep(2)
-
-    return Response(generate(), mimetype="text/event-stream", headers={
-        "Cache-Control": "no-cache, no-store", "X-Accel-Buffering": "no", "Vary": "Cookie"
-    })
+    return stream_response(lambda resources: _feed.async_stream(resources, summary))

@@ -23,8 +23,6 @@ app:
   web_host: "::"
   # 【WEB管理界面端口】：默认3000
   web_port: 3000
-  # 使用同端口 ASGI 服务和原生 SSE，关闭或启用调试时回到 Flask，重启生效
-  asgi: true
   # 【WEB管理页面登录用户】，默认admin
   login_user: admin
   # 【WEB管理页面登录密码】：默认password，如果是全数字密码，要用''括起来
@@ -194,18 +192,6 @@ pt:
   # 1、通过微信发送关键字，实时检索下载，发送格式示例：电视剧 西部世界、西部世界第1季、西部世界第1季第2集、西部世界 2022，只会匹配真实名称，命中后会自动下载，使用说明参考：https://github.com/jxxghp/nas-tools/wiki/
   # 2、使用WEB UI中的搜索界面搜索资源，会识别显示真实名称，并显示媒体图片和评分等信息，会同时匹配种子名称跟真实名称
   search_indexer: builtin
-  # Jackett 和 Prowlarr 并发检索使用异步 HTTP，关闭后使用原同步线程池
-  async_search: true
-  # 自定义订阅定时抓取和手动预览使用异步 HTTP
-  async_rss: true
-  # 媒体服务器和外部元数据的无登录态只读请求使用异步 HTTP
-  async_external: true
-  # 下载进度按视图共享采集和推送
-  async_downloads: true
-  # 手动整理和定时转移共用文件执行池，整理进度按用户推送
-  async_transfers: true
-  # 已迁移的 RSS 和下载转移任务由协程执行，其他任务仍由原线程池执行
-  async_scheduler: true
   # 【内建索引器使用的站点】：只有在该站点列表中内建索引器搜索时才会使用
   indexer_sites:
   # 【远程搜索自动择优下载开关】：如开启则微信等渠道搜索后会自动择优选择一项下载，如不开启则需要手工点击进入WEB页面选择下载

@@ -517,7 +517,7 @@ class RssChecker(object):
             return []
         rss_url, parser, rules = prepared
         try:
-            ret = read_external(rss_url, feature="async_rss")
+            ret = read_external(rss_url)
         except Exception as error:
             ExceptionUtils.exception_traceback(error)
             return []

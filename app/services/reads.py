@@ -9,10 +9,6 @@ from app.runtime.lifecycle import runtime
 from config import Config
 
 
-def enabled(feature):
-    return runtime.running and (Config().get_config("pt") or {}).get(feature, True)
-
-
 def response_from_read(result):
     if isinstance(result, BaseException):
         # 在入口线程记录失败，地址和异常正文可能包含访问令牌。
@@ -48,8 +44,5 @@ def read_many(urls, timeout=5):
     return [response_from_read(result) for result in results]
 
 
-def read_external(url, *, timeout=5, feature="async_external"):
-    if enabled(feature):
-        return read_many([url], timeout)[0]
-    from app.utils import RequestUtils
-    return RequestUtils(timeout=timeout).get_res(url)
+def read_external(url, *, timeout=5):
+    return read_many([url], timeout)[0]

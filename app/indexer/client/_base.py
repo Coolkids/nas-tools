@@ -12,9 +12,8 @@ from app.media.recognition.records import (
     record_deferred_parse_result,
     record_business_short_circuit,
 )
-from app.utils import Torrent, DomUtils, RequestUtils, StringUtils, ExceptionUtils
-from app.utils.types import MediaType, SearchType
-from config import Config
+from app.utils import Torrent, DomUtils, StringUtils, ExceptionUtils
+from app.utils.types import MediaType
 
 
 class _IIndexClient(metaclass=ABCMeta):
@@ -52,25 +51,6 @@ class _IIndexClient(metaclass=ABCMeta):
         """
         pass
 
-    @abstractmethod
-    def search(self, order_seq,
-               indexer,
-               key_word,
-               filter_args: dict,
-               match_media,
-               in_from: SearchType):
-        """
-        根据关键字多线程检索
-        """
-        if not indexer or not key_word:
-            return None
-        url = self.search_url(indexer, key_word, filter_args)
-        if not url:
-            return []
-        started = datetime.datetime.now()
-        results = self.__parse_torznabxml(url)
-        return self.finish_search(results, order_seq, indexer, filter_args, match_media, started)
-
     def search_url(self, indexer, key_word, filter_args):
         if filter_args and filter_args.get("site") and indexer.name not in filter_args["site"]:
             return None
@@ -96,33 +76,6 @@ class _IIndexClient(metaclass=ABCMeta):
                                               filter_args=filter_args,
                                               match_media=match_media,
                                               start_time=start_time)
-
-    @staticmethod
-    def __parse_torznabxml(url):
-        """
-        从torznab xml中解析种子信息
-        :param url: URL地址
-        :return: 解析出来的种子信息列表
-        """
-        if not url:
-            return []
-        from app.utils import TorznabCache
-        cache_key = f"torznab:metadata:v1:{url}"
-        cached = TorznabCache.get(cache_key)
-        if cached is not None:
-            return cached
-        try:
-            ret = RequestUtils(timeout=30).get_res(url)
-        except Exception as e2:
-            ExceptionUtils.exception_traceback(e2)
-            return []
-        if not ret:
-            return []
-        xmls = ret.text
-        if not xmls:
-            return []
-
-        return _IIndexClient.parse_and_cache(cache_key, xmls)
 
     @staticmethod
     def parse_and_cache(cache_key, xmls):

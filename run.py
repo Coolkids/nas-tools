@@ -93,10 +93,9 @@ def get_run_config():
         _web_port = int(app_conf.get('web_port')) if str(app_conf.get('web_port', '')).isdigit() else 3000
         _ssl_cert = app_conf.get('ssl_cert')
         _ssl_key = app_conf.get('ssl_key')
-        _ssl_key = app_conf.get('ssl_key')
         _debug = True if app_conf.get("debug") else False
 
-    app_arg = dict(host=_web_host, port=_web_port, debug=_debug, threaded=True, use_reloader=False)
+    app_arg = dict(host=_web_host, port=_web_port, debug=_debug)
     if _ssl_cert:
         app_arg['ssl_context'] = (_ssl_cert, _ssl_key)
     return app_arg
@@ -263,16 +262,11 @@ if multiprocessing.current_process().name == "MainProcess":
 # 本地运行
 if __name__ == '__main__':
     options = get_run_config()
-    if Config().get_config("app").get("asgi", True) and not options["debug"]:
-        from web.asgi import serve
-        _asgi_stop = threading.Event()
-        try:
-            # 与后台协程共用应用循环，主线程保留原有信号处理。
-            async_runtime.submit(lambda resources: serve(resources, App, options, _asgi_stop)).result()
-        finally:
-            shutdown_services()
-    else:
-        try:
-            App.run(**options)
-        finally:
-            async_runtime.stop()
+    App.debug = options.pop("debug")
+    from web.asgi import serve
+    _asgi_stop = threading.Event()
+    try:
+        # 与后台协程共用应用循环，主线程保留原有信号处理。
+        async_runtime.submit(lambda resources: serve(resources, App, options, _asgi_stop)).result()
+    finally:
+        shutdown_services()

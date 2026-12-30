@@ -4,15 +4,10 @@ import asyncio
 import logging
 
 from app.runtime.lifecycle import runtime
-from config import Config
 
 
 class QueueUnavailable(RuntimeError):
     pass
-
-
-def enabled():
-    return runtime.running and Config().get_config("pt").get("async_transfers", True)
 
 
 async def _dispatch(resources, operation, *args):

@@ -51,7 +51,7 @@ class Prowlarr(_IIndexClient):
             return []
         indexer_query_url = f"{self.host}api/v1/indexer?apikey={self.api_key}"
         try:
-            ret = read_external(indexer_query_url, timeout=15, feature="async_search")
+            ret = read_external(indexer_query_url, timeout=15)
         except Exception as e2:
             ExceptionUtils.exception_traceback(e2)
             return []
@@ -62,6 +62,3 @@ class Prowlarr(_IIndexClient):
                              "name": v["name"],
                              "domain": f'{self.host}{v["id"]}/api'})
                 for v in indexers]
-
-    def search(self, *kwargs):
-        return super().search(*kwargs)

@@ -9,7 +9,6 @@ from apscheduler.executors.base import run_coroutine_job
 from apscheduler.executors.pool import ThreadPoolExecutor
 
 from app.runtime.lifecycle import runtime
-from config import Config
 
 
 async def _rss(resources, worker, taskid):
@@ -27,8 +26,8 @@ async def _transfer(resources, worker):
 
 
 _HANDLERS = {
-    "app.rsschecker:RssChecker.check_task_rss": ("async_rss", _rss),
-    "app.downloader:Downloader.transfer": ("async_transfers", _transfer),
+    "app.rsschecker:RssChecker.check_task_rss": _rss,
+    "app.downloader:Downloader.transfer": _transfer,
 }
 
 
@@ -64,20 +63,13 @@ class HybridExecutor(ThreadPoolExecutor):
 
     def _do_submit_job(self, job, run_times):
         from app.db.scheduler import run_persistent_job
-        entry = _HANDLERS.get(job.args[0]) if job.func is run_persistent_job and job.args else None
-        options = Config().get_config("pt") or {}
-        if entry and runtime.running and options.get("async_scheduler", True) and options.get(entry[0], True):
-            try:
-                future = runtime.submit(
-                    lambda resources: self._execute(resources, job, run_times, entry[1]), write=True)
-            except RuntimeError:
-                # 尚未接单时沿用原执行器，绝不重放已经开始的任务。
-                pass
-            else:
-                self._pending.add(future)
-                future.add_done_callback(self._finished)
-                return
-        super()._do_submit_job(job, run_times)
+        handler = _HANDLERS.get(job.args[0]) if job.func is run_persistent_job and job.args else None
+        if handler is None:
+            return super()._do_submit_job(job, run_times)
+        future = runtime.submit(
+            lambda resources: self._execute(resources, job, run_times, handler), write=True)
+        self._pending.add(future)
+        future.add_done_callback(self._finished)
 
     def _finished(self, future):
         with self._lock:

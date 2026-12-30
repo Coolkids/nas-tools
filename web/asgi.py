@@ -12,9 +12,10 @@ import uvicorn
 def stream_response(factory):
     """仅在 Flask 路由完成鉴权后登记流，保留会话刷新和响应头处理。"""
     scope = request.environ.get("asgi.scope")
-    if scope is None or "nas.stream" not in scope or request.method != "GET":
-        return None
-    scope["nas.stream"] = factory
+    if request.method == "GET":
+        if scope is None or "nas.stream" not in scope:
+            return Response("事件流需要 ASGI 服务", status=503)
+        scope["nas.stream"] = factory
     return Response(mimetype="text/event-stream", headers={
         "Cache-Control": "no-cache, no-store", "X-Accel-Buffering": "no", "Vary": "Cookie"
     })

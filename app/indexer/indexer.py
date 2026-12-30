@@ -1,12 +1,11 @@
 import datetime
-from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import log
 from app.conf import ModuleConf
 from app.runtime.lifecycle import runtime
 from app.services.search import search_sites
 from app.helper import ProgressHelper, SubmoduleHelper
-from app.utils import ExceptionUtils, StringUtils
+from app.utils import ExceptionUtils
 from app.utils.commons import singleton
 from app.utils.types import SearchType, IndexerType
 from config import Config
@@ -122,23 +121,18 @@ class Indexer(object):
         except (TypeError, ValueError):
             configured_workers = 8
         worker_count = min(len(indexers), configured_workers)
-        if runtime.running and Config().get_config("pt").get("async_search", True) and getattr(client, "schema", None) in {
-            "jackett", "prowlarr"
-        }:
-            # 每批预留网络与过滤时间；超时或关闭时不重放整轮搜索。
-            batches = (len(indexers) + worker_count - 1) // worker_count
-            ua = Config().get_ua()
-            try:
-                ret_array = runtime.call(
-                    lambda resources: search_sites(resources, client, indexers, worker_count, key_word,
-                                                   filter_args, match_media, self.progress, ua),
-                    timeout=120 * batches,
-                )
-            except Exception as exc:
-                log.error(f"【Indexer】异步搜索未完成：{type(exc).__name__}")
-                raise
-        else:
-            ret_array = self._search_sync(client, indexers, worker_count, key_word, filter_args, match_media, in_from)
+        # 每批预留网络与过滤时间；超时或关闭时不重放整轮搜索。
+        batches = (len(indexers) + worker_count - 1) // worker_count
+        ua = Config().get_ua()
+        try:
+            ret_array = runtime.call(
+                lambda resources: search_sites(resources, client, indexers, worker_count, key_word,
+                                               filter_args, match_media, self.progress, ua),
+                timeout=120 * batches,
+            )
+        except Exception as exc:
+            log.error(f"【Indexer】异步搜索未完成：{type(exc).__name__}")
+            raise
         # 计算耗时
         end_time = datetime.datetime.now()
         log.info(f"【{self._client_type.value}】所有站点检索完成，有效资源数：%s，总耗时 %s 秒"
@@ -146,26 +140,4 @@ class Indexer(object):
         self.progress.update(ptype='search', text="所有站点检索完成，有效资源数：%s，总耗时 %s 秒"
                                                   % (len(ret_array), (end_time - start_time).seconds),
                              value=100)
-        return ret_array
-
-    def _search_sync(self, client, indexers, worker_count, key_word, filter_args, match_media, in_from):
-        ret_array = []
-        finish_count = 0
-        with ThreadPoolExecutor(max_workers=worker_count) as executor:
-            all_task = []
-            for index in indexers:
-                order_seq = 100 - int(index.pri)
-                all_task.append(executor.submit(client.search,
-                                                order_seq, index, key_word,
-                                                filter_args, match_media, in_from))
-            for future in as_completed(all_task):
-                try:
-                    result = future.result()
-                except Exception as exc:
-                    log.error("【%s】索引站点请求失败：%s" % (self._client_type.value, exc))
-                    result = None
-                finish_count += 1
-                self.progress.update(ptype='search', value=round(100 * (finish_count / len(all_task))))
-                if result:
-                    ret_array.extend(result)
         return ret_array

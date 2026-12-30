@@ -7,7 +7,6 @@ import json
 import logging
 import os
 import sqlite3
-import time
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
@@ -119,10 +118,7 @@ def submit(actor, nonce, params, execute):
             VALUES (?,?,?,?,?,?,?)""", (task, actor, nonce, payload, "queued", os.getpid(),
                                        source if os.path.isdir(source) else os.path.dirname(source)))
         # 只提交、不等待。工作线程领取时必须重新取得写锁；队列拒绝则回滚任务和路径预留。
-        if transfers.enabled():
-            transfers.enqueue(task, execute)
-        else:
-            executor.submit(run, task, execute)
+        transfers.enqueue(task, execute)
     feed.notify()
     return task
 
@@ -165,14 +161,9 @@ def request_stop(actor, task):
     return True
 
 
-def run(task, execute):
-    while not run_once(task, execute):
-        time.sleep(0.5)
-
-
-def run_once(task, execute, stopping=None):
+def run_once(task, execute, stopping):
     """返回 False 表示跨进程名额不足，调用者稍后重试。"""
-    if stopping is not None and stopping.is_set():
+    if stopping.is_set():
         interrupt_queued(task)
         return True
     with database(True) as connection:

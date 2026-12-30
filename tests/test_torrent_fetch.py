@@ -14,11 +14,12 @@ def test_delayed_fetch(tmp_path):
 
 
 def run_checks():
+    import asyncio
     import base64
     import hashlib
     import inspect
     from io import BytesIO
-    from unittest.mock import Mock, patch
+    from unittest.mock import AsyncMock, Mock, patch
     import requests
     import sqlalchemy as sa
     from alembic.migration import MigrationContext
@@ -30,6 +31,7 @@ def run_checks():
     from app.downloader import Downloader
     from app.helper import DbHelper
     from app.indexer.client._base import _IIndexClient
+    from app.services.search import search_sites
     from app.media.meta import MetaBase
     from app.utils import RequestUtils, Torrent, TorznabCache
     from app.utils.types import DownloaderType, MediaType
@@ -60,12 +62,20 @@ def run_checks():
                 f'<torznab:attr name="infohash" value="{encoded}"/>'
                 '<torznab:attr name="downloadvolumefactor" value="invalid"/>'
                 '<torznab:attr name="seeders" value="0"/></item>')
+    # 真实解析索引响应，验证异步搜索阶段只读索引，不提前下载种子。
+    api = AsyncMock(return_value=xml + "</channel></rss>")
+    invoke = AsyncMock(side_effect=lambda func, *args: func(*args))
+    resources = Mock(blocking=invoke, database=invoke)
+    resources.http.get_text = api
+    source = Mock(domain="https://index.test/", pri=1)
+    index = Mock(parse_and_cache=_IIndexClient.parse_and_cache)
+    index.search_url.return_value = "https://index.test/api"
+    index.finish_search.side_effect = lambda rows, *args: rows
     with patch.object(TorznabCache, "get", return_value=None), patch.object(TorznabCache, "set"), \
-            patch.object(RequestUtils, "get_res", return_value=Mock(text=xml + "</channel></rss>")) as api, \
             patch.object(RequestUtils, "get_limited", return_value=(None, payload)) as fetch:
-        rows = _IIndexClient._IIndexClient__parse_torznabxml("https://index.test/api")
+        rows = asyncio.run(search_sites(resources, index, [source], 1, "Example", {}, None, Mock(), "test"))
         assert len(rows) == 11 and rows[0]["seeders"] == 0
-        api.assert_called_once()
+        api.assert_awaited_once()
         fetch.assert_not_called()
         assert rows[0]["infohash"] == digest
         assert Torrent.fetch_url(rows[6]["enclosure"], infohash=digest) == (magnet, "")

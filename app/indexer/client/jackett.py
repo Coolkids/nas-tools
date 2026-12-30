@@ -76,6 +76,3 @@ class Jackett(_IIndexClient):
         except Exception as e2:
             ExceptionUtils.exception_traceback(e2)
             return []
-
-    def search(self, *kwargs):
-        return super().search(*kwargs)

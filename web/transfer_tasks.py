@@ -1,16 +1,13 @@
 """文件整理任务的会话接口。"""
 
-import json
 import os
 import re
-import time
 
-from flask import Blueprint, Response, request, stream_with_context
+from flask import Blueprint, request
 from flask_login import current_user
 
 from app import transfer_tasks
 from app.services import transfers
-from app.services.streams import FeedUnavailable, SnapshotFeed
 from app.conf import ModuleConf
 from web.action import WebAction
 from web.asgi import stream_response
@@ -116,32 +113,5 @@ def cancel(task_id):
 def stream():
     actor = str(current_user.get_id())
 
-    feed = transfer_tasks.feed if transfers.enabled() else SnapshotFeed(transfer_tasks._snapshots, interval=.5)
-    response = stream_response(lambda resources: feed.async_stream(resources, actor, prefix="event: snapshot\ndata: "))
-    if response is not None:
-        return response
-
-    @stream_with_context
-    def generate():
-        if transfers.enabled():
-            try:
-                yield from transfer_tasks.feed.stream(actor, prefix="event: snapshot\ndata: ")
-                return
-            except FeedUnavailable:
-                # 运行时切换或满载时，本次连接沿用同步推送。
-                pass
-        previous = None
-        heartbeat = time.monotonic()
-        while True:
-            snapshot = json.dumps(list(transfer_tasks.tasks(actor)), ensure_ascii=False)
-            if snapshot != previous:
-                yield f"event: snapshot\ndata: {snapshot}\n\n"
-                previous = snapshot
-            if time.monotonic() - heartbeat >= 15:
-                yield ": heartbeat\n\n"
-                heartbeat = time.monotonic()
-            time.sleep(0.5)
-
-    return Response(generate(), mimetype="text/event-stream", headers={
-        "Cache-Control": "no-cache, no-store", "X-Accel-Buffering": "no", "Vary": "Cookie"
-    })
+    return stream_response(
+        lambda resources: transfer_tasks.feed.async_stream(resources, actor, prefix="event: snapshot\ndata: "))
