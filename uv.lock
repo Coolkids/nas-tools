@@ -12,6 +12,15 @@ resolution-markers = [
 overrides = [{ name = "python-dateutil", specifier = "==4.0.0" }]
 
 [[package]]
+name = "a2wsgi"
+version = "1.10.11"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/ee/e3/af0c6c903c8e333f3f3c299466ecb6b37e8ede90185ca88ea4f32988b0bb/a2wsgi-1.10.11.tar.gz", hash = "sha256:a0e9a63d8120138cdaf63548a6cb4ea477d82bd8037a37ebf7f69448f5946653", size = 25685, upload-time = "2026-12-04T19:23:05.408Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d6/9d/c1f277ced45353ee6ef9ec4594fcc184a2b58e4bb633e67320d96b1e7650/a2wsgi-1.10.11-py3-none-any.whl", hash = "sha256:baaf08b0822155266d7f3b3302a097e22965fac0d1a58d5b5a74fe453af2ff9e", size = 18538, upload-time = "2026-12-04T19:23:04.321Z" },
+]
+
+[[package]]
 name = "alembic"
 version = "1.20.1"
 source = { registry = "https://pypi.org/simple" }
@@ -1190,6 +1199,7 @@ name = "nas-tools"
 version = "3.3.10"
 source = { virtual = "." }
 dependencies = [
+    { name = "a2wsgi" },
     { name = "alembic" },
     { name = "anitopy" },
     { name = "apscheduler" },
@@ -1258,6 +1268,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "a2wsgi", specifier = "==1.10.11" },
     { name = "alembic", specifier = "==1.20.1" },
     { name = "anitopy", git = "https://github.com/Coolkids/anitopy.git?rev=f36eceac4858a922f4ea7639eda51ff20b49fc63" },
     { name = "apscheduler", specifier = "==3.11.4" },

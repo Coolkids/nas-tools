@@ -10,9 +10,10 @@ from flask_login import current_user
 
 from app import transfer_tasks
 from app.services import transfers
-from app.services.streams import FeedUnavailable
+from app.services.streams import FeedUnavailable, SnapshotFeed
 from app.conf import ModuleConf
 from web.action import WebAction
+from web.asgi import stream_response
 from web.browser_security import BrowserAPIError, session_route
 
 routes = Blueprint("transfer_tasks", __name__)
@@ -114,6 +115,11 @@ def cancel(task_id):
 @session_route()
 def stream():
     actor = str(current_user.get_id())
+
+    feed = transfer_tasks.feed if transfers.enabled() else SnapshotFeed(transfer_tasks._snapshots, interval=.5)
+    response = stream_response(lambda resources: feed.async_stream(resources, actor, prefix="event: snapshot\ndata: "))
+    if response is not None:
+        return response
 
     @stream_with_context
     def generate():

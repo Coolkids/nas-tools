@@ -4,6 +4,7 @@ import multiprocessing
 import signal
 import sys
 import time
+import threading
 import warnings
 
 # PyInstaller 子进程（例如 multiprocessing 资源跟踪器）必须先处理冻结启动参数，
@@ -41,16 +42,31 @@ if multiprocessing.current_process().name == "MainProcess":
     from version import APP_VERSION
 
 
+_asgi_stop = None
+
+
 def sigal_handler(num, stack):
     """
     信号处理
     """
     log.warn('捕捉到退出信号：%s，开始退出...' % num)
+    if _asgi_stop is not None:
+        _asgi_stop.set()
+        return
+    shutdown_services()
+    sys.exit(0)
+
+
+def shutdown_services():
+    from app.scheduler import stop_scheduler
     from app.media.recognition.refresh_worker import stop_refresh_service
     from app.media.recognition.tasks import shutdown_task_services
     from app.media.recognition.runtime import shutdown_runtime
     from app.mcp.server import stop as stop_mcp
     stop_mcp()
+    if async_runtime.running:
+        stop_scheduler()
+        RssChecker().stop_scheduler()
     async_runtime.stop()
     stop_refresh_service()
     shutdown_task_services()
@@ -58,8 +74,6 @@ def sigal_handler(num, stack):
     if SystemUtils.is_docker():
         # 停止虚拟显示
         DisplayHelper().quit()
-    # 退出主进程；直接运行和容器运行都必须尊重停止/重启信号。
-    sys.exit(0)
 
 
 def get_run_config():
@@ -248,8 +262,17 @@ if multiprocessing.current_process().name == "MainProcess":
 
 # 本地运行
 if __name__ == '__main__':
-    # gunicorn 启动
-    try:
-        App.run(**get_run_config())
-    finally:
-        async_runtime.stop()
+    options = get_run_config()
+    if Config().get_config("app").get("asgi", True) and not options["debug"]:
+        from web.asgi import serve
+        _asgi_stop = threading.Event()
+        try:
+            # 与后台协程共用应用循环，主线程保留原有信号处理。
+            async_runtime.submit(lambda resources: serve(resources, App, options, _asgi_stop)).result()
+        finally:
+            shutdown_services()
+    else:
+        try:
+            App.run(**options)
+        finally:
+            async_runtime.stop()

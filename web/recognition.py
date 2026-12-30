@@ -2,6 +2,7 @@
 
 from dataclasses import asdict
 from functools import wraps
+import asyncio
 import json
 import math
 import re
@@ -11,6 +12,7 @@ from flask import Blueprint, Response, current_app, request, stream_with_context
 from flask_login import current_user
 from werkzeug.exceptions import HTTPException
 
+from web.asgi import stream_response
 from web.browser_security import BrowserAPIError, session_route
 from app.media.recognition.cache_repository import LAYERS
 from app.media.recognition.cache_view import CacheView
@@ -312,8 +314,7 @@ def stream(request_id):
         raise BrowserAPIError("EVENT_CURSOR_AHEAD", "事件游标超出当前记录范围", 409)
     heartbeat = max(.05, float(current_app.config.get("RECOGNITION_SSE_HEARTBEAT_SECONDS", 15)))
     poll = max(.01, float(current_app.config.get("RECOGNITION_SSE_POLL_SECONDS", .25)))
-    @stream_with_context
-    def generate():
+    def frames():
         nonlocal cursor
         snapshot = {key: value for key, value in initial.items() if key not in {"events", "candidates"}}
         yield frame("snapshot", snapshot)
@@ -342,7 +343,39 @@ def stream(request_id):
                 yield frame("heartbeat", {"last_seq": cursor})
                 last_heartbeat = time.monotonic()
             if not page["has_more"]:
+                yield None
+
+    app = current_app._get_current_object()
+
+    async def native(resources):
+        iterator = frames()
+        end = object()
+
+        def advance():
+            with app.app_context():
+                return next(iterator, end)
+
+        while True:
+            item = await resources.database(advance)
+            if item is end:
+                return
+            if item is None:
+                await asyncio.sleep(poll)
+            else:
+                yield item
+
+    response = stream_response(native)
+    if response is not None:
+        return response
+
+    @stream_with_context
+    def generate():
+        for item in frames():
+            if item is None:
                 time.sleep(poll)
+            else:
+                yield item
+
     response = Response(generate(), mimetype="text/event-stream")
     response.headers.update({"Cache-Control": "no-cache, no-store", "X-Accel-Buffering": "no", "Vary": "Cookie"})
     return response

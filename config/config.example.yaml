@@ -23,6 +23,8 @@ app:
   web_host: "::"
   # 【WEB管理界面端口】：默认3000
   web_port: 3000
+  # 使用同端口 ASGI 服务和原生 SSE，关闭或启用调试时回到 Flask，重启生效
+  asgi: true
   # 【WEB管理页面登录用户】，默认admin
   login_user: admin
   # 【WEB管理页面登录密码】：默认password，如果是全数字密码，要用''括起来
@@ -202,6 +204,8 @@ pt:
   async_downloads: true
   # 手动整理和定时转移共用文件执行池，整理进度按用户推送
   async_transfers: true
+  # 已迁移的 RSS 和下载转移任务由协程执行，其他任务仍由原线程池执行
+  async_scheduler: true
   # 【内建索引器使用的站点】：只有在该站点列表中内建索引器搜索时才会使用
   indexer_sites:
   # 【远程搜索自动择优下载开关】：如开启则微信等渠道搜索后会自动择优选择一项下载，如不开启则需要手工点击进入WEB页面选择下载

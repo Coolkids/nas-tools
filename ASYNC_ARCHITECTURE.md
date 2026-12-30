@@ -1,6 +1,14 @@
 # NAS Tools 后端异步架构设计
 
-状态为设计提案。本文中的新目录、接口和配置均待实现。第一阶段沿用单应用进程、现有数据库结构、Web 协议和部署端口。
+## 实施进度与回退
+
+P0 至 P5 已接入应用。以下设计章节描述长期目标，示例接口不代表所有调用链都已迁移。当前沿用单应用进程和原有部署端口。升级环境时需同步锁文件中的 a2wsgi 依赖。
+
+- 直接启动 run.py 时，Uvicorn 和后台协程共用应用事件循环。普通请求由 a2wsgi 转交 Flask。下载、文件整理、识别三类 SSE 在 Flask 校验身份与来源后释放请求线程，由 ASGI 继续发送。MCP 监听方式保持不变。
+- 设置 app.asgi 为 false 并重启可回退到原 Flask 入口，调试模式也使用该入口。直接导入 Flask App 的部署不会自动启用 ASGI。
+- 主调度器和自定义 RSS 继续使用同步持久化与维护锁。HybridExecutor 仅为自定义 RSS 和下载完成后的文件转移分派协程，其他任务沿用线程池。设置 pt.async_scheduler 为 false 可独立停用协程分派。原任务引用和下次执行时间无需迁移。
+- pt.async_search、pt.async_rss、pt.async_external、pt.async_downloads 和 pt.async_transfers 分别控制对应功能。上述开关默认开启。更改进度采集配置后，已有 SSE 连接需重连以采用新配置。
+- P6 的普通 API 和数据库原生异步化尚未实施。
 
 ## 1. 架构决策
 

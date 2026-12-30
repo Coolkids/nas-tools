@@ -13,12 +13,18 @@ from app.downloader.task_metadata import download_snapshot
 from app.runtime.lifecycle import runtime
 from app.services.streams import FeedUnavailable, SnapshotFeed
 from config import Config
-from web.browser_security import session_route
+from web.asgi import stream_response
+from web.browser_security import BrowserAPIError, session_route
 
 routes = Blueprint("download_stream", __name__)
 _lock = Lock()
 _tasks = None
 _expires = 0
+
+
+@routes.errorhandler(BrowserAPIError)
+def browser_error(error):
+    return {"code": error.code, "message": error.message}, error.status
 
 
 def current_tasks():
@@ -56,9 +62,15 @@ _feed = SnapshotFeed(_collect, interval=2)
 def stream():
     summary = request.args.get("summary") == "1"
 
+    enabled = Config().get_config("pt").get("async_downloads", True)
+    feed = _feed if enabled else SnapshotFeed(_collect, interval=2)
+    response = stream_response(lambda resources: feed.async_stream(resources, summary))
+    if response is not None:
+        return response
+
     @stream_with_context
     def generate():
-        if runtime.running and Config().get_config("pt").get("async_downloads", True):
+        if runtime.running and enabled:
             try:
                 yield from _feed.stream(summary)
                 return

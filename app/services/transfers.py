@@ -52,7 +52,7 @@ def enqueue(task, execute):
     future.add_done_callback(completed)
 
 
-def scheduled(operation):
+async def scheduled_async(resources, operation):
     def execute(stopping):
         from app.db import close_db
         try:
@@ -61,5 +61,9 @@ def scheduled(operation):
         finally:
             close_db()
 
+    return await _dispatch(resources, execute, resources.stopping)
+
+
+def scheduled(operation):
     # 调度器必须等到文件操作结束，才能正确执行同一任务的防重策略。
-    runtime.submit(lambda resources: _dispatch(resources, execute, resources.stopping), write=True).result()
+    runtime.submit(lambda resources: scheduled_async(resources, operation), write=True).result()

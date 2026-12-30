@@ -7,12 +7,12 @@ from apscheduler.triggers.combining import OrTrigger
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
-from apscheduler.executors.pool import ThreadPoolExecutor
 import log
 from app.db.scheduler import PersistentBackgroundScheduler
 from app.db.statistics import database_statistics_schedule
 from app.helper import DbHelper
 from app.helper.db_helper import DEFAULT_HISTORY_LIMITS, history_record_limit
+from app.services.scheduled import HybridExecutor
 from app.utils import ExceptionUtils
 from app.utils.commons import singleton
 from app.utils.storage_jobs import STORAGE_JOBS
@@ -121,7 +121,7 @@ class Scheduler:
         logging.getLogger("apscheduler.executors.default").addFilter(_filter_hot_refresh_control_log)
         self.SCHEDULER = PersistentBackgroundScheduler(namespace='main', timezone=Config().get_timezone(),
                                              executors={
-                                                 'default': ThreadPoolExecutor(20)
+                                                 'default': HybridExecutor(20)
                                              },
                                              job_defaults={
                                                  'max_instances': 1,

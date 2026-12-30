@@ -13,7 +13,7 @@ def enabled(feature):
     return runtime.running and (Config().get_config("pt") or {}).get(feature, True)
 
 
-def _response(result):
+def response_from_read(result):
     if isinstance(result, BaseException):
         # 在入口线程记录失败，地址和异常正文可能包含访问令牌。
         log.warn(f"【异步读取】请求失败：{type(result).__name__}")
@@ -28,9 +28,13 @@ def _response(result):
     return response
 
 
+def read_headers():
+    return {"User-Agent": Config().get_ua(), "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"}
+
+
 def read_many(urls, timeout=5):
     """并发读取一组独立的资源，返回顺序与输入相同，单项异常不影响其他项。"""
-    headers = {"User-Agent": Config().get_ua(), "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"}
+    headers = read_headers()
 
     async def load(resources):
         reads = [resources.http.read_shared(url, headers=headers, timeout=timeout) for url in urls]
@@ -41,7 +45,7 @@ def read_many(urls, timeout=5):
     except (TimeoutError, RuntimeError) as exc:
         log.warn(f"【异步读取】任务未完成：{type(exc).__name__}")
         return [None] * len(urls)
-    return [_response(result) for result in results]
+    return [response_from_read(result) for result in results]
 
 
 def read_external(url, *, timeout=5, feature="async_external"):

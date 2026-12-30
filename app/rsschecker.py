@@ -3,7 +3,6 @@ import time
 import traceback
 
 import jsonpath
-from apscheduler.executors.pool import ThreadPoolExecutor
 from lxml import etree
 
 import log
@@ -19,8 +18,9 @@ from app.media.recognition.records import (
 )
 from app.message import Message
 from app.searcher import Searcher
-from app.services.reads import read_external
+from app.services.reads import read_external, read_headers, response_from_read
 from app.subscribe import Subscribe
+from app.services.scheduled import HybridExecutor
 from app.utils import StringUtils, ExceptionUtils
 from app.utils.commons import singleton
 from app.utils.types import MediaType, SearchType
@@ -60,10 +60,7 @@ class RssChecker(object):
         self.subscribe = Subscribe()
         # 停止旧调度器，保留数据库中的下一次执行时间。
         try:
-            if self._scheduler:
-                if self._scheduler.running:
-                    self._scheduler.shutdown()
-                self._scheduler = None
+            self.stop_scheduler()
         except Exception as e:
             ExceptionUtils.exception_traceback(e)
         # 读取解析器列表
@@ -135,7 +132,7 @@ class RssChecker(object):
             rss_workers = 10
         self._scheduler = PersistentBackgroundScheduler(namespace='rss', timezone=Config().get_timezone(),
                                               executors={
-                                                  'default': ThreadPoolExecutor(rss_workers)
+                                                  'default': HybridExecutor(rss_workers)
                                               },
                                               job_defaults={
                                                   'max_instances': 1,
@@ -161,6 +158,11 @@ class RssChecker(object):
             self._scheduler.shutdown()
             self._scheduler = None
 
+    def stop_scheduler(self):
+        if self._scheduler and self._scheduler.running:
+            self._scheduler.shutdown()
+        self._scheduler = None
+
     def get_rsstask_info(self, taskid=None):
         """
         获取单个RSS任务详细信息
@@ -183,17 +185,40 @@ class RssChecker(object):
         if not taskid:
             return
         started_at = time.perf_counter()
+        # 任务信息
+        taskinfo = self.get_rsstask_info(taskid)
+        if not taskinfo:
+            return
+        rss_result = self.__parse_userrss_result(taskinfo)
+        return self._process_articles(taskid, taskinfo, rss_result, started_at)
+
+    async def check_task_async(self, resources, worker, taskid):
+        started_at = time.perf_counter()
+        taskinfo = self.get_rsstask_info(taskid) if taskid else None
+        if not taskinfo:
+            return
+        prepared = await worker(self._prepare_feed, taskinfo)
+        if not prepared:
+            return
+        url, parser, rules = prepared
+        try:
+            result = await resources.http.read_shared(url, headers=read_headers())
+        except Exception as error:
+            raise RuntimeError(f"订阅抓取失败：{type(error).__name__}") from None
+
+        def process():
+            articles = self._parse_feed(taskinfo, parser, rules, response_from_read(result))
+            return self._process_articles(taskid, taskinfo, articles, started_at)
+
+        return await worker(process)
+
+    def _process_articles(self, taskid, taskinfo, rss_result, started_at):
         # 需要下载的项目
         rss_download_torrents = []
         # 需要订阅的项目
         rss_subscribe_torrents = []
         # 需要搜索的项目
         rss_search_torrents = []
-        # 任务信息
-        taskinfo = self.get_rsstask_info(taskid)
-        if not taskinfo:
-            return
-        rss_result = self.__parse_userrss_result(taskinfo)
         if len(rss_result) == 0:
             log.warn("【RssChecker】%s 未下载到数据" % taskinfo.get("name"))
             return
@@ -452,7 +477,7 @@ class RssChecker(object):
         log.info("【RssChecker】阶段耗时：拉取/解析/识别/数据库/下载总计 %.3fs，处理 %s 条，平均 %.6fs"
                  % (elapsed, counter, elapsed / counter if counter else 0))
 
-    def __parse_userrss_result(self, taskinfo):
+    def _prepare_feed(self, taskinfo):
         """
         获取RSS链接数据，根据PARSER进行解析获取返回结果
         """
@@ -484,9 +509,23 @@ class RssChecker(object):
                 log.error("【RssChecker】任务 %s 的解析配置附加参数不合法" % taskinfo.get("name"))
                 return []
             rss_url = "%s?%s" % (rss_url, param_url) if rss_url.find("?") == -1 else "%s&%s" % (rss_url, param_url)
-        # 请求数据
+        return rss_url, rss_parser, rss_parser_format
+
+    def __parse_userrss_result(self, taskinfo):
+        prepared = self._prepare_feed(taskinfo)
+        if not prepared:
+            return []
+        rss_url, parser, rules = prepared
         try:
             ret = read_external(rss_url, feature="async_rss")
+        except Exception as error:
+            ExceptionUtils.exception_traceback(error)
+            return []
+        return self._parse_feed(taskinfo, parser, rules, ret)
+
+    @staticmethod
+    def _parse_feed(taskinfo, rss_parser, rss_parser_format, ret):
+        try:
             if not ret:
                 return []
             ret.encoding = ret.apparent_encoding
