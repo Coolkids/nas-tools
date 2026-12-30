@@ -12,7 +12,6 @@ import zipfile
 import xml.etree.ElementTree as ET
 from contextlib import nullcontext
 from copy import deepcopy
-from concurrent.futures import ThreadPoolExecutor
 from math import floor, isfinite
 from threading import Lock
 from urllib.parse import unquote
@@ -105,7 +104,6 @@ class WebAction:
     # Excel 导入任务保留在内存中。任务不依赖 WebAction 实例，轮询请求可读取同一份状态。
     _rss_import_jobs = {}
     _rss_import_jobs_lock = Lock()
-    _rss_import_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='rss-excel-import')
     _rss_import_columns = [
         ('标题*', 'name'), ('年份', 'year'), ('自定义搜索词', 'keyword'), ('季号', 'season'),
         ('模糊匹配', 'fuzzy_match'), ('索引器', 'search_sites'),
@@ -1760,50 +1758,53 @@ class WebAction:
             job['current_row'] = None
 
     @classmethod
-    def _run_rss_import_rows(cls, job_id, row_numbers):
-        for row_number in row_numbers:
-            with cls._rss_import_jobs_lock:
-                job = cls._rss_import_jobs.get(job_id)
-                if not job:
-                    return
-                row = next((item for item in job['rows'] if item['row'] == row_number), None)
-                if not row or row['status'] != 'pending':
-                    continue
-                row['status'] = 'processing'
-                row['reason'] = ''
-                job['state'] = 'running'
-                job['current_row'] = row_number
-                values = deepcopy(row['values'])
-                input_error = row.get('input_error', '')
-                rss_type = job['type']
-            try:
-                values, validation_message = cls._validate_rss_import_values(values)
-                if input_error:
-                    success = False
-                    reason = input_error
-                elif validation_message:
-                    success = False
-                    reason = validation_message
-                else:
-                    result = WebAction()._WebAction__add_rss_media({'type': rss_type, **values})
-                    code = result.get('code', 1)
-                    success = str(code) == '0'
-                    reason = result.get('msg') or ('导入成功' if success else '导入失败')
-            except Exception as error:
-                log.exception('第 %s 行订阅导入失败：%s', row_number, error)
+    def _run_rss_import_row(cls, job_id, row_number):
+        with cls._rss_import_jobs_lock:
+            job = cls._rss_import_jobs.get(job_id)
+            if not job:
+                return
+            row = next((item for item in job['rows'] if item['row'] == row_number), None)
+            if not row or row['status'] != 'pending':
+                return
+            row['status'] = 'processing'
+            row['reason'] = ''
+            job['state'] = 'running'
+            job['current_row'] = row_number
+            values = deepcopy(row['values'])
+            input_error = row.get('input_error', '')
+            rss_type = job['type']
+        try:
+            values, validation_message = cls._validate_rss_import_values(values)
+            if input_error:
                 success = False
-                reason = str(error) or '导入时发生未知错误'
-            with cls._rss_import_jobs_lock:
-                job = cls._rss_import_jobs.get(job_id)
-                row = next((item for item in job['rows'] if item['row'] == row_number), None) if job else None
-                if row:
-                    row['status'] = 'success' if success else 'failed'
-                    row['reason'] = '' if success else reason
-                    cls._refresh_rss_import_counts(job)
+                reason = input_error
+            elif validation_message:
+                success = False
+                reason = validation_message
+            else:
+                result = WebAction()._WebAction__add_rss_media({'type': rss_type, **values})
+                code = result.get('code', 1)
+                success = str(code) == '0'
+                reason = result.get('msg') or ('导入成功' if success else '导入失败')
+        except Exception as error:
+            log.exception('第 %s 行订阅导入失败：%s', row_number, error)
+            success = False
+            reason = str(error) or '导入时发生未知错误'
+        with cls._rss_import_jobs_lock:
+            job = cls._rss_import_jobs.get(job_id)
+            row = next((item for item in job['rows'] if item['row'] == row_number), None) if job else None
+            if row:
+                row['status'] = 'success' if success else 'failed'
+                row['reason'] = '' if success else reason
+                cls._refresh_rss_import_counts(job)
 
     @classmethod
     def _schedule_rss_import(cls, job_id, row_numbers):
-        cls._rss_import_executor.submit(cls._run_rss_import_rows, job_id, row_numbers)
+        async def execute(resources):
+            for number in row_numbers:
+                await run_sync(resources, cls._run_rss_import_row, job_id, number)
+
+        runtime.dispatch("rss-import", execute)
 
     def __start_rss_excel_import(self, data):
         filepath = (data or {}).get('filepath') or ''
@@ -1828,9 +1829,10 @@ class WebAction:
             'succeeded': 0, 'failed': 0, 'current_row': None, 'state': 'running', 'rows': rows
         }
         with self._rss_import_jobs_lock:
+            # 持锁接单，提交失败时不留下无人执行的任务。
+            self._schedule_rss_import(job_id, [row['row'] for row in rows])
             self._rss_import_jobs[job_id] = job
             response = self._rss_import_job_copy(job)
-        self._schedule_rss_import(job_id, [row['row'] for row in rows])
         return {'code': 0, 'job': response}
 
     def __get_rss_excel_import(self, data):
@@ -1850,6 +1852,7 @@ class WebAction:
             job = self._rss_import_jobs.get(job_id)
             if not job:
                 return {'code': 1, 'msg': '导入任务不存在或已过期'}
+            job = self._rss_import_job_copy(job)
             retry_rows = []
             for request_row in request_rows:
                 try:
@@ -1869,8 +1872,9 @@ class WebAction:
             job['state'] = 'running'
             job['current_row'] = None
             self._refresh_rss_import_counts(job)
+            self._schedule_rss_import(job_id, retry_rows)
+            self._rss_import_jobs[job_id] = job
             response = self._rss_import_job_copy(job)
-        self._schedule_rss_import(job_id, retry_rows)
         return {'code': 0, 'job': response}
 
     @staticmethod

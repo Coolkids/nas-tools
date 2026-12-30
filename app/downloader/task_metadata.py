@@ -1,15 +1,16 @@
 """下载任务只共享展示信息，媒体匹配和持久化缓存仍由识别引擎负责。"""
 
 import time
-from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 
 import log
 from app.db import close_db
+from app.runtime.background import BackgroundBusy
+from app.runtime.lifecycle import BackgroundLane
 from app.utils.torrent import Torrent
 
 _lock = Lock()
-_workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="download-info")
+_workers = BackgroundLane("download-info")
 _results = {}
 _pending = {}
 _KEEP_SECONDS = 300
@@ -69,23 +70,35 @@ def download_snapshot(tasks, *, summary=False, wait=False):
         return {"code": -1, "msg": "无法读取下载任务"}
     # 保留任务和进度，直到下一次快照出现真实标题才提交识别。
     names = dict.fromkeys(task["name"] for task in tasks if Torrent.has_media_title(task.get("name")))
-    pending = []
+    remaining = iter(names)
     with _lock:
         now = time.monotonic()
         _prune(now)
         for name in names:
-            if name in _results:
+            if name in _results and _results[name][1]:
                 # 活跃任务持续复用，离开列表后再过期。
-                _, result = _results[name]
-                if result:
-                    _results[name] = (now + _KEEP_SECONDS, result)
-            else:
-                if name not in _pending:
-                    _pending[name] = _workers.submit(_resolve, name)
-                if wait:
+                _results[name] = (now + _KEEP_SECONDS, _results[name][1])
+
+    name = next(remaining, None)
+    while name is not None:
+        pending = []
+        with _lock:
+            while name is not None:
+                if name not in _results:
+                    if name not in _pending:
+                        try:
+                            _pending[name] = _workers.submit(_resolve, name)
+                        except BackgroundBusy:
+                            # 推送下次补齐，旧接口等已有任务释放容量后从当前标题继续。
+                            if not pending and _pending:
+                                pending.append(next(iter(_pending.values())))
+                            break
                     pending.append(_pending[name])
-    for future in pending:
-        future.result()
+                name = next(remaining, None)
+        if not wait or not pending:
+            break
+        for future in pending:
+            future.result()
 
     # 概览只减少传输条数，不限制后台识别范围。
     visible = tasks[:3] if summary else tasks

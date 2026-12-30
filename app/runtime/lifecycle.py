@@ -153,6 +153,7 @@ class Runtime:
                     jobs.discard(done)
 
             future.add_done_callback(finished)
+            return future
 
     def _write_done(self, future):
         with self._lock:
@@ -193,3 +194,20 @@ class Runtime:
 
 
 runtime = Runtime()
+
+
+class BackgroundLane:
+    """将同步任务提交给应用循环。独立使用模块时按需提供离线执行器。"""
+
+    def __init__(self, group):
+        self.group = group
+        self._lock = threading.Lock()
+        self._offline = None
+
+    def submit(self, func, *args):
+        if runtime.running:
+            return runtime.dispatch(self.group, lambda resources: resources.database(func, *args))
+        with self._lock:
+            if self._offline is None:
+                self._offline = ThreadPoolExecutor(LIMITS[self.group][0], thread_name_prefix=self.group)
+            return self._offline.submit(func, *args)

@@ -1,7 +1,6 @@
 """清理过期记录和清理经明确确认的全部已完成记录共用一把互斥锁。"""
 
 import base64
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
@@ -14,6 +13,8 @@ import uuid
 from dateutil.relativedelta import relativedelta
 from sqlalchemy import delete, exists, func, select
 
+from app.runtime.background import BackgroundBusy
+from app.runtime.lifecycle import BackgroundLane
 from app.db.models import (
     RECOGNITIONTRACE as TraceRow, RECOGNITIONEVENT as EventRow,
     RECOGNITIONCANDIDATE as CandidateRow, RECOGNITIONTASK as TaskRow,
@@ -46,7 +47,7 @@ def retention_cutoff(value, unit="day", now=None):
 
 
 class CleanupService:
-    _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="recognition-cleanup")
+    _executor = BackgroundLane("recognition-cleanup")
 
     def __init__(self, repository=None, *, root=None, batch_size=500):
         self.repository = RecognitionRepository() if repository is None else repository
@@ -196,7 +197,7 @@ class CleanupService:
             session.add(TaskRow(TASK_ID=job_id, OWNER_ID=str(owner), KIND="cleanup", STATE="QUEUED",
                 LEASE_UNTIL=time.time()+30, CREATED_AT=utc_now(), CONTROL=encode(control)))
         if background:
-            self._executor.submit(self.run_job, job_id, owner)
+            self._schedule(job_id, owner)
         else:
             self.run_job(job_id, owner)
         return {"job_id": job_id, "status": "QUEUED", "accepted": True}
@@ -219,7 +220,7 @@ class CleanupService:
             control.pop("error_code", None)
             job.CONTROL = encode(control)
         if background:
-            self._executor.submit(self.run_job, job_id, owner)
+            self._schedule(job_id, owner)
         else:
             self.run_job(job_id, owner)
         return {"job_id": job_id, "status": "QUEUED"}
@@ -279,15 +280,25 @@ class CleanupService:
                 if not deleted:
                     return control
         except Exception as error:
-            with self.repository.transaction() as (session, state):
-                job = session.get(TaskRow, job_id)
-                if job is not None:
-                    control = json.loads(job.CONTROL)
-                    control["error_code"] = type(error).__name__
-                    job.STATE, job.LEASE_UNTIL, job.CONTROL = "FAILED", 0, encode(control)
-                if state.CLEANUP_OWNER == job_id:
-                    state.CLEANUP_OWNER, state.CLEANUP_UNTIL = None, 0
+            self._fail(job_id, error)
             return None
+
+    def _schedule(self, job_id, owner):
+        try:
+            self._executor.submit(self.run_job, job_id, owner)
+        except BackgroundBusy as error:
+            self._fail(job_id, error)
+            raise CleanupBusy(str(error)) from error
+
+    def _fail(self, job_id, error):
+        with self.repository.transaction() as (session, state):
+            job = session.get(TaskRow, job_id)
+            if job is not None:
+                control = json.loads(job.CONTROL)
+                control["error_code"] = type(error).__name__
+                job.STATE, job.LEASE_UNTIL, job.CONTROL = "FAILED", 0, encode(control)
+            if state.CLEANUP_OWNER == job_id:
+                state.CLEANUP_OWNER, state.CLEANUP_UNTIL = None, 0
 
     def expired(self, *, retention_value=30, retention_unit="day", max_records=200, now=None):
         if type(max_records) is not int or max_records < 1:

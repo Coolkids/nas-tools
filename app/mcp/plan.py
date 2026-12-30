@@ -8,7 +8,6 @@ import sqlite3
 import stat
 import time
 import unicodedata
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
@@ -19,11 +18,13 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from app.db import close_db
 from app.mcp.access import authorize
 from app.mcp.keywords import Review, normalized
+from app.runtime.background import BackgroundBusy
+from app.runtime.lifecycle import BackgroundLane
 from app.transfer_tasks import database, reserve
 from app.utils.path_utils import PathUtils
 from config import Config, RMT_MEDIAEXT
 
-_scanner = ThreadPoolExecutor(1, thread_name_prefix="mcp-scan")
+_scanner = BackgroundLane("mcp-scan")
 
 
 @contextmanager
@@ -270,7 +271,12 @@ def begin(client, root_id, folder):
         if db.execute("SELECT 1 FROM mcp_plans WHERE root=? AND id!=? AND state='scanning'",
                       (root_id, plan)).fetchone():
             raise Review("此目录正在扫描")
-    _scanner.submit(scan, client, plan)
+    try:
+        _scanner.submit(scan, client, plan)
+    except BackgroundBusy as error:
+        with store(True) as db:
+            db.execute("UPDATE mcp_plans SET state='interrupted' WHERE id=?", (plan,))
+        raise Review(str(error)) from error
     return dict(plan_id=plan, state="scanning")
 
 

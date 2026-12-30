@@ -12,6 +12,10 @@ LIMITS = {
     "message": (3, 12),
     "command": (2, 8),
     "mediasync": (1, 1),
+    "download-info": (2, 12),
+    "rss-import": (1, 4),
+    "mcp-scan": (1, 4),
+    "recognition-cleanup": (1, 2),
 }
 
 
