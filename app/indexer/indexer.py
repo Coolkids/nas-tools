@@ -1,10 +1,9 @@
-import asyncio
 import datetime
 
 import log
 from app.conf import ModuleConf
 from app.runtime.lifecycle import runtime
-from app.services.search import search_sites
+from app.services.search import SearchMode, search_sites
 from app.helper import ProgressHelper, SubmoduleHelper
 from app.utils import ExceptionUtils
 from app.utils.commons import singleton
@@ -100,7 +99,7 @@ class Indexer(object):
         :return: 命中的资源媒体信息列表
         """
         return runtime.submit(lambda resources: self.search_async(
-            resources, key_word, filter_args, match_media)).result()
+            resources, key_word, filter_args, match_media, in_from=in_from)).result()
 
     def _prepare_search(self, key_word, filter_args):
         if not key_word:
@@ -126,20 +125,20 @@ class Indexer(object):
         except (TypeError, ValueError):
             configured_workers = 8
         worker_count = min(len(indexers), configured_workers)
-        # 每批预留网络与过滤时间；超时或关闭时不重放整轮搜索。
-        batches = (len(indexers) + worker_count - 1) // worker_count
         ua = Config().get_ua()
-        return client, indexers, worker_count, ua, batches, start_time
+        return client, indexers, worker_count, ua, start_time
 
-    async def search_async(self, resources, key_word, filter_args, match_media=None):
+    async def search_async(self, resources, key_word, filter_args, match_media=None, *,
+                           in_from=None):
         plan = await resources.database(self._prepare_search, key_word, filter_args)
         if not plan:
             return []
-        client, indexers, worker_count, ua, batches, start_time = plan
+        client, indexers, worker_count, ua, start_time = plan
+        # 索引器是单例，超时策略只能属于当前请求，不能写入共享客户端。
+        mode = SearchMode.WEB if in_from == SearchType.WEB else SearchMode.DEFAULT
         try:
-            async with asyncio.timeout(120 * batches):
-                ret_array = await search_sites(resources, client, indexers, worker_count, key_word,
-                                               filter_args, match_media, self.progress, ua)
+            ret_array = await search_sites(resources, client, indexers, worker_count, key_word,
+                                           filter_args, match_media, self.progress, ua, mode=mode)
         except Exception as exc:
             log.error(f"【Indexer】异步搜索未完成：{type(exc).__name__}")
             raise

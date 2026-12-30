@@ -61,7 +61,9 @@ class _IIndexClient(metaclass=ABCMeta):
                                                         allow_space=True)
         return f"{indexer.domain}?apikey={self.api_key}&t=search&q={search_word}"
 
-    def finish_search(self, result_array, order_seq, indexer, filter_args, match_media, start_time):
+    def finish_search(self, result_array, order_seq, indexer, filter_args, match_media, start_time, stopped=None):
+        if stopped is not None and stopped.is_set():
+            return []
         if filter_args is None:
             filter_args = {}
         if len(result_array) == 0:
@@ -75,10 +77,12 @@ class _IIndexClient(metaclass=ABCMeta):
                                               indexer=indexer,
                                               filter_args=filter_args,
                                               match_media=match_media,
-                                              start_time=start_time)
+                                              start_time=start_time, stopped=stopped)
 
     @staticmethod
-    def parse_and_cache(cache_key, xmls):
+    def parse_and_cache(cache_key, xmls, stopped=None):
+        if stopped is not None and stopped.is_set():
+            return []
         from app.utils import TorznabCache
         torrents = []
         try:
@@ -87,6 +91,8 @@ class _IIndexClient(metaclass=ABCMeta):
             root_node = dom_tree.documentElement
             items = root_node.getElementsByTagName("item")
             for item in items:
+                if stopped is not None and stopped.is_set():
+                    return []
                 try:
                     # indexer id
                     indexer_id = DomUtils.tag_value(item, "jackettindexer", "id",
@@ -157,6 +163,8 @@ class _IIndexClient(metaclass=ABCMeta):
             ExceptionUtils.exception_traceback(e2)
             pass
 
+        if stopped is not None and stopped.is_set():
+            return []
         TorznabCache.set(cache_key, torrents)
         return torrents
 
@@ -165,7 +173,7 @@ class _IIndexClient(metaclass=ABCMeta):
                               indexer,
                               filter_args: dict,
                               match_media,
-                              start_time):
+                              start_time, stopped=None):
         """
         从检索结果中匹配符合资源条件的记录
         """
@@ -175,6 +183,8 @@ class _IIndexClient(metaclass=ABCMeta):
         index_match_fail = 0
         index_error = 0
         for item in result_array:
+            if stopped is not None and stopped.is_set():
+                return []
             # 这此站标题和副标题相反
             if indexer.id in self._reverse_title_sites:
                 torrent_name = item.get('description')
@@ -375,7 +385,8 @@ class _IIndexClient(metaclass=ABCMeta):
                 annotate_business_short_circuit(
                     media_info, "prefilter_rejected", "indexer_duplicate_result",
                     {"indexer": self.index_type}, business_status="reused")
-        # 循环结束
+        if stopped is not None and stopped.is_set():
+            return []
         # 计算耗时
         end_time = datetime.datetime.now()
         log.info(

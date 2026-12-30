@@ -11,7 +11,7 @@ LIMITS = {
     "emby": (1, 8),
     "message": (3, 12),
     "command": (2, 8),
-    "monitor": (1, 2),
+    "monitor": (1, 1),
     "mediasync": (1, 1),
     "download-info": (2, 12),
     "rss-import": (1, 4),

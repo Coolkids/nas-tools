@@ -81,10 +81,12 @@ class Searcher:
     async def search_one_async(self, resources, media_info, in_from, no_exists, sites=None,
                                filters=None, user_name=None):
         first, second, args = await resources.database(self._prepare, media_info, sites, filters)
-        media_list = await self.indexer.search_async(resources, first, args, media_info)
+        media_list = await self.indexer.search_async(
+            resources, first, args, media_info, in_from=in_from)
         if not media_list and second and second != first:
             log.info(f"【Searcher】{first} 未检索到资源，尝试通过 {second} 重新检索 ...")
-            media_list = await self.indexer.search_async(resources, second, args, media_info)
+            media_list = await self.indexer.search_async(
+                resources, second, args, media_info, in_from=in_from)
         return await resources.database(self._download, media_info, in_from, no_exists, user_name, media_list)
 
     def _prepare(self, media_info, sites, filters):

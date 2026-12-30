@@ -2,15 +2,12 @@ import os
 import threading
 import traceback
 
-from watchdog.events import FileSystemEventHandler
-from watchdog.observers import Observer
-from watchdog.observers.polling import PollingObserver
-
 import log
 from app.conf import ModuleConf
 from app.runtime.lifecycle import runtime
 from app.runtime.background import BackgroundBusy
-from app.services.transfers import scheduled_async
+from app.services.monitor import DirectoryMonitor
+from app.services.transfers import monitor_async
 from app.helper import DbHelper
 from config import RMT_MEDIAEXT, Config
 from app.filetransfer import FileTransfer
@@ -21,42 +18,23 @@ from app.utils.types import SyncType, OsType
 lock = threading.Lock()
 
 
-class FileMonitorHandler(FileSystemEventHandler):
-    """
-    目录监控响应类
-    """
-
-    def __init__(self, monpath, sync, **kwargs):
-        super(FileMonitorHandler, self).__init__(**kwargs)
-        self._watch_path = monpath
-        self.sync = sync
-
-    def on_created(self, event):
-        self.sync.file_change_handler(event, "创建", event.src_path)
-
-    def on_moved(self, event):
-        self.sync.file_change_handler(event, "移动", event.dest_path)
-
-    """
-    def on_modified(self, event):
-        self.sync.file_change_handler(event, "修改", event.src_path)
-    """
-
-
 @singleton
 class Sync(object):
     filetransfer = None
     dbhelper = None
 
     sync_dir_config = {}
-    _observer = []
     _sync_paths = []
     _sync_sys = OsType.LINUX
-    _synced_files = []
+    _synced_files = set()
     _need_sync_paths = {}
     _immediate = {}
 
     def __init__(self):
+        self._service_lock = threading.RLock()
+        self._watching = False
+        self._monitor = None
+        self._history_pending = set()
         self.init_config()
 
     def init_config(self):
@@ -64,17 +42,19 @@ class Sync(object):
         self.filetransfer = FileTransfer()
         sync = Config().get_config('sync')
         sync_paths = self.dbhelper.get_config_sync_paths()
-        if sync and sync_paths:
-            if sync.get('nas_sys') == "windows":
-                self._sync_sys = OsType.WINDOWS
-            self._sync_paths = sync_paths
+        with self._service_lock:
+            previous = set(self.sync_dir_config), self._sync_sys
+            self._sync_sys = OsType.WINDOWS if sync and sync.get('nas_sys') == "windows" else OsType.LINUX
+            self._sync_paths = sync_paths if sync else []
             self.init_sync_dirs()
+            if self._watching and previous != (set(self.sync_dir_config), self._sync_sys):
+                self.run_service()
 
     def init_sync_dirs(self):
         """
         初始化监控文件配置
         """
-        self.sync_dir_config = {}
+        directories = {}
         if self._sync_paths:
             for sync_item in self._sync_paths:
                 if not sync_item:
@@ -112,7 +92,7 @@ class Sync(object):
                     os.makedirs(unknown_path)
                 # 登记关系
                 if os.path.exists(monpath):
-                    self.sync_dir_config[monpath] = {
+                    directories[monpath] = {
                         'id': sync_id,
                         'target': target_path,
                         'unknown': unknown_path,
@@ -122,6 +102,8 @@ class Sync(object):
                 else:
                     log.error("【Sync】%s 目录不存在！" % monpath)
 
+        self.sync_dir_config = directories
+
     def get_sync_dirs(self):
         """
         返回所有的同步监控目录
@@ -130,96 +112,84 @@ class Sync(object):
             return []
         return [os.path.normpath(key) for key in self.sync_dir_config.keys()]
 
-    def file_change_handler(self, event, text, event_path):
-        """
-        处理文件变化
-        :param event: 事件
-        :param text: 事件描述
-        :param event_path: 事件文件路径
-        """
-        if not event.is_directory:
-            # 文件发生变化
-            try:
-                if not os.path.exists(event_path):
+    def file_change_handler(self, text, event_path):
+        """接收监听进程发来的文件事件。"""
+        try:
+            if not os.path.exists(event_path):
+                return
+            log.debug("【Sync】文件%s：%s" % (text, event_path))
+            directories = self.sync_dir_config
+            # 不是监控目录下的文件不处理
+            is_monitor_file = False
+            for tpath in directories.keys():
+                if PathUtils.is_path_in_path(tpath, event_path):
+                    is_monitor_file = True
+                    break
+            if not is_monitor_file:
+                return
+            # 目的目录的子文件不处理
+            for tpath in directories.values():
+                if not tpath:
+                    continue
+                if PathUtils.is_path_in_path(tpath.get('target'), event_path):
                     return
-                log.debug("【Sync】文件%s：%s" % (text, event_path))
-                # 判断是否处理过了
-                need_handler_flag = False
+                if PathUtils.is_path_in_path(tpath.get('unknown'), event_path):
+                    return
+            # 媒体库目录及子目录不处理
+            if self.filetransfer.is_target_dir_path(event_path):
+                return
+            # 回收站及隐藏的文件不处理
+            if PathUtils.is_invalid_path(event_path):
+                return
+            # 上级目录
+            from_dir = os.path.dirname(event_path)
+            # 找到是哪个监控目录下的
+            monitor_dir = event_path
+            is_root_path = False
+            for m_path in directories.keys():
+                if PathUtils.is_path_in_path(m_path, event_path):
+                    monitor_dir = m_path
+                if os.path.normpath(m_path) == os.path.normpath(from_dir):
+                    is_root_path = True
+
+            # 查找目的目录
+            target_dirs = directories.get(monitor_dir)
+            if not target_dirs:
+                return
+            with lock:
+                if event_path in self._synced_files:
+                    return
+                self._synced_files.add(event_path)
+            target_path = target_dirs.get('target')
+            unknown_path = target_dirs.get('unknown')
+            onlylink = target_dirs.get('onlylink')
+            sync_mode = target_dirs.get('syncmod')
+
+            if not onlylink:
+                name = os.path.basename(event_path)
+                if not name or (name.lower() != "index.bdmv" and os.path.splitext(name)[-1].lower() not in RMT_MEDIAEXT):
+                    return
+                if not is_root_path:
+                    with lock:
+                        info = self._need_sync_paths.setdefault(from_dir, {
+                            'target': target_path, 'unknown': unknown_path, 'syncmod': sync_mode, 'files': []})
+                        if event_path not in info['files']:
+                            info['files'].append(event_path)
+                    return
+
+            # 根目录和纯链接事件立即调度，拥塞时由下一次定时扫描补领。
+            with lock:
+                self._immediate[event_path] = (monitor_dir, target_path, unknown_path, sync_mode, onlylink)
+            if not runtime.running:
+                self._flush_immediate()
+            else:
                 try:
-                    lock.acquire()
-                    if event_path not in self._synced_files:
-                        self._synced_files.append(event_path)
-                        need_handler_flag = True
-                finally:
-                    lock.release()
-                if not need_handler_flag:
-                    log.debug("【Sync】文件已处理过：%s" % event_path)
-                    return
-                # 不是监控目录下的文件不处理
-                is_monitor_file = False
-                for tpath in self.sync_dir_config.keys():
-                    if PathUtils.is_path_in_path(tpath, event_path):
-                        is_monitor_file = True
-                        break
-                if not is_monitor_file:
-                    return
-                # 目的目录的子文件不处理
-                for tpath in self.sync_dir_config.values():
-                    if not tpath:
-                        continue
-                    if PathUtils.is_path_in_path(tpath.get('target'), event_path):
-                        return
-                    if PathUtils.is_path_in_path(tpath.get('unknown'), event_path):
-                        return
-                # 媒体库目录及子目录不处理
-                if self.filetransfer.is_target_dir_path(event_path):
-                    return
-                # 回收站及隐藏的文件不处理
-                if PathUtils.is_invalid_path(event_path):
-                    return
-                # 上级目录
-                from_dir = os.path.dirname(event_path)
-                # 找到是哪个监控目录下的
-                monitor_dir = event_path
-                is_root_path = False
-                for m_path in self.sync_dir_config.keys():
-                    if PathUtils.is_path_in_path(m_path, event_path):
-                        monitor_dir = m_path
-                    if os.path.normpath(m_path) == os.path.normpath(from_dir):
-                        is_root_path = True
-
-                # 查找目的目录
-                target_dirs = self.sync_dir_config.get(monitor_dir)
-                target_path = target_dirs.get('target')
-                unknown_path = target_dirs.get('unknown')
-                onlylink = target_dirs.get('onlylink')
-                sync_mode = target_dirs.get('syncmod')
-
-                if not onlylink:
-                    name = os.path.basename(event_path)
-                    if not name or (name.lower() != "index.bdmv" and os.path.splitext(name)[-1].lower() not in RMT_MEDIAEXT):
-                        return
-                    if not is_root_path:
-                        with lock:
-                            info = self._need_sync_paths.setdefault(from_dir, {
-                                'target': target_path, 'unknown': unknown_path, 'syncmod': sync_mode, 'files': []})
-                            if event_path not in info['files']:
-                                info['files'].append(event_path)
-                        return
-
-                # 根目录和纯链接事件立即调度，拥塞时由下一次定时扫描补领。
-                with lock:
-                    self._immediate[event_path] = (monitor_dir, target_path, unknown_path, sync_mode, onlylink)
-                if not runtime.running:
-                    self._flush_immediate()
-                else:
-                    try:
-                        runtime.dispatch("monitor", lambda resources: scheduled_async(resources, self._flush_immediate))
-                    except BackgroundBusy:
-                        pass
-            except Exception as e:
-                ExceptionUtils.exception_traceback(e)
-                log.error("【Sync】发生错误：%s - %s" % (str(e), traceback.format_exc()))
+                    runtime.dispatch("monitor", lambda resources: monitor_async(resources, self._flush_immediate))
+                except BackgroundBusy:
+                    pass
+        except Exception as e:
+            ExceptionUtils.exception_traceback(e)
+            log.error("【Sync】发生错误：%s - %s" % (str(e), traceback.format_exc()))
 
     def _flush_immediate(self):
         with lock:
@@ -239,7 +209,10 @@ class Sync(object):
                     if ret != 0:
                         log.warn("【Sync】%s 同步失败，错误码：%s" % (path, ret))
                     elif not msg:
-                        self.dbhelper.insert_sync_history(path, monitor, target)
+                        if not self.dbhelper.insert_sync_history(path, monitor, target):
+                            # 文件已写入，只补写历史，不能再次转移。
+                            with lock:
+                                self._history_pending.add((path, monitor, target))
                 else:
                     ret, msg = self.filetransfer.transfer_media(in_from=SyncType.MON, in_path=path,
                         target_dir=target, unknown_dir=unknown, rmt_mode=mode)
@@ -250,6 +223,19 @@ class Sync(object):
 
     def transfer_mon_files(self):
         """只持锁领取当前目录，转移期间的新事件留给下次调度。"""
+        # 子进程异常退出时由下一轮调度恢复，显式停服后不再拉起。
+        with self._service_lock:
+            if self._watching and self.sync_dir_config and not (self._monitor and self._monitor.running()):
+                try:
+                    self.run_service()
+                except Exception as error:
+                    log.error("【Sync】恢复目录监听失败：%s" % error)
+        with lock:
+            pending = list(self._history_pending)
+        for record in pending:
+            if self.dbhelper.insert_sync_history(*record):
+                with lock:
+                    self._history_pending.discard(record)
         self._flush_immediate()
         with lock:
             paths = list(self._need_sync_paths)
@@ -281,36 +267,20 @@ class Sync(object):
                 raise
 
     def run_service(self):
-        """
-        启动监控服务
-        """
-        self._observer = []
-        for monpath in self.sync_dir_config.keys():
-            if monpath and os.path.exists(monpath):
-                try:
-                    if self._sync_sys == OsType.WINDOWS:
-                        # 考虑到windows的docker需要直接指定才能生效(修改配置文件为windows)
-                        observer = PollingObserver(timeout=10)
-                    else:
-                        # 内部处理系统操作类型选择最优解
-                        observer = Observer(timeout=10)
-                    self._observer.append(observer)
-                    observer.schedule(FileMonitorHandler(monpath, self), path=monpath, recursive=True)
-                    observer.daemon = True
-                    observer.start()
-                    log.info("%s 的监控服务启动" % monpath)
-                except Exception as e:
-                    ExceptionUtils.exception_traceback(e)
-                    log.error("%s 启动目录监控失败：%s" % (monpath, str(e)))
+        with self._service_lock:
+            self.stop_service()
+            self._watching = True
+            if self.sync_dir_config:
+                self._monitor = DirectoryMonitor(
+                    tuple(self.sync_dir_config), self._sync_sys == OsType.WINDOWS, self.file_change_handler
+                )
 
     def stop_service(self):
-        """
-        关闭监控服务
-        """
-        if self._observer:
-            for observer in self._observer:
-                observer.stop()
-        self._observer = []
+        with self._service_lock:
+            self._watching = False
+            if self._monitor:
+                self._monitor.stop()
+                self._monitor = None
 
     def transfer_all_sync(self, sid=None):
         """
@@ -379,11 +349,3 @@ def stop_monitor():
     except Exception as err:
         ExceptionUtils.exception_traceback(err)
         log.error("停止目录同步服务失败：%s" % str(err))
-
-
-def restart_monitor():
-    """
-    重启监控
-    """
-    stop_monitor()
-    run_monitor()

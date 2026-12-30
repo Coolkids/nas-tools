@@ -59,6 +59,21 @@ async def scheduled_async(resources, operation):
     return await _dispatch(resources, execute, resources.stopping)
 
 
+async def monitor_async(resources, operation):
+    """即时和定时转移共用同一把锁。忙时跳过本轮，文件仍在监控队列中。"""
+    lock = resources.scheduled_locks["sync_transfer"]
+    if lock.locked():
+        return
+    async with lock:
+        # 取消协程无法中止文件系统调用，实际退出后才能接收下一轮。
+        task = asyncio.create_task(scheduled_async(resources, operation))
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+
+
 def scheduled(operation):
     # 调度器必须等到文件操作结束，才能正确执行同一任务的防重策略。
     runtime.submit(lambda resources: scheduled_async(resources, operation), write=True).result()

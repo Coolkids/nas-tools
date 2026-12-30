@@ -51,7 +51,9 @@ class HttpPool:
             self._capacity += 1
 
     async def get_text(self, url, *, site, headers=None, timeout=30, max_bytes=16 << 20):
-        result = await self._read(url, site, headers, timeout, max_bytes)
+        # 索引器从获得请求名额后开始计时，完整读取响应后结束计时。
+        async with self._slot(site), asyncio.timeout(timeout):
+            result = await self._fetch(url, headers, timeout, max_bytes)
         return result.body.decode(result.encoding, errors="replace")
 
     async def read_shared(self, url, *, headers, timeout=5, max_bytes=16 << 20, proxy=None):
@@ -83,7 +85,11 @@ class HttpPool:
             yield client
 
     async def _read(self, url, site, headers, timeout, max_bytes, proxy=None):
-        async with asyncio.timeout(timeout), self._slot(site), self._transport(proxy) as client:
+        async with asyncio.timeout(timeout), self._slot(site):
+            return await self._fetch(url, headers, timeout, max_bytes, proxy)
+
+    async def _fetch(self, url, headers, timeout, max_bytes, proxy=None):
+        async with self._transport(proxy) as client:
             # 仅允许同源跳转，避免向其他服务发送索引器密钥。
             target = httpx.URL(url)
             for _ in range(6):

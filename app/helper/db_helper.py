@@ -1408,7 +1408,8 @@ class DbHelper:
         else:
             return False
 
-    @DbPersist(_db)
+    # 仅重试按来源和目标去重的历史写入，不重放文件操作。
+    @DbPersist(_db, retry_safe=True)
     def insert_sync_history(self, path, src, dest):
         """
         插入黑名单记录

@@ -40,9 +40,9 @@ async def _hot_refresh(resources, worker):
 
 async def _monitor(resources, worker):
     from app.sync import Sync
-    from app.services.transfers import scheduled_async
+    from app.services.transfers import monitor_async
 
-    await scheduled_async(resources, lambda: Sync().transfer_mon_files())
+    await monitor_async(resources, lambda: Sync().transfer_mon_files())
 
 
 async def _douban(resources, worker):

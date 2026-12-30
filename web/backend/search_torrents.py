@@ -108,10 +108,10 @@ async def search_medias_for_web(resources, keyword, ident_flag, filters, tmdbid,
     try:
         indexer, first, second, args, media, identified, content = await resources.database(
             _prepare_web_search, keyword, ident_flag, filters, tmdbid, media_type)
-        items = await indexer.search_async(resources, first, args, media)
+        items = await indexer.search_async(resources, first, args, media, in_from=SearchType.WEB)
         if not items and identified and second and second != first:
             progress.update(ptype="search", text=f"{first} 未检索到资源，尝试通过 {second} 重新检索 ...")
-            items = await indexer.search_async(resources, second, args, media)
+            items = await indexer.search_async(resources, second, args, media, in_from=SearchType.WEB)
         return items, identified, content
     finally:
         progress.end("search")

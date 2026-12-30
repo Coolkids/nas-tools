@@ -11,7 +11,8 @@ from web.backend.search_torrents import search_medias_for_web, save_web_results
 _MAX_RESULTS = 20
 _MAX_WORKERS = 2
 _MAX_QUEUE = 10
-_TASK_TIMEOUT = 600
+# 大结果集允许充分解析，仍保留手动取消和最终兜底。
+_TASK_TIMEOUT = 60 * 60
 
 
 class SearchTaskPool:
@@ -121,6 +122,8 @@ class SearchTaskPool:
                     status, message = "failed", "服务停止"
                 else:
                     status, message = await cls._run_task(resources, item, cancel)
+            except TimeoutError:
+                status, message = "failed", "搜索超时"
             except Exception as error:
                 status, message = "failed", f"搜索异常：{type(error).__name__}"
             try:

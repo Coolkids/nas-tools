@@ -35,7 +35,7 @@ if multiprocessing.current_process().name == "MainProcess":
     from app.rsschecker import RssChecker
     from app.runtime.lifecycle import runtime as async_runtime
     from app.scheduler import run_scheduler, restart_scheduler
-    from app.sync import run_monitor, restart_monitor, stop_monitor
+    from app.sync import run_monitor, stop_monitor
     from app.torrentremover import TorrentRemover
     from app.speedlimiter import SpeedLimiter
     from check_config import update_config, check_config
@@ -227,7 +227,6 @@ def monitor_config():
                     if hasattr(instance, "init_config"):
                         instance.init_config()
                 restart_scheduler()
-                restart_monitor()
             finally:
                 # 看门狗线程也会长期运行；处理下一个事件前，释放配置重载钩子打开的会话。
                 close_db()
