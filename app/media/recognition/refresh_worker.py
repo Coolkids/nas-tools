@@ -1,16 +1,16 @@
 """严格按层热刷新，使用后端元数据并通过栅栏发布。"""
 
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import asdict, replace
 import re
-from threading import RLock
+from threading import Lock, RLock
 import time
 from types import SimpleNamespace
 import uuid
 import weakref
 
+from app.media.recognition.async_bridge import batch_step, bounded_map, run_batch
 from app.media.recognition.budget import RecognitionBudget, RecognitionCancelled, BudgetExceeded, CancellationReason
 from app.media.recognition.cache_repository import CacheRepository, LAYERS
 from app.media.recognition.configuration import recognition_cache_capabilities, recognition_settings_version
@@ -71,7 +71,7 @@ class RefreshWorker:
         self.repository, self.rules = repository, rules
         self.api_key, self.tmdb_base_url = api_key, tmdb_base_url
         self.clock, self.trace_root = clock or time.time, trace_root
-        self._mutex, self._scan_lock = RLock(), RLock()
+        self._mutex, self._scan_lock = RLock(), Lock()
         self._tokens, self._cursor, self.results = set(), {layer: 0 for layer in LAYERS}, deque(maxlen=128)
         self._layer_cursor = 0
         with _workers_lock:
@@ -110,52 +110,67 @@ class RefreshWorker:
                 and recognition_settings_version(current) == recognition_settings_version(config))
 
     def scan(self, *, limit=None):
-        # 第二个本地调度器或手动调用不得创建无界队列。
+        return run_batch(self.scan_async, limit=limit)
+
+    async def scan_async(self, resources, *, limit=None):
         if not self._scan_lock.acquire(blocking=False):
             return {"state": "busy", "jobs": []}
         try:
-            config = self.config()
-            caps = self.capabilities(config)
-            if not caps["effective_enabled"]:
-                self.cancel()
-                return {"state": "disabled", "reason": caps["reason"], "jobs": []}
-            rec = config["recognition"]
-            concurrency = min(32, rec["cache_v3"]["refresh_concurrency"])
-            limit = concurrency*4 if limit is None else limit
-            if type(limit) is not int or not 1 <= limit <= 128:
-                raise ValueError("invalid_refresh_batch_limit")
-            now, selected = self.clock(), []
-            layers = LAYERS[self._layer_cursor:]+LAYERS[:self._layer_cursor]
-            self._layer_cursor = (self._layer_cursor+1) % len(LAYERS)
-            for layer in layers:
-                if len(selected) >= limit:
-                    break
-                snapshot = self.store.rank_snapshot("recognition_"+layer, now=now, offset=self._cursor[layer], limit=128)
-                examined = 0
-                for row in snapshot["items"]:
-                    if len(selected) >= limit:
-                        break
-                    examined += 1
-                    if (not isinstance(row["cache_key"], str) or not re.fullmatch(r"[a-f0-9]{64}", row["cache_key"])
-                            or not row["hot"] or row["fresh_until"] is None or (row.get("next_retry_at") or 0) > now):
-                        continue
-                    hint = SimpleNamespace(fresh_until=row["fresh_until"], created_at=row.get("created_at"))
-                    ahead = refresh_window(hint, rec["cache_v3"]["refresh_ahead_seconds"],
-                        config["cache"]["ttl_seconds"]["recognition_"+layer])
-                    if row["fresh_until"]-now <= ahead:
-                        selected.append((layer, row))
-                self._cursor[layer] += examined
-                if not snapshot["items"] or self._cursor[layer] >= snapshot["total"]:
-                    self._cursor[layer] = 0
-            runtime = self.runtime or (get_runtime() if selected else None)
-            if runtime is not None and not runtime.refresh_available():
-                return {"state": "yielded_to_foreground", "jobs": []}
-            with ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="recognition-refresh") as executor:
-                jobs = list(executor.map(lambda item: self.refresh(item[0], item[1]["cache_key"],
-                    expected=item[1], config=config, runtime=runtime), selected, buffersize=concurrency))
+            plan = await batch_step(resources, resources.refresh_slots, self._select, limit)
+            if isinstance(plan, dict):
+                return plan
+            config, runtime, concurrency, selected = plan
+
+            def execute(item):
+                layer, row = item
+                return self.refresh(layer, row["cache_key"], expected=row, config=config, runtime=runtime)
+
+            async def refresh_one(item):
+                return await batch_step(resources, resources.refresh_slots, execute, item)
+
+            jobs = await bounded_map(selected, concurrency, refresh_one)
             return {"state": "completed", "jobs": jobs}
         finally:
             self._scan_lock.release()
+
+    def _select(self, limit):
+        config = self.config()
+        caps = self.capabilities(config)
+        if not caps["effective_enabled"]:
+            self.cancel()
+            return {"state": "disabled", "reason": caps["reason"], "jobs": []}
+        rec = config["recognition"]
+        concurrency = min(32, rec["cache_v3"]["refresh_concurrency"])
+        limit = concurrency*4 if limit is None else limit
+        if type(limit) is not int or not 1 <= limit <= 128:
+            raise ValueError("invalid_refresh_batch_limit")
+        now, selected = self.clock(), []
+        layers = LAYERS[self._layer_cursor:]+LAYERS[:self._layer_cursor]
+        self._layer_cursor = (self._layer_cursor+1) % len(LAYERS)
+        for layer in layers:
+            if len(selected) >= limit:
+                break
+            snapshot = self.store.rank_snapshot("recognition_"+layer, now=now, offset=self._cursor[layer], limit=128)
+            examined = 0
+            for row in snapshot["items"]:
+                if len(selected) >= limit:
+                    break
+                examined += 1
+                if (not isinstance(row["cache_key"], str) or not re.fullmatch(r"[a-f0-9]{64}", row["cache_key"])
+                        or not row["hot"] or row["fresh_until"] is None or (row.get("next_retry_at") or 0) > now):
+                    continue
+                hint = SimpleNamespace(fresh_until=row["fresh_until"], created_at=row.get("created_at"))
+                ahead = refresh_window(hint, rec["cache_v3"]["refresh_ahead_seconds"],
+                    config["cache"]["ttl_seconds"]["recognition_"+layer])
+                if row["fresh_until"]-now <= ahead:
+                    selected.append((layer, row))
+            self._cursor[layer] += examined
+            if not snapshot["items"] or self._cursor[layer] >= snapshot["total"]:
+                self._cursor[layer] = 0
+        runtime = self.runtime or (get_runtime() if selected else None)
+        if runtime is not None and not runtime.refresh_available():
+            return {"state": "yielded_to_foreground", "jobs": []}
+        return config, runtime, concurrency, selected
 
     def refresh(self, layer, key, *, expected=None, config=None, runtime=None, manual=False, task_trace=None, task_budget=None):
         if layer not in LAYERS or not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{64}", key) or type(manual) is not bool:
@@ -280,13 +295,20 @@ class RefreshWorker:
         return response.payload, False, lambda: True
 
 
-def run_hot_refresh():
+def _hot_worker():
     global _default_worker
     with _workers_lock:
         if _default_worker is None:
             _default_worker = RefreshWorker()
-        worker = _default_worker
-    return worker.scan()
+        return _default_worker
+
+
+def run_hot_refresh():
+    return _hot_worker().scan()
+
+
+async def run_hot_refresh_async(resources):
+    return await _hot_worker().scan_async(resources)
 
 
 def sync_schedule(scheduler=None, *, settings=None, store=None):

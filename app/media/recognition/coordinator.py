@@ -10,6 +10,7 @@ import time
 import uuid
 
 from app.media.recognition.adapters import meta_from_normalized, meta_from_outcome, _apply_episode_context
+from app.media.recognition.async_bridge import batch_step, bounded_map, run_batch
 from app.media.recognition.budget import RecognitionBudget, BudgetExceeded, RecognitionCancelled, effective_deadline_reason, total_timeout_ms
 from app.media.recognition.cache_repository import CacheRepository, cache_hit_scope
 from app.media.recognition.configuration import migrate_recognition_v3
@@ -61,7 +62,11 @@ class RecognitionCoordinator:
 
     def resolve_files(self, files, *, provided=None, mtype=None, season=None, episode_format=None, chinese=True,
                       source="media.get_media_info_on_files"):
-        from concurrent.futures import ThreadPoolExecutor
+        return run_batch(self.resolve_files_async, files, provided=provided, mtype=mtype, season=season,
+                         episode_format=episode_format, chinese=chinese, source=source)
+
+    async def resolve_files_async(self, resources, files, *, provided=None, mtype=None, season=None,
+                                  episode_format=None, chinese=True, source="media.get_media_info_on_files"):
         paths = files if isinstance(files, list) else [files]
         if not paths:
             return {}
@@ -83,8 +88,12 @@ class RecognitionCoordinator:
                 source=source, batch_id=batch_id)
             return path, result.meta if result.outcome.business_identity else None
         workers = max(1, min(self.rec["execution"]["max_running_tasks"], len(paths), 32))
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="recognition-files") as executor:
-            return {path: result for path, result in executor.map(resolve_file, paths, buffersize=workers) if result is not None}
+
+        async def identify(path):
+            return await batch_step(resources, resources.recognition_slots, resolve_file, path)
+
+        results = await bounded_map(paths, workers, identify)
+        return {path: result for path, result in results if result is not None}
 
     def _prepare(self, title, secondary, rules, budget):
         stage = budget.stage("preprocess", self.rec["timeouts"].get("preprocess_ms"))

@@ -18,6 +18,9 @@ class Resources:
         self.diagnostic_slots = asyncio.Semaphore(4)
         self.subscription_lock = asyncio.Lock()
         self.subscription_slots = {True: asyncio.Semaphore(2), False: asyncio.Semaphore(5)}
+        # 批量识别与热刷新共用工作池，给其他数据库操作保留名额。
+        self.recognition_slots = asyncio.Semaphore(4)
+        self.refresh_slots = asyncio.Semaphore(2)
         self.file_slots = asyncio.Semaphore(2)
         self.stopping = threading.Event()
         self._pool = ThreadPoolExecutor(workers, thread_name_prefix="async-worker")

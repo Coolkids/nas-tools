@@ -32,7 +32,14 @@ async def _subscriptions(resources, worker, state="D"):
     await service.search_async(resources, state)
 
 
+async def _hot_refresh(resources, worker):
+    from app.media.recognition.refresh_worker import run_hot_refresh_async
+
+    return await run_hot_refresh_async(resources)
+
+
 _HANDLERS = {
+    "app.media.recognition.refresh_worker:run_hot_refresh": _hot_refresh,
     "app.subscribe:Subscribe.subscribe_search": _subscriptions,
     "app.subscribe:Subscribe.subscribe_search_all": partial(_subscriptions, state="R"),
     "app.rsschecker:RssChecker.check_task_rss": _rss,
