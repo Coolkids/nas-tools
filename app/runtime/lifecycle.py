@@ -11,6 +11,9 @@ from app.network_async.client import HttpPool
 class Resources:
     def __init__(self, workers=8):
         self.http = HttpPool()
+        self.diagnostic_slots = asyncio.Semaphore(4)
+        self.subscription_lock = asyncio.Lock()
+        self.subscription_slots = {True: asyncio.Semaphore(2), False: asyncio.Semaphore(5)}
         self.file_slots = asyncio.Semaphore(2)
         self.stopping = threading.Event()
         self._pool = ThreadPoolExecutor(workers, thread_name_prefix="async-worker")

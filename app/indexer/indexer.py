@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 
 import log
@@ -98,15 +99,19 @@ class Indexer(object):
         :param in_from: 搜索渠道
         :return: 命中的资源媒体信息列表
         """
+        return runtime.submit(lambda resources: self.search_async(
+            resources, key_word, filter_args, match_media)).result()
+
+    def _prepare_search(self, key_word, filter_args):
         if not key_word:
-            return []
+            return None
 
         # 配置重载时，同一轮搜索始终使用发现站点时的客户端。
         client = self._client
         indexers = client.get_indexers() if client else []
         if not indexers:
             log.error(f"【{self._client_type.value}】没有有效的索引器配置！")
-            return []
+            return None
         # 计算耗时
         start_time = datetime.datetime.now()
         if filter_args and filter_args.get("site"):
@@ -124,12 +129,17 @@ class Indexer(object):
         # 每批预留网络与过滤时间；超时或关闭时不重放整轮搜索。
         batches = (len(indexers) + worker_count - 1) // worker_count
         ua = Config().get_ua()
+        return client, indexers, worker_count, ua, batches, start_time
+
+    async def search_async(self, resources, key_word, filter_args, match_media=None):
+        plan = await resources.database(self._prepare_search, key_word, filter_args)
+        if not plan:
+            return []
+        client, indexers, worker_count, ua, batches, start_time = plan
         try:
-            ret_array = runtime.call(
-                lambda resources: search_sites(resources, client, indexers, worker_count, key_word,
-                                               filter_args, match_media, self.progress, ua),
-                timeout=120 * batches,
-            )
+            async with asyncio.timeout(120 * batches):
+                ret_array = await search_sites(resources, client, indexers, worker_count, key_word,
+                                               filter_args, match_media, self.progress, ua)
         except Exception as exc:
             log.error(f"【Indexer】异步搜索未完成：{type(exc).__name__}")
             raise

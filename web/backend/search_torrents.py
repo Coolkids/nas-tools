@@ -18,31 +18,14 @@ SEARCH_MEDIA_CACHE = {}
 SEARCH_MEDIA_TYPE = {}
 
 
-def search_medias_for_web(content, ident_flag=True, filters=None, tmdbid=None, media_type=None,
-                           keyword=None, cancel_event=None):
-    """
-    WEB资源搜索
-    :param content: 关键字文本，可以包括 类型、标题、季、集、年份等信息，使用 空格分隔，也支持种子的命名格式
-    :param ident_flag: 是否进行媒体信息识别
-    :param filters: 其它过滤条件
-    :param tmdbid: TMDBID或DB:豆瓣ID
-    :param media_type: 媒体类型，配合tmdbid传入
-    :param keyword: 任务关键词（用于关联结果和任务）
-    :param cancel_event: 取消事件，设置后任务应中止
-    :return: 错误码，错误原因，成功时直接插入数据库
-    """
-    if cancel_event and cancel_event.is_set():
-        return -1, "任务已取消"
+def _prepare_web_search(content, ident_flag, filters, tmdbid, media_type):
     mtype, key_word, season_num, episode_num, year, content = StringUtils.get_keyword_from_string(content)
     if not key_word:
         log.info("【Web】%s 检索关键字有误！" % content)
-        return -1, "%s 未识别到搜索关键字！" % content
+        raise ValueError("未识别到搜索关键字")
     # 类型
     if media_type:
         mtype = media_type
-    # 开始进度
-    search_process = ProgressHelper()
-    search_process.start('search')
     # 识别媒体
     media_info = None
     if ident_flag:
@@ -51,8 +34,6 @@ def search_medias_for_web(content, ident_flag=True, filters=None, tmdbid=None, m
         if tmdbid:
             media_info = WebUtils.get_mediainfo_from_id(mtype=mtype, mediaid=tmdbid)
         else:
-            if cancel_event and cancel_event.is_set():
-                return -1, "任务已取消"
             # 按输入名称查
             media_info = Media().get_media_info(mtype=media_type or mtype,
                                                 title=content)
@@ -118,31 +99,25 @@ def search_medias_for_web(content, ident_flag=True, filters=None, tmdbid=None, m
     # 整合高级查询条件
     if filters:
         filter_args.update(filters)
-    # 开始检索
-    if cancel_event and cancel_event.is_set():
-        return -1, "任务已取消"
-    log.info("【Web】开始检索 %s ..." % content)
-    media_list = Searcher().search_medias(key_word=first_search_name,
-                                          filter_args=filter_args,
-                                          match_media=media_info,
-                                          in_from=SearchType.WEB)
-    # 使用第二名称重新搜索
-    if ident_flag \
-            and len(media_list) == 0 \
-            and second_search_name \
-            and second_search_name != first_search_name:
-        search_process.start('search')
-        search_process.update(ptype='search',
-                              text="%s 未检索到资源,尝试通过 %s 重新检索 ..." % (first_search_name, second_search_name))
-        log.info("【Searcher】%s 未检索到资源,尝试通过 %s 重新检索 ..." % (first_search_name, second_search_name))
-        media_list = Searcher().search_medias(key_word=second_search_name,
-                                              filter_args=filter_args,
-                                              match_media=media_info,
-                                              in_from=SearchType.WEB)
-    # 结束进度
-    search_process.end('search')
-    if cancel_event and cancel_event.is_set():
-        return -1, "任务已取消"
+    return Indexer(), first_search_name, second_search_name, filter_args, media_info, ident_flag, content
+
+
+async def search_medias_for_web(resources, keyword, ident_flag, filters, tmdbid, media_type):
+    progress = ProgressHelper()
+    progress.start("search")
+    try:
+        indexer, first, second, args, media, identified, content = await resources.database(
+            _prepare_web_search, keyword, ident_flag, filters, tmdbid, media_type)
+        items = await indexer.search_async(resources, first, args, media)
+        if not items and identified and second and second != first:
+            progress.update(ptype="search", text=f"{first} 未检索到资源，尝试通过 {second} 重新检索 ...")
+            items = await indexer.search_async(resources, second, args, media)
+        return items, identified, content
+    finally:
+        progress.end("search")
+
+
+def save_web_results(keyword, media_list, ident_flag, content):
     dbhelper = DbHelper()
     try:
         if len(media_list) == 0:

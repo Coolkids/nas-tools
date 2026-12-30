@@ -1,6 +1,5 @@
+import asyncio
 import json
-from threading import Lock
-from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import log
 from app.db import close_db
@@ -11,20 +10,12 @@ from app.media import Media, DouBan
 from app.media.meta import MetaInfo
 from app.media.recognition.overrides import normalize_numeric_override
 from app.message import Message
+from app.runtime.lifecycle import runtime
 from app.searcher import Searcher
 from app.indexer import Indexer
 from app.utils import Torrent
 from app.utils.types import MediaType, SearchType
 from web.backend.web_utils import WebUtils
-
-lock = Lock()
-
-
-def _run_with_db_cleanup(task, *args):
-    try:
-        return task(*args)
-    finally:
-        close_db()
 
 
 class Subscribe:
@@ -509,267 +500,253 @@ class Subscribe:
         return media_info
 
     def subscribe_search_all(self):
-        """
-        搜索R状态的所有订阅，由定时服务调用
-        """
-        log.info("【Subscribe】订阅任务开始")
-        self.subscribe_search(state="R")
-        log.info("【Subscribe】订阅结束开始")
+        return self.subscribe_search(state="R")
+
     def subscribe_search(self, state="D"):
-        """
-        RSS订阅队列中状态的任务处理，先进行存量资源检索，缺失的才标志为RSS状态，由定时服务调用
-        """
-        try:
-            lock.acquire()
-            # 处理电影
-            self.subscribe_search_movie(state=state)
-            # 处理电视剧
-            self.subscribe_search_tv(state=state)
-        finally:
-            lock.release()
+        self.enqueue_search(state=state).result()
 
-    def subscribe_search_movie(self, rssid=None, state='D'):
-        """
-        检索电影RSS
-        :param rssid: 订阅ID，未输入时检索所有状态为D的，输入时检索该ID任何状态的
-        :param state: 检索的状态，默认为队列中才检索
-        """
-        if rssid:
-            rss_movies = self.get_subscribe_movies(rid=rssid)
-        else:
-            rss_movies = self.get_subscribe_movies(state=state)
-        # 分发子任务前先将订阅记录读取成独立数据。若等待工作线程时继续占用调用方的连接，
-        # 可能耗尽容量有限的 SQLite 连接池，尤其是同时运行其他定时任务时。
+    def enqueue_search(self, state="D", movie=None, rssid=None):
+        # 调用线程不得在等待异步任务时保留旧会话及其 ORM 对象缓存。
         close_db()
-        if rss_movies:
-            log.info("【Subscribe】共有 %s 个电影订阅需要检索" % len(rss_movies))
+        return runtime.submit(lambda resources: self.search_async(resources, state, movie, rssid), write=True)
 
-        def subscribe_search_movie_task(rid, rss_info):
-            # 跳过模糊匹配的
-            if rss_info.get("fuzzy_match"):
-                return
-            # 搜索站点范围
-            rssid = rss_info.get("id")
-            name = rss_info.get("name")
-            year = rss_info.get("year") or ""
-            tmdbid = rss_info.get("tmdbid")
-            over_edition = rss_info.get("over_edition")
-            keyword = rss_info.get("keyword")
+    async def search_async(self, resources, state="D", movie=None, rssid=None):
+        if movie is not None:
+            return await self._search_batch(resources, movie, state, rssid)
+        # 定时任务串行扫描，手动单条搜索与批量任务共用并发名额。
+        async with resources.subscription_lock:
+            await self._search_batch(resources, True, state)
+            await self._search_batch(resources, False, state)
 
-            # 开始搜索
-            self.dbhelper.update_rss_movie_state(rssid=rssid, state='S')
-            # 识别
-            media_info = self.__get_media_info(tmdbid, name, year, MediaType.MOVIE)
-            # 未识别到媒体信息
-            if not media_info or not media_info.tmdb_info:
-                self.dbhelper.update_rss_movie_state(rssid=rssid, state='R')
-                return
-            media_info.set_download_info(download_setting=rss_info.get("download_setting"),
-                                         save_path=rss_info.get("save_path"))
-            # 自定义搜索词
-            media_info.keyword = keyword
-            # 非洗版的情况检查是否存在
-            if not over_edition:
-                # 检查是否存在
-                exist_flag, no_exists, _ = self.downloader.check_exists_medias(meta_info=media_info)
-                # 已经存在
-                if exist_flag:
-                    log.info("【Subscribe】电影 %s 已存在" % media_info.get_title_string())
-                    self.finish_rss_subscribe(rssid=rssid, media=media_info)
+    def _records(self, movie, state, rssid):
+        load = self.get_subscribe_movies if movie else self.get_subscribe_tvs
+        return load(rid=rssid) if rssid else load(state=state)
+
+    def _rollback_search(self, movie, rssid, error):
+        log.error(f"【Subscribe】订阅 {rssid} 检索失败：{type(error).__name__}")
+        try:
+            update = self.dbhelper.update_rss_movie_state if movie else self.dbhelper.update_rss_tv_state
+            update(rssid=rssid, state="R")
+        except Exception as exc:
+            log.error(f"【Subscribe】订阅 {rssid} 状态回退失败：{type(exc).__name__}")
+
+    async def _search_batch(self, resources, movie, state, rssid=None):
+        records = await resources.database(self._records, movie, state, rssid)
+        if not records:
+            return
+        pending = iter(records.values())
+        prepare = self._prepare_movie if movie else self._prepare_tv
+        finish = self._finish_movie if movie else self._finish_tv
+
+        async def worker():
+            for info in pending:
+                if resources.stopping.is_set():
                     return
-            else:
-                # 洗版时按缺失来下载
-                no_exists = {}
-                # 把洗版标志加入检索
-                media_info.over_edition = over_edition
-                # 将当前的优先级传入搜索
-                media_info.res_order = self.dbhelper.get_rss_overedition_order(rtype=media_info.type,
-                                                                               rssid=rssid)
-            # 开始检索
-            filter_dict = {
-                "restype": rss_info.get('filter_restype'),
-                "pix": rss_info.get('filter_pix'),
-                "team": rss_info.get('filter_team'),
-                "rule": rss_info.get('filter_rule'),
-                "site": rss_info.get("search_sites")
-            }
-            search_result, _, _, _ = self.searcher.search_one_media(
-                media_info=media_info,
-                in_from=SearchType.RSS,
-                no_exists=no_exists,
-                sites=rss_info.get("search_sites"),
-                filters=filter_dict)
-            if search_result:
-                # 洗版
-                if over_edition:
-                    self.update_subscribe_over_edition(rtype=search_result.type,
-                                                       rssid=rssid,
-                                                       media=search_result)
-                else:
-                    self.finish_rss_subscribe(rssid=rssid, media=media_info)
-            else:
-                self.dbhelper.update_rss_movie_state(rssid=rssid, state='R')
-
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            tasks = {}
-            for k_rid, v_rss_info in rss_movies.items():
-                task = pool.submit(_run_with_db_cleanup,
-                                   subscribe_search_movie_task, k_rid, v_rss_info)
-                tasks[task] = v_rss_info.get("id")
-
-            for f in as_completed(tasks):
-                try:
-                    f.result()
-                except Exception as e:
+                async with resources.subscription_slots[movie]:
                     try:
-                        self.dbhelper.update_rss_movie_state(rssid=tasks[f], state='R')
-                    except Exception as state_error:
-                        log.error("【Subscribe】电影订阅检索失败且状态回退失败：%s" % state_error)
-                    log.error("【Subscribe】检索电影RSS子任务发生错误：%s" % e)
+                        args = await resources.database(prepare, info)
+                        if args:
+                            result = await self.searcher.search_one_async(resources, **args)
+                            await resources.database(finish, info, args["media_info"], result)
+                    except Exception as error:
+                        await resources.database(self._rollback_search, movie, info.get("id"), error)
 
+        async with asyncio.TaskGroup() as group:
+            for _ in range(min(len(records), 2 if movie else 5)):
+                group.create_task(worker())
+
+    def subscribe_search_movie(self, rssid=None, state="D"):
+        self.enqueue_search(state, True, rssid).result()
 
     def subscribe_search_tv(self, rssid=None, state="D"):
-        """
-        检索电视剧RSS
-        :param rssid: 订阅ID，未输入时检索所有状态为D的，输入时检索该ID任何状态的
-        :param state: 检索的状态，默认为队列中才检索
-        """
-        if rssid:
-            rss_tvs = self.get_subscribe_tvs(rid=rssid)
+        self.enqueue_search(state, False, rssid).result()
+
+    def _prepare_movie(self, rss_info):
+        # 跳过模糊匹配的
+        if rss_info.get("fuzzy_match"):
+            return
+        # 搜索站点范围
+        rssid = rss_info.get("id")
+        name = rss_info.get("name")
+        year = rss_info.get("year") or ""
+        tmdbid = rss_info.get("tmdbid")
+        over_edition = rss_info.get("over_edition")
+        keyword = rss_info.get("keyword")
+
+        # 开始搜索
+        self.dbhelper.update_rss_movie_state(rssid=rssid, state='S')
+        # 识别
+        media_info = self.__get_media_info(tmdbid, name, year, MediaType.MOVIE)
+        # 未识别到媒体信息
+        if not media_info or not media_info.tmdb_info:
+            self.dbhelper.update_rss_movie_state(rssid=rssid, state='R')
+            return
+        media_info.set_download_info(download_setting=rss_info.get("download_setting"),
+                                     save_path=rss_info.get("save_path"))
+        # 自定义搜索词
+        media_info.keyword = keyword
+        # 非洗版的情况检查是否存在
+        if not over_edition:
+            # 检查是否存在
+            exist_flag, no_exists, _ = self.downloader.check_exists_medias(meta_info=media_info)
+            # 已经存在
+            if exist_flag:
+                log.info("【Subscribe】电影 %s 已存在" % media_info.get_title_string())
+                self.finish_rss_subscribe(rssid=rssid, media=media_info)
+                return
         else:
-            rss_tvs = self.get_subscribe_tvs(state=state)
-        # 协调线程等待订阅子任务时不要占用数据库连接，因为子任务也需要数据库连接。
-        close_db()
-        if rss_tvs:
-            log.info("【Subscribe】共有 %s 个电视剧订阅需要检索" % len(rss_tvs))
+            # 洗版时按缺失来下载
+            no_exists = {}
+            # 把洗版标志加入检索
+            media_info.over_edition = over_edition
+            # 将当前的优先级传入搜索
+            media_info.res_order = self.dbhelper.get_rss_overedition_order(rtype=media_info.type,
+                                                                           rssid=rssid)
+        # 开始检索
+        filter_dict = {
+            "restype": rss_info.get('filter_restype'),
+            "pix": rss_info.get('filter_pix'),
+            "team": rss_info.get('filter_team'),
+            "rule": rss_info.get('filter_rule'),
+            "site": rss_info.get("search_sites")
+        }
+        return dict(
+            media_info=media_info,
+            in_from=SearchType.RSS,
+            no_exists=no_exists,
+            sites=rss_info.get("search_sites"),
+            filters=filter_dict)
 
-        def subscribe_search_tv_task(rid, rss_info):
-            rss_no_exists = {}
-            # 跳过模糊匹配的
-            if rss_info.get("fuzzy_match"):
-                return
-            rssid = rss_info.get("id")
-            name = rss_info.get("name")
-            year = rss_info.get("year") or ""
-            tmdbid = rss_info.get("tmdbid")
-            over_edition = rss_info.get("over_edition")
-            keyword = rss_info.get("keyword")
-            # 开始搜索
-            self.dbhelper.update_rss_tv_state(rssid=rssid, state='S')
-            # 识别
-            media_info = self.__get_media_info(tmdbid, name, year, MediaType.TV, cache=False)
-            # 未识别到媒体信息
-            if not media_info or not media_info.tmdb_info:
-                self.dbhelper.update_rss_tv_state(rssid=rssid, state='R')
-                return
-            # 先同步本季总数和缺集，再使用本轮详情检查媒体库。
-            total_ep = self.__refresh_tv_episodes(rss_info, media_info)
-            if not total_ep:
-                log.warn(f"【Subscribe】无法确认 {name} 的订阅集数，本轮跳过检索")
-                self.dbhelper.update_rss_tv_state(rssid=rssid, state='R')
-                return
-            # 取下载设置
-            media_info.set_download_info(download_setting=rss_info.get("download_setting"),
-                                         save_path=rss_info.get("save_path"))
-            # 从登记薄中获取缺失剧集
-            season = 1
-            if rss_info.get("season"):
-                season = int(str(rss_info.get("season")).replace("S", ""))
-            # 订阅季
-            media_info.begin_season = season
-            # 订阅ID
-            media_info.rssid = rssid
-            current_ep = rss_info.get("current_ep")
-            # 自定义搜索词
-            media_info.keyword = keyword
-            # 表中记录的剩余订阅集数
-            episodes = self.get_subscribe_tv_episodes(rss_info.get("id"))
-            # 缺集已转为普通列表，避免跨媒体库和索引器请求保留读事务。
-            close_db()
-            if episodes is None:
-                episodes = list(range(current_ep, total_ep + 1)) if current_ep else []
-            rss_no_exists[media_info.tmdb_id] = [
-                {"season": season, "episodes": episodes, "total_episodes": total_ep}
-            ]
-            # 非洗版时检查本地媒体库情况
-            if not over_edition:
-                exist_flag, library_no_exists, _ = self.downloader.check_exists_medias(
-                    meta_info=media_info,
-                    total_ep={season: total_ep}, tv_info=media_info.tmdb_info)
-                # 当前剧集已存在，跳过
-                if exist_flag:
-                    # 已全部存在
-                    if not library_no_exists \
-                            or not library_no_exists.get(media_info.tmdb_id):
-                        log.info("【Subscribe】电视剧 %s 订阅剧集已全部存在" % (
-                            media_info.get_title_string()))
-                        # 完成订阅
-                        self.finish_rss_subscribe(rssid=rss_info.get("id"),
-                                                  media=media_info)
-                    return
-                # 取交集做为缺失集
-                rss_no_exists = Torrent.get_intersection_episodes(target=rss_no_exists,
-                                                                  source=library_no_exists,
-                                                                  title=media_info.tmdb_id)
-                if rss_no_exists.get(media_info.tmdb_id):
-                    log.info("【Subscribe】%s 订阅缺失季集：%s" % (
-                        media_info.get_title_string(),
-                        rss_no_exists.get(media_info.tmdb_id)
-                    ))
+    def _finish_movie(self, rss_info, media_info, result):
+        rssid = rss_info.get("id")
+        over_edition = rss_info.get("over_edition")
+        search_result, _, _, _ = result
+        if search_result:
+            # 洗版
+            if over_edition:
+                self.update_subscribe_over_edition(rtype=search_result.type,
+                                                   rssid=rssid,
+                                                   media=search_result)
             else:
-                # 把洗版标志加入检索
-                media_info.over_edition = over_edition
-                # 将当前的优先级传入检索
-                media_info.res_order = self.dbhelper.get_rss_overedition_order(rtype=MediaType.TV,
-                                                                               rssid=rssid)
+                self.finish_rss_subscribe(rssid=rssid, media=media_info)
+        else:
+            self.dbhelper.update_rss_movie_state(rssid=rssid, state='R')
 
-            # 开始检索
-            filter_dict = {
-                "restype": rss_info.get('filter_restype'),
-                "pix": rss_info.get('filter_pix'),
-                "team": rss_info.get('filter_team'),
-                "rule": rss_info.get('filter_rule'),
-                "site": rss_info.get("search_sites")
-            }
-            search_result, no_exists, _, _ = self.searcher.search_one_media(
-                media_info=media_info,
-                in_from=SearchType.RSS,
-                no_exists=rss_no_exists,
-                sites=rss_info.get("search_sites"),
-                filters=filter_dict)
-            if search_result \
-                    or not no_exists \
-                    or not no_exists.get(media_info.tmdb_id):
-                # 洗版
-                if over_edition:
-                    self.update_subscribe_over_edition(rtype=media_info.type,
-                                                       rssid=rssid,
-                                                       media=search_result)
-                else:
+    def _prepare_tv(self, rss_info):
+        rss_no_exists = {}
+        # 跳过模糊匹配的
+        if rss_info.get("fuzzy_match"):
+            return
+        rssid = rss_info.get("id")
+        name = rss_info.get("name")
+        year = rss_info.get("year") or ""
+        tmdbid = rss_info.get("tmdbid")
+        over_edition = rss_info.get("over_edition")
+        keyword = rss_info.get("keyword")
+        # 开始搜索
+        self.dbhelper.update_rss_tv_state(rssid=rssid, state='S')
+        # 识别
+        media_info = self.__get_media_info(tmdbid, name, year, MediaType.TV, cache=False)
+        # 未识别到媒体信息
+        if not media_info or not media_info.tmdb_info:
+            self.dbhelper.update_rss_tv_state(rssid=rssid, state='R')
+            return
+        # 先同步本季总数和缺集，再使用本轮详情检查媒体库。
+        total_ep = self.__refresh_tv_episodes(rss_info, media_info)
+        if not total_ep:
+            log.warn(f"【Subscribe】无法确认 {name} 的订阅集数，本轮跳过检索")
+            self.dbhelper.update_rss_tv_state(rssid=rssid, state='R')
+            return
+        # 取下载设置
+        media_info.set_download_info(download_setting=rss_info.get("download_setting"),
+                                     save_path=rss_info.get("save_path"))
+        # 从登记薄中获取缺失剧集
+        season = 1
+        if rss_info.get("season"):
+            season = int(str(rss_info.get("season")).replace("S", ""))
+        # 订阅季
+        media_info.begin_season = season
+        # 订阅ID
+        media_info.rssid = rssid
+        current_ep = rss_info.get("current_ep")
+        # 自定义搜索词
+        media_info.keyword = keyword
+        # 表中记录的剩余订阅集数
+        episodes = self.get_subscribe_tv_episodes(rss_info.get("id"))
+        # 缺集已转为普通列表，避免跨媒体库和索引器请求保留读事务。
+        close_db()
+        if episodes is None:
+            episodes = list(range(current_ep, total_ep + 1)) if current_ep else []
+        rss_no_exists[media_info.tmdb_id] = [
+            {"season": season, "episodes": episodes, "total_episodes": total_ep}
+        ]
+        # 非洗版时检查本地媒体库情况
+        if not over_edition:
+            exist_flag, library_no_exists, _ = self.downloader.check_exists_medias(
+                meta_info=media_info,
+                total_ep={season: total_ep}, tv_info=media_info.tmdb_info)
+            # 当前剧集已存在，跳过
+            if exist_flag:
+                # 已全部存在
+                if not library_no_exists \
+                        or not library_no_exists.get(media_info.tmdb_id):
+                    log.info("【Subscribe】电视剧 %s 订阅剧集已全部存在" % (
+                        media_info.get_title_string()))
                     # 完成订阅
-                    self.finish_rss_subscribe(rssid=rssid, media=media_info)
-            elif no_exists:
-                # 更新状态
-                self.update_subscribe_tv_lack(rssid=rssid,
-                                              media_info=media_info,
-                                              seasoninfo=no_exists.get(media_info.tmdb_id))
+                    self.finish_rss_subscribe(rssid=rss_info.get("id"),
+                                              media=media_info)
+                return
+            # 取交集做为缺失集
+            rss_no_exists = Torrent.get_intersection_episodes(target=rss_no_exists,
+                                                              source=library_no_exists,
+                                                              title=media_info.tmdb_id)
+            if rss_no_exists.get(media_info.tmdb_id):
+                log.info("【Subscribe】%s 订阅缺失季集：%s" % (
+                    media_info.get_title_string(),
+                    rss_no_exists.get(media_info.tmdb_id)
+                ))
+        else:
+            # 把洗版标志加入检索
+            media_info.over_edition = over_edition
+            # 将当前的优先级传入检索
+            media_info.res_order = self.dbhelper.get_rss_overedition_order(rtype=MediaType.TV,
+                                                                           rssid=rssid)
 
-        with ThreadPoolExecutor(max_workers=5) as pool:
-            tasks = {}
-            for k_rid, v_rss_info in rss_tvs.items():
-                task = pool.submit(_run_with_db_cleanup,
-                                   subscribe_search_tv_task, k_rid, v_rss_info)
-                tasks[task] = v_rss_info.get("id")
+        # 开始检索
+        filter_dict = {
+            "restype": rss_info.get('filter_restype'),
+            "pix": rss_info.get('filter_pix'),
+            "team": rss_info.get('filter_team'),
+            "rule": rss_info.get('filter_rule'),
+            "site": rss_info.get("search_sites")
+        }
+        return dict(
+            media_info=media_info,
+            in_from=SearchType.RSS,
+            no_exists=rss_no_exists,
+            sites=rss_info.get("search_sites"),
+            filters=filter_dict)
 
-            for f in as_completed(tasks):
-                try:
-                    f.result()
-                except Exception as e:
-                    try:
-                        self.dbhelper.update_rss_tv_state(rssid=tasks[f], state='R')
-                    except Exception as state_error:
-                        log.error("【Subscribe】电视剧订阅检索失败且状态回退失败：%s" % state_error)
-                    log.error("【Subscribe】检索电视剧RSS子任务发生错误：%s" % e)
+    def _finish_tv(self, rss_info, media_info, result):
+        rssid = rss_info.get("id")
+        over_edition = rss_info.get("over_edition")
+        search_result, no_exists, _, _ = result
+        if search_result \
+                or not no_exists \
+                or not no_exists.get(media_info.tmdb_id):
+            # 洗版
+            if over_edition:
+                self.update_subscribe_over_edition(rtype=media_info.type,
+                                                   rssid=rssid,
+                                                   media=search_result)
+            else:
+                # 完成订阅
+                self.finish_rss_subscribe(rssid=rssid, media=media_info)
+        elif no_exists:
+            # 更新状态
+            self.update_subscribe_tv_lack(rssid=rssid,
+                                          media_info=media_info,
+                                          seasoninfo=no_exists.get(media_info.tmdb_id))
 
     def update_rss_state(self, rtype, rssid, state):
         """

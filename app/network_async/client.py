@@ -54,14 +54,14 @@ class HttpPool:
         result = await self._read(url, site, headers, timeout, max_bytes)
         return result.body.decode(result.encoding, errors="replace")
 
-    async def read_shared(self, url, *, headers, timeout=5, max_bytes=16 << 20):
+    async def read_shared(self, url, *, headers, timeout=5, max_bytes=16 << 20, proxy=None):
         """只合并同一地址、凭据和请求选项的在途读取，完成后不缓存。"""
         target = httpx.URL(url)
         site = (target.scheme, target.host, target.port)
-        key = (url, tuple(sorted(headers.items())), timeout, max_bytes)
+        key = (url, tuple(sorted(headers.items())), timeout, max_bytes, proxy)
         task = self._pending.get(key)
         if task is None:
-            task = asyncio.create_task(self._read(url, site, headers, timeout, max_bytes))
+            task = asyncio.create_task(self._read(url, site, headers, timeout, max_bytes, proxy))
             self._pending[key] = task
 
             def done(future):
@@ -73,12 +73,21 @@ class HttpPool:
             task.add_done_callback(done)
         return await asyncio.shield(task)
 
-    async def _read(self, url, site, headers, timeout, max_bytes):
-        async with asyncio.timeout(timeout), self._slot(site):
+    @asynccontextmanager
+    async def _transport(self, proxy):
+        if not proxy:
+            yield self._client
+            return
+        # 代理配置可热更新，临时会话不在请求结束后保留代理凭据。
+        async with httpx.AsyncClient(proxy=proxy, event_hooks={"request": [_strip_cookies]}) as client:
+            yield client
+
+    async def _read(self, url, site, headers, timeout, max_bytes, proxy=None):
+        async with asyncio.timeout(timeout), self._slot(site), self._transport(proxy) as client:
             # 仅允许同源跳转，避免向其他服务发送索引器密钥。
             target = httpx.URL(url)
             for _ in range(6):
-                async with self._client.stream("GET", target, headers=headers, timeout=timeout) as response:
+                async with client.stream("GET", target, headers=headers, timeout=timeout) as response:
                     if response.has_redirect_location:
                         dest = target.join(response.headers["location"])
                         if (dest.scheme, dest.netloc) != (target.scheme, target.netloc):

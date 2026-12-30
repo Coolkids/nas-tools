@@ -23,7 +23,7 @@ dependencies = [
     "flask_sockets==0.2.1",
     "gevent==26.9.0",
     "gevent_websocket==0.10.1",
-    "httpx==0.28.1",
+    "httpx[socks]==0.28.1",
     "Jinja2==3.1.6",
     "jsonpath==0.82.2",
     "lxml==6.2.1",

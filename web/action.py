@@ -12,7 +12,7 @@ import zipfile
 import xml.etree.ElementTree as ET
 from contextlib import nullcontext
 from copy import deepcopy
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from math import floor, isfinite
 from threading import Lock
 from urllib.parse import unquote
@@ -49,9 +49,10 @@ from app.speedlimiter import SpeedLimiter
 from app.utils import StringUtils, EpisodeFormat, RequestUtils, PathUtils, \
     SystemUtils, ExceptionUtils, Torrent
 from app.utils.types import RmtMode, OsType, SearchType, DownloaderType, SyncType, MediaType, MovieTypes, TvTypes
+from app.services.posters import fill_posters
 from app.transfer_tasks import PathConflict, active_task, occupy
 from config import RMT_MEDIAEXT, TMDB_IMAGE_W500_URL, RMT_SUBEXT, Config
-from web.backend.search_torrents import search_medias_for_web, search_media_by_message
+from web.backend.search_torrents import search_media_by_message
 from web.backend.search_task import SearchTaskPool
 from web.backend.web_utils import WebUtils
 from version import APP_VERSION
@@ -343,7 +344,10 @@ class WebAction:
 
         if command:
             # 启动服务
-            ThreadHelper().start_thread(command.get("func"), ())
+            if msg == "/ssa":
+                Subscribe().enqueue_search(state="R")
+            else:
+                ThreadHelper().start_thread(command.get("func"), ())
             message.send_channel_msg(
                 channel=in_from, title="正在运行 %s ..." % command.get("desp"), user_id=user_id)
         else:
@@ -486,7 +490,9 @@ class WebAction:
             "download_history_cleanup": Scheduler().cleanup_expired_download_history,
         }
         sch_item = data.get("item")
-        if sch_item and commands.get(sch_item):
+        if sch_item == "subscribe_search_all":
+            Subscribe().enqueue_search(state="R")
+        elif sch_item and commands.get(sch_item):
             ThreadHelper().start_thread(commands.get(sch_item), ())
         return {"retmsg": "服务已启动", "item": sch_item}
 
@@ -2233,10 +2239,10 @@ class WebAction:
         mtype = data.get("type")
         rssid = data.get("rssid")
         page = data.get("page")
-        if mtype == "MOV":
-            ThreadHelper().start_thread(Subscribe().subscribe_search_movie, (rssid,))
-        else:
-            ThreadHelper().start_thread(Subscribe().subscribe_search_tv, (rssid,))
+        try:
+            Subscribe().enqueue_search(movie=mtype == "MOV", rssid=rssid)
+        except RuntimeError:
+            return {"code": -1, "page": page, "msg": "订阅搜索队列已满"}
         return {"code": 0, "page": page}
 
     @staticmethod
@@ -4152,7 +4158,7 @@ class WebAction:
                 if cache_info and cache_info.get("poster_path"):
                     image = TMDB_IMAGE_W500_URL % cache_info.get("poster_path")
                 elif not cache_info or not cache_info.get("id"):
-                    tmdb_tasks.append((history, tmdbid, mtype, cache_key))
+                    tmdb_tasks.append((history, tmdbid, mtype == MediaType.MOVIE.value, cache_key))
             history.update({
                 "SYNC_MODE": sync_mode,
                 "RMT_MODE": rmt_mode,
@@ -4160,30 +4166,8 @@ class WebAction:
             })
             historys_list.append(history)
         if tmdb_tasks:
-            def _query_poster(tmdbid, mtype, cache_key):
-                try:
-                    if mtype == MediaType.MOVIE.value:
-                        tmdb_info = Media().get_tmdb_info(mtype=MediaType.MOVIE, tmdbid=tmdbid)
-                    else:
-                        tmdb_info = Media().get_tmdb_info(mtype=MediaType.TV, tmdbid=tmdbid)
-                    if tmdb_info:
-                        poster = tmdb_info.get('poster_path')
-                        MetaHelper().update_meta_data({
-                            cache_key: {
-                                "id": tmdbid,
-                                "poster_path": poster or ""
-                            }
-                        })
-                        if poster:
-                            return TMDB_IMAGE_W500_URL % poster
-                except Exception:
-                    pass
-                return ""
-            with ThreadPoolExecutor(max_workers=5) as executor:
-                future_map = {executor.submit(_query_poster, tmdbid, mtype, cache_key): history
-                              for history, tmdbid, mtype, cache_key in tmdb_tasks}
-                for future in as_completed(future_map):
-                    future_map[future]["image"] = future.result()
+            self.dbhelper.release_session()
+            fill_posters(tmdb_tasks)
         TotalPage = floor(totalCount / PageNum) + 1
 
         return {
@@ -4331,33 +4315,11 @@ class WebAction:
                 if cache_info and cache_info.get("poster_path"):
                     group_dict["image"] = TMDB_IMAGE_W500_URL % cache_info.get("poster_path")
                 elif not cache_info or not cache_info.get("id"):
-                    tmdb_tasks.append((group_dict, group_info.TMDBID, gtype, cache_key))
+                    tmdb_tasks.append((group_dict, group_info.TMDBID, gtype == 1, cache_key))
             group_dicts.append(group_dict)
         if tmdb_tasks:
-            def _query_poster(tmdbid, gtype, cache_key):
-                try:
-                    if gtype == 1:
-                        tmdb_info = Media().get_tmdb_info(mtype=MediaType.MOVIE, tmdbid=tmdbid)
-                    else:
-                        tmdb_info = Media().get_tmdb_info(mtype=MediaType.TV, tmdbid=tmdbid)
-                    if tmdb_info:
-                        poster = tmdb_info.get('poster_path')
-                        MetaHelper().update_meta_data({
-                            cache_key: {
-                                "id": tmdbid,
-                                "poster_path": poster or ""
-                            }
-                        })
-                        if poster:
-                            return TMDB_IMAGE_W500_URL % poster
-                except Exception:
-                    pass
-                return ""
-            with ThreadPoolExecutor(max_workers=5) as executor:
-                future_map = {executor.submit(_query_poster, tmdbid, gtype, cache_key): group_dict
-                              for group_dict, tmdbid, gtype, cache_key in tmdb_tasks}
-                for future in as_completed(future_map):
-                    future_map[future]["image"] = future.result()
+            self.dbhelper.release_session()
+            fill_posters(tmdb_tasks)
         groups.extend(group_dicts)
         return {
             "code": 0,

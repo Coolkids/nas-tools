@@ -74,6 +74,20 @@ class Searcher:
         """
         if not media_info:
             return None, {}, 0, 0
+        from app.runtime.lifecycle import runtime
+        return runtime.submit(lambda resources: self.search_one_async(
+            resources, media_info, in_from, no_exists, sites, filters, user_name), write=True).result()
+
+    async def search_one_async(self, resources, media_info, in_from, no_exists, sites=None,
+                               filters=None, user_name=None):
+        first, second, args = await resources.database(self._prepare, media_info, sites, filters)
+        media_list = await self.indexer.search_async(resources, first, args, media_info)
+        if not media_list and second and second != first:
+            log.info(f"【Searcher】{first} 未检索到资源，尝试通过 {second} 重新检索 ...")
+            media_list = await self.indexer.search_async(resources, second, args, media_info)
+        return await resources.database(self._download, media_info, in_from, no_exists, user_name, media_list)
+
+    def _prepare(self, media_info, sites, filters):
         # 进度计数重置
         self.progress.start('search')
         # 查找的季
@@ -127,24 +141,12 @@ class Searcher:
                 first_search_name = search_cn_name
                 if search_en_name:
                     second_search_name = search_en_name
-        # 开始搜索
-        log.info("【Searcher】开始检索 %s ..." % first_search_name)
-        media_list = self.search_medias(key_word=first_search_name,
-                                        filter_args=filter_args,
-                                        match_media=media_info,
-                                        in_from=in_from)
-        # 使用名称重新搜索
-        if len(media_list) == 0 \
-                and second_search_name \
-                and second_search_name != first_search_name:
-            log.info("【Searcher】%s 未检索到资源,尝试通过 %s 重新检索 ..." % (first_search_name, second_search_name))
-            media_list = self.search_medias(key_word=second_search_name,
-                                            filter_args=filter_args,
-                                            match_media=media_info,
-                                            in_from=in_from)
+        log.info(f"【Searcher】开始检索 {first_search_name} ...")
+        return first_search_name, second_search_name, filter_args
 
+    def _download(self, media_info, in_from, no_exists, user_name, media_list):
         if len(media_list) == 0:
-            log.info("【Searcher】%s 未搜索到任何资源" % second_search_name)
+            log.info("【Searcher】%s 未搜索到任何资源" % media_info.title)
             return None, no_exists, 0, 0
         else:
             if in_from in self.message.get_search_types():

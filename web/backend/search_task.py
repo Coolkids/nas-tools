@@ -1,11 +1,12 @@
+import asyncio
 import datetime
-import json
 import threading
-import traceback
+from concurrent.futures import Future
 
 import log
 from app.helper import DbHelper
-from web.backend.search_torrents import search_medias_for_web
+from app.runtime.lifecycle import runtime
+from web.backend.search_torrents import search_medias_for_web, save_web_results
 
 _MAX_RESULTS = 20
 _MAX_WORKERS = 2
@@ -44,101 +45,103 @@ class SearchTaskPool:
                     db.release_session()
                     return {"code": 0, "status": "queued", "keyword": keyword}
 
-            db.save_search_task(keyword=keyword, status='pending',
+            if len(cls._running) >= _MAX_WORKERS and len(cls._queue) >= _MAX_QUEUE:
+                db.release_session()
+                return {"code": -1, "status": "queue_full", "msg": "队列已满，请稍后再试"}
+            db.save_search_task(keyword=keyword, status="pending",
                                 start_time=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                                message='等待执行')
+                                message="等待执行")
+            db.release_session()
+            item = (keyword, ident_flag, filters, tmdbid, media_type)
+            if len(cls._running) >= _MAX_WORKERS:
+                cls._queue.append(item)
+                return {"code": 0, "status": "queued", "keyword": keyword}
+            cancel = Future()
+            cls._running[keyword] = cancel
+            try:
+                runtime.submit(lambda resources: cls._drain(resources, item, cancel), write=True)
+            except RuntimeError:
+                cls._running.pop(keyword)
+                cls._save_status(keyword, "failed", "搜索服务繁忙")
+                return {"code": -1, "status": "queue_full", "msg": "搜索服务繁忙"}
+            return {"code": 0, "status": "running", "keyword": keyword}
+
+    @staticmethod
+    def _save_status(keyword, status, message):
+        db = DbHelper()
+        try:
+            now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            timing = {"start_time": now} if status == "running" else {"end_time": now}
+            db.save_search_task(keyword=keyword, status=status, message=message, **timing)
+            if status == "success":
+                db.cleanup_search_tasks(_MAX_RESULTS)
+        finally:
             db.release_session()
 
-            if len(cls._running) < _MAX_WORKERS:
-                cls._start_task(keyword, ident_flag, filters, tmdbid, media_type)
-                return {"code": 0, "status": "running", "keyword": keyword}
-            elif len(cls._queue) < _MAX_QUEUE:
-                cls._queue.append((keyword, ident_flag, filters, tmdbid, media_type))
-                return {"code": 0, "status": "queued", "keyword": keyword}
-            else:
-                return {"code": -1, "status": "queue_full", "msg": "队列已满，请稍后再试"}
+    @classmethod
+    def _advance(cls, keyword):
+        # 与提交、取消共用同一把锁，避免空队列和释放执行名额之间丢失任务。
+        with cls._lock:
+            cls._running.pop(keyword, None)
+            if not cls._queue:
+                return None, None
+            item = cls._queue.pop(0)
+            cancel = Future()
+            cls._running[item[0]] = cancel
+            return item, cancel
 
     @classmethod
-    def _start_task(cls, keyword, ident_flag, filters, tmdbid, media_type):
-        cancel_event = threading.Event()
-        cls._running[keyword] = cancel_event
-        thread = threading.Thread(target=cls._run_task,
-                                  args=(keyword, ident_flag, filters, tmdbid, media_type, cancel_event),
-                                  daemon=True)
-        thread.start()
-
-    @classmethod
-    def _run_task(cls, keyword, ident_flag, filters, tmdbid, media_type, cancel_event):
-        db = DbHelper()
-        now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        db.save_search_task(keyword=keyword, status='running', start_time=now_str, message='搜索中...')
-        db.release_session()
-        db = None
-        result = []
+    async def _run_task(cls, resources, item, cancel):
+        keyword = item[0]
+        await resources.database(cls._save_status, keyword, "running", "搜索中...")
+        signal = asyncio.wrap_future(cancel)
+        search = asyncio.create_task(search_medias_for_web(resources, *item))
         try:
-            search_thread = threading.Thread(target=lambda: result.append(
-                search_medias_for_web(content=keyword,
-                                      ident_flag=ident_flag,
-                                      filters=filters,
-                                      tmdbid=tmdbid,
-                                      media_type=media_type,
-                                      keyword=keyword,
-                                      cancel_event=cancel_event)
-            ))
-            search_thread.daemon = True
-            search_thread.start()
-            search_thread.join(timeout=_TASK_TIMEOUT)
-
-            db = DbHelper()
-            if search_thread.is_alive():
-                cancel_event.set()
-                db.save_search_task(keyword=keyword, status='failed',
-                                    end_time=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                                    message='搜索超时')
-            elif not result:
-                db.save_search_task(keyword=keyword, status='failed',
-                                    end_time=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                                    message='搜索异常')
-            else:
-                ret, ret_msg = result[0]
-                if cancel_event.is_set():
-                    db.save_search_task(keyword=keyword, status='failed',
-                                        end_time=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                                        message='搜索超时')
-                elif ret != 0:
-                    db.save_search_task(keyword=keyword, status='failed',
-                                        end_time=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                                        message=ret_msg or '搜索失败')
-                else:
-                    db.save_search_task(keyword=keyword, status='success',
-                                        end_time=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                                        message='搜索完成')
-                    db.cleanup_search_tasks(_MAX_RESULTS)
-        except Exception as e:
-            db = DbHelper()
-            db.save_search_task(keyword=keyword, status='failed',
-                                end_time=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                                message=str(e))
+            done, _ = await asyncio.wait((search, signal), timeout=_TASK_TIMEOUT,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            # 原子结束可取消阶段，写入结果后才释放名额。
+            if not cancel.set_running_or_notify_cancel():
+                return "failed", "任务已取消"
+            if search not in done:
+                return "failed", "搜索超时"
+            code, message = await resources.database(save_web_results, keyword, *search.result())
+            return ("failed", message or "搜索失败") if code else ("success", "搜索完成")
         finally:
-            if db:
-                db.release_session()
-            with cls._lock:
-                cls._running.pop(keyword, None)
-                cls._queue[:] = [q for q in cls._queue if q[0] != keyword]
-                while cls._queue and len(cls._running) < _MAX_WORKERS:
-                    next_kw, n_ident, n_filters, n_tmdbid, n_mtype = cls._queue.pop(0)
-                    cls._start_task(next_kw, n_ident, n_filters, n_tmdbid, n_mtype)
+            search.cancel()
+            await asyncio.gather(search, return_exceptions=True)
+            if cancel.running():
+                cancel.set_result(None)
+
+    @classmethod
+    async def _drain(cls, resources, item, cancel):
+        while item:
+            keyword = item[0]
+            try:
+                if resources.stopping.is_set():
+                    status, message = "failed", "服务停止"
+                else:
+                    status, message = await cls._run_task(resources, item, cancel)
+            except Exception as error:
+                status, message = "failed", f"搜索异常：{type(error).__name__}"
+            try:
+                await resources.database(cls._save_status, keyword, status, message)
+            except Exception as error:
+                log.error(f"【资源搜索】任务状态写入失败：{type(error).__name__}")
+            # 锁也由同步请求持有，不能在应用循环上等待数据库操作。
+            item, cancel = await asyncio.to_thread(cls._advance, keyword)
 
     @classmethod
     def cancel_task(cls, keyword):
         with cls._lock:
             cancel = cls._running.get(keyword)
             if cancel:
-                cancel.set()
-                return True
-            old_len = len(cls._queue)
-            cls._queue[:] = [q for q in cls._queue if q[0] != keyword]
-            return len(cls._queue) < old_len
+                return cancel.cancel()
+            for item in cls._queue:
+                if item[0] == keyword:
+                    cls._save_status(keyword, "failed", "任务已取消")
+                    cls._queue.remove(item)
+                    return True
+            return False
 
     @classmethod
     def get_status(cls, keyword):

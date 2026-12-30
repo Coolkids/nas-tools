@@ -25,7 +25,16 @@ async def _transfer(resources, worker):
     await scheduled_async(resources, lambda: Downloader()._transfer_files())
 
 
+async def _subscriptions(resources, worker, state="D"):
+    from app.subscribe import Subscribe
+
+    service = await worker(Subscribe)
+    await service.search_async(resources, state)
+
+
 _HANDLERS = {
+    "app.subscribe:Subscribe.subscribe_search": _subscriptions,
+    "app.subscribe:Subscribe.subscribe_search_all": partial(_subscriptions, state="R"),
     "app.rsschecker:RssChecker.check_task_rss": _rss,
     "app.downloader:Downloader.transfer": _transfer,
 }
