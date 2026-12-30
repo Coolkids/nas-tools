@@ -1,0 +1,140 @@
+"""主进程持有的应用事件循环。导入模块不启动线程。"""
+
+import asyncio
+import threading
+from contextvars import Context
+from concurrent.futures import Future, ThreadPoolExecutor
+
+from app.network_async.client import HttpPool
+
+
+class Resources:
+    def __init__(self, workers=8):
+        self.http = HttpPool()
+        self._pool = ThreadPoolExecutor(workers, thread_name_prefix="async-worker")
+        self._slots = asyncio.Semaphore(workers)
+
+    async def blocking(self, func, *args):
+        """调用方取消后仍等到工作线程真正结束才归还名额。"""
+        await self._slots.acquire()
+        try:
+            future = asyncio.get_running_loop().run_in_executor(self._pool, func, *args)
+        except BaseException:
+            self._slots.release()
+            raise
+
+        def finished(result):
+            self._slots.release()
+            if not result.cancelled():
+                result.exception()
+
+        future.add_done_callback(finished)
+        return await asyncio.shield(future)
+
+    async def database(self, func, *args):
+        def execute():
+            from app.db import close_db
+            try:
+                return func(*args)
+            finally:
+                close_db()
+
+        return await self.blocking(execute)
+
+    async def close(self):
+        try:
+            await self.http.close()
+        finally:
+            # 此时循环已停止接单，退出阶段不能再创建默认执行器。
+            self._pool.shutdown(cancel_futures=True)
+
+
+class Runtime:
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._capacity = threading.BoundedSemaphore(96)
+        self._thread = None
+        self._loop = None
+        self._stop = None
+
+    @property
+    def running(self):
+        with self._lock:
+            return self._loop is not None
+
+    def start(self):
+        with self._lock:
+            if self._thread and self._thread.is_alive():
+                if self._loop is None:
+                    raise RuntimeError("异步运行时正在关闭")
+                return
+            ready = Future()
+            self._thread = threading.Thread(target=self._run, args=(ready,), name="app-async", daemon=True)
+            self._thread.start()
+            self._loop, self._stop, self._resources = ready.result()
+
+    def _run(self, ready):
+        try:
+            asyncio.run(self._serve(ready))
+        except BaseException as exc:
+            if not ready.done():
+                ready.set_exception(exc)
+            else:
+                raise
+
+    async def _serve(self, ready):
+        stop = asyncio.Event()
+        resources = Resources()
+        ready.set_result((asyncio.get_running_loop(), stop, resources))
+        try:
+            await stop.wait()
+        finally:
+            # 此循环为应用专用，先收回在途请求再关闭连接池。
+            pending = asyncio.all_tasks() - {asyncio.current_task()}
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            await resources.close()
+
+    def submit(self, factory):
+        """接收协程工厂，在确认运行时可用后才创建协程。"""
+        with self._lock:
+            if self._loop is None:
+                raise RuntimeError("异步运行时未启动")
+            if threading.current_thread() is self._thread:
+                raise RuntimeError("应用循环内请直接 await")
+            if not self._capacity.acquire(blocking=False):
+                raise RuntimeError("异步任务队列已满")
+            try:
+                # 不把请求线程的 Flask 上下文带入应用循环。
+                future = Context().run(asyncio.run_coroutine_threadsafe, factory(self._resources), self._loop)
+            except BaseException:
+                self._capacity.release()
+                raise
+            future.add_done_callback(lambda _: self._capacity.release())
+            return future
+
+    def call(self, factory, *, timeout):
+        future = self.submit(factory)
+        try:
+            return future.result(timeout)
+        except TimeoutError:
+            future.cancel()
+            raise
+
+    async def from_other_loop(self, factory):
+        return await asyncio.wrap_future(self.submit(factory))
+
+    def stop(self):
+        with self._lock:
+            thread = self._thread
+            if thread is threading.current_thread():
+                raise RuntimeError("不能在应用循环内等待自身退出")
+            if self._loop is not None:
+                self._loop.call_soon_threadsafe(self._stop.set)
+                self._loop = None
+        if thread:
+            thread.join()
+
+
+runtime = Runtime()

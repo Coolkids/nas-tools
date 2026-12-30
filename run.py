@@ -1,3 +1,4 @@
+import atexit
 import os
 import multiprocessing
 import signal
@@ -31,6 +32,7 @@ if multiprocessing.current_process().name == "MainProcess":
     from app.db import close_db, init_db, update_db, init_data
     from app.helper import DisplayHelper, ChromeHelper
     from app.rsschecker import RssChecker
+    from app.runtime.lifecycle import runtime as async_runtime
     from app.scheduler import run_scheduler, restart_scheduler
     from app.sync import run_monitor, restart_monitor
     from app.torrentremover import TorrentRemover
@@ -49,6 +51,7 @@ def sigal_handler(num, stack):
     from app.media.recognition.runtime import shutdown_runtime
     from app.mcp.server import stop as stop_mcp
     stop_mcp()
+    async_runtime.stop()
     stop_refresh_service()
     shutdown_task_services()
     shutdown_runtime()
@@ -234,6 +237,8 @@ def monitor_config():
 # Spawn 工作进程会导入此入口，但不会启动调度器或服务。
 if multiprocessing.current_process().name == "MainProcess":
     init_system()
+    async_runtime.start()
+    atexit.register(async_runtime.stop)
     start_service()
     from app.mcp.server import start as start_mcp
     start_mcp()
