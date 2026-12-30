@@ -22,12 +22,13 @@ from config import PT_TRANSFER_INTERVAL, METAINFO_SAVE_INTERVAL, \
 
 
 def _filter_hot_refresh_control_log(record):
-    """仅过滤热刷新控制任务每五秒产生的执行开始和成功日志。"""
+    """过滤短间隔时间定时任务的执行开始和成功日志。"""
     return not (
         record.levelno == logging.INFO
         and isinstance(record.args, tuple)
         and record.args
-        and getattr(record.args[0], "id", None) == "recognition_hot_refresh_control"
+        and getattr(record.args[0], "id", None) in ["recognition_hot_refresh_control", "recognition_hot_refresh",
+                                                    "sync_transfer", "pttransfer", "metadata_save", "rss_search"]
         and (record.msg.startswith('Running job "') or record.msg.endswith(" executed successfully"))
     )
 
