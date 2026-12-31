@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - main
+      - v3
     paths:
       - version.py
       - config/config.example.yaml
@@ -37,7 +37,7 @@ jobs:
       - name: Resolve frontend revision
         id: frontend
         run: |
-          revision=$(git ls-remote --exit-code https://github.com/Coolkids/nas-tools-web.git refs/heads/main)
+          revision=$(git ls-remote --exit-code https://github.com/Coolkids/nas-tools-web.git refs/heads/v2)
           echo "sha=${revision%%[[:space:]]*}" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
@@ -66,7 +66,6 @@ jobs:
             linux/arm64
           push: true
           tags: |
-            ${{ secrets.DOCKER_USERNAME }}/nas-tools:latest
             ${{ secrets.DOCKER_USERNAME }}/nas-tools:v3
             ${{ secrets.DOCKER_USERNAME }}/nas-tools:${{ env.app_version }}
 
