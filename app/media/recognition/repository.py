@@ -1,22 +1,13 @@
 """为 V3 历史记录和运维控制提供简短、可移植的事务。"""
 
-from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 import json
 import re
 import time
 
-from sqlalchemy import delete, exists, func, select, update
-from sqlalchemy.orm import Session, aliased, undefer
-
-from app.db.manager import DATABASE
-from app.db.models import (
-    RECOGNITIONTRACE as TraceRow, RECOGNITIONEVENT as EventRow,
-    RECOGNITIONCANDIDATE as CandidateRow, RECOGNITIONTASK as TaskRow,
-    RECOGNITIONRECORDSTATE as StateRow,
-)
-from app.utils.storage_jobs import STORAGE_JOBS
+from app.storage.recognition import TraceRow, EventRow, CandidateRow, TaskRow
+from app.media.recognition.session import recognition_transaction
 
 
 TERMINAL = frozenset({"MATCHED", "PARSED", "FAILED", "TIMEOUT", "REVIEW_REQUIRED", "CANCELLED", "SKIPPED"})
@@ -60,52 +51,24 @@ def restore_trace_scope(request_id, trace_input, events):
             return
 
 
-def live_task_reservation(now=None):
-    """幂等预约有效期间保留目标任务，避免重试失去原有任务标识。"""
-    reservation = aliased(TaskRow)
-    return exists(select(reservation.TASK_ID).where(
-        reservation.KIND == "recognition_idempotency",
-        reservation.REQUEST_ID == TaskRow.TASK_ID,
-        reservation.LEASE_UNTIL > (time.time() if now is None else now)))
+def reserved_tasks(session, now):
+    return session.distinct(TaskRow, "request_id", {"kind": "recognition_idempotency", "lease_until": {"$gt": now}})
+
+
+def active_requests(session, now):
+    return session.distinct(TaskRow, "request_id", {"state": {"$in": list(ACTIVE_TASKS)}, "lease_until": {"$gt": now}})
 
 
 class RecognitionRepository:
-    def __init__(self, manager=None):
-        self.manager = DATABASE if manager is None else manager
-
-    @contextmanager
-    def transaction(self, lock=True, *, write=False):
-        slot = self.manager.write_slot(scope="recognition") if lock or write else nullcontext()
-        with slot, self.manager.shared_maintenance_lock():
-            from app.media.recognition.admission import upgrade_gate
-            if upgrade_gate() and not STORAGE_JOBS.owns_exclusive_lock():
-                raise RuntimeError("recognition schema upgrade in progress")
-            if STORAGE_JOBS.maintenance_gate("database") and not STORAGE_JOBS.owns_exclusive_lock():
-                raise RuntimeError("database maintenance in progress")
-            if not lock and not write and self.manager.backend.name == "sqlite":
-                # 只读路径沿用受管理的会话，阻止误执行更新或自动刷写。
-                with self.manager.read_transaction() as reader:
-                    yield reader, None
-                return
-            with Session(self.manager.engine, expire_on_commit=False) as session, session.begin():
-                state = None
-                if lock:
-                    self.manager.backend.upsert_many(session, StateRow, [{"STATE_ID": "history", "VERSION": 0,
-                        "CLEANUP_UNTIL": 0}], ["STATE_ID"])
-                    state = session.execute(select(StateRow).where(StateRow.STATE_ID == "history").with_for_update()).scalar_one()
-                    # SQLite 不支持 SELECT FOR UPDATE。此锁还会串行处理
-                    # 水位发布、最终写入和导出租约。
-                    session.execute(update(StateRow).where(StateRow.STATE_ID == "history").values(VERSION=StateRow.VERSION))
-                yield session, state
+    transaction = staticmethod(recognition_transaction)
 
     @staticmethod
     def _protected(session, row, now=None):
         now = time.time() if now is None else now
         if row.EXPORT_UNTIL > now:
             return True
-        return session.execute(select(TaskRow.TASK_ID).where(
-            TaskRow.REQUEST_ID == row.REQUEST_ID, TaskRow.STATE.in_(ACTIVE_TASKS),
-            TaskRow.LEASE_UNTIL > now).limit(1)).first() is not None
+        return bool(session.documents(TaskRow, {"request_id": row.REQUEST_ID, "state": {"$in": list(ACTIVE_TASKS)},
+                                                 "lease_until": {"$gt": now}}, limit=1, fields=["task_id"]))
 
     def save(self, trace, events=(), candidates=(), *, task_fence=None):
         status = trace["status"]
@@ -124,13 +87,13 @@ class RecognitionRepository:
                         or control.get("generation") != task_fence["generation"] or control.get("schema_version") != 3):
                     return False
             trace_input = trace.get("input", {})
-            existing = session.get(TraceRow, trace["request_id"], options=[undefer(TraceRow.INPUT)])
+            existing = session.get(TraceRow, trace["request_id"])
             finished = trace.get("finished_at")
             if (finished and state.CLEAR_FINISHED_BEFORE and finished <= state.CLEAR_FINISHED_BEFORE
                     and (existing is None or not self._protected(session, existing))):
                 if existing is not None and existing.STATUS in {"RUNNING", "QUEUED"}:
-                    session.execute(delete(EventRow).where(EventRow.REQUEST_ID == existing.REQUEST_ID))
-                    session.execute(delete(CandidateRow).where(CandidateRow.REQUEST_ID == existing.REQUEST_ID))
+                    session.remove(EventRow, {"request_id": existing.REQUEST_ID})
+                    session.remove(CandidateRow, {"request_id": existing.REQUEST_ID})
                     session.delete(existing)
                 return False
             if existing is None:
@@ -139,7 +102,6 @@ class RecognitionRepository:
                     SOURCE=trace.get("source", "unknown"), VERSION=0, EXPORT_UNTIL=0,
                     INPUT=encode(trace_input))
                 session.add(existing)
-                session.flush()
             elif existing.STARTED_AT != trace["started_at"]:
                 raise ValueError("trace start time is immutable")
             elif existing.STATUS in TERMINAL and existing.STATUS != status:
@@ -152,12 +114,19 @@ class RecognitionRepository:
             existing.STATUS, existing.FINISHED_AT = status, finished
             existing.OUTCOME = encode(trace.get("outcome"))
             existing.VERSION += 1
-            sequence = session.execute(select(func.max(EventRow.SEQ)).where(
-                EventRow.REQUEST_ID == existing.REQUEST_ID)).scalar_one() or 0
+            latest = session.documents(EventRow, {"request_id": existing.REQUEST_ID}, order=[("seq", -1)],
+                                       limit=1, fields=["seq"])
+            sequence = latest[0]["seq"] if latest else 0
+            events = list(events)
+            previous_ids = [event["seq"] for event in events if event["seq"] <= sequence]
+            previous_rows = {}
+            if previous_ids:
+                previous_rows = {row.SEQ: row for row in session.records(
+                    EventRow, {"request_id": existing.REQUEST_ID, "seq": {"$in": previous_ids}})}
             for event in events:
                 seq = event["seq"]
                 if seq <= sequence:
-                    old = session.get(EventRow, (existing.REQUEST_ID, seq))
+                    old = previous_rows.get(seq)
                     previous = json.loads(old.PAYLOAD) if old is not None else {}
                     if {k: v for k, v in previous.items() if k != "durability"} != {k: v for k, v in event.items() if k != "durability"}:
                         raise ValueError("conflicting event sequence")
@@ -166,16 +135,25 @@ class RecognitionRepository:
                     continue
                 if seq != sequence + 1:
                     raise ValueError("event sequence gap")
-                session.add(EventRow(REQUEST_ID=existing.REQUEST_ID, SEQ=seq,
-                    NODE_ID=event["node_id"], STATUS=event["status"], PAYLOAD=encode(event)))
+                row = EventRow(REQUEST_ID=existing.REQUEST_ID, SEQ=seq, NODE_ID=event["node_id"],
+                               STATUS=event["status"], PAYLOAD=encode(event))
+                session.add(row)
+                previous_rows[seq] = row
                 sequence = seq
+            candidates = list(candidates)
+            known = {}
+            if candidates:
+                known = {(row.MEDIA_TYPE, row.TMDB_ID): row for row in session.records(
+                    CandidateRow, {"request_id": existing.REQUEST_ID})}
             for candidate in candidates:
                 if candidate["media_type"] not in {"movie", "tv"} or type(candidate["tmdb_id"]) is not int or candidate["tmdb_id"] <= 0:
                     raise ValueError("invalid candidate identity")
-                row = session.get(CandidateRow, (existing.REQUEST_ID, candidate["media_type"], candidate["tmdb_id"]))
+                key = (candidate["media_type"], candidate["tmdb_id"])
+                row = known.get(key)
                 if row is None:
                     row = CandidateRow(REQUEST_ID=existing.REQUEST_ID, MEDIA_TYPE=candidate["media_type"], TMDB_ID=candidate["tmdb_id"])
                     session.add(row)
+                    known[key] = row
                 row.RANK, row.PAYLOAD = candidate.get("rank"), encode(candidate)
             return True
 
@@ -184,11 +162,11 @@ class RecognitionRepository:
             row = session.get(TraceRow, request_id)
             if row is None:
                 return None
-            events = [json.loads(raw) for raw in session.execute(select(EventRow.PAYLOAD).where(
-                EventRow.REQUEST_ID == request_id).order_by(EventRow.SEQ)).scalars()]
+            events = [json.loads(item.PAYLOAD) for item in session.records(
+                EventRow, {"request_id": request_id}, order=[("seq", 1)])]
             trace_input = json.loads(row.INPUT)
             restore_trace_scope(request_id, trace_input, events)
-            candidates = session.execute(select(CandidateRow).where(CandidateRow.REQUEST_ID == request_id).order_by(CandidateRow.RANK)).scalars()
+            candidates = session.records(CandidateRow, {"request_id": request_id}, order=[("rank", 1)])
             return {"request_id": request_id, "started_at": row.STARTED_AT, "finished_at": row.FINISHED_AT,
                     "started_monotonic_ns": row.STARTED_MONOTONIC_NS, "status": row.STATUS,
                     "mode": row.RECORD_MODE, "source": row.SOURCE, "version": row.VERSION,
@@ -200,8 +178,9 @@ class RecognitionRepository:
         if not 0 < seconds <= 300 or len(request_ids) > 2000:
             raise ValueError("invalid export lease")
         with self.transaction() as (session, _state):
-            return session.execute(update(TraceRow).where(TraceRow.REQUEST_ID.in_(request_ids)).values(
-                EXPORT_UNTIL=time.time() + seconds)).rowcount
+            return session.call(lambda db, tx: db.recognition_trace.update_many(
+                {"request_id": {"$in": list(request_ids)}}, {"$max": {"export_until": time.time() + seconds}},
+                session=tx)).matched_count
 
     def task(self, task_id, *, owner, state="QUEUED", kind="recognition", request_id=None,
              lease_until=0, control=None, retain=True):
@@ -235,7 +214,6 @@ class RecognitionRepository:
             if control is not None:
                 row.CONTROL = encode(control)
             if not retain and state not in ACTIVE_TASKS and lease_until <= time.time():
-                session.flush()
                 session.delete(row)
         return task_id
 
@@ -249,8 +227,8 @@ class RecognitionRepository:
 
     def active_task(self, request_id):
         with self.transaction(lock=False) as (session, _state):
-            return session.execute(select(TaskRow.TASK_ID).where(TaskRow.REQUEST_ID == request_id,
-                TaskRow.STATE.in_(ACTIVE_TASKS), TaskRow.LEASE_UNTIL > time.time()).limit(1)).first() is not None
+            return bool(session.documents(TaskRow, {"request_id": str(request_id), "state": {"$in": list(ACTIVE_TASKS)},
+                                                    "lease_until": {"$gt": time.time()}}, limit=1, fields=["task_id"]))
 
     def prune_tasks(self):
         now = time.time()
@@ -258,14 +236,18 @@ class RecognitionRepository:
         cutoff = (current-timedelta(days=1)).isoformat(timespec="microseconds").replace("+00:00", "Z")
         volatile_cutoff = (current-timedelta(seconds=60)).isoformat(timespec="microseconds").replace("+00:00", "Z")
         with self.transaction() as (session, _state):
-            session.execute(update(TaskRow).where(TaskRow.STATE.in_(ACTIVE_TASKS),
-                TaskRow.LEASE_UNTIL <= now, TaskRow.KIND.not_in({"cleanup", "recognition_async"})).values(STATE="INTERRUPTED"))
-            saved = exists(select(TraceRow.REQUEST_ID).where(TraceRow.REQUEST_ID == TaskRow.REQUEST_ID))
-            rows = session.execute(select(TaskRow).where(TaskRow.STATE.not_in(ACTIVE_TASKS),
-                TaskRow.LEASE_UNTIL <= now, ~live_task_reservation(now),
-                (TaskRow.CREATED_AT < cutoff) | (
-                    TaskRow.KIND.in_({"recognition", "recognition_async"}) & ~saved)
-            ).order_by(TaskRow.CREATED_AT, TaskRow.TASK_ID).limit(2000)).scalars().all()
+            session.call(lambda db, tx: db.recognition_task.update_many(
+                {"state": {"$in": list(ACTIVE_TASKS)}, "lease_until": {"$lte": now},
+                 "kind": {"$nin": ["cleanup", "recognition_async"]}}, {"$set": {"state": "INTERRUPTED"}}, session=tx))
+            docs = session.aggregate(TaskRow, [
+                {"$match": {"state": {"$nin": list(ACTIVE_TASKS)}, "lease_until": {"$lte": now},
+                            "task_id": {"$nin": reserved_tasks(session, now)}}},
+                {"$lookup": {"from": TraceRow.collection, "localField": "request_id", "foreignField": "_id",
+                             "pipeline": [{"$project": {"_id": 1}}], "as": "saved"}},
+                {"$match": {"$or": [{"created_at": {"$lt": cutoff}},
+                                    {"kind": {"$in": ["recognition", "recognition_async"]}, "saved": []}]}},
+                {"$sort": {"created_at": 1, "task_id": 1}}, {"$limit": 2000}, {"$unset": "saved"}])
+            rows = [session.track(TaskRow, doc) for doc in docs]
             ids = []
             for row in rows:
                 # 异步任务结束后留出与临时轨迹相同的轮询窗口；有效幂等预约另行保护。
@@ -281,5 +263,5 @@ class RecognitionRepository:
                         continue
                 ids.append(row.TASK_ID)
             if ids:
-                session.execute(delete(TaskRow).where(TaskRow.TASK_ID.in_(ids)))
+                session.remove(TaskRow, {"task_id": {"$in": ids}})
             return len(ids)

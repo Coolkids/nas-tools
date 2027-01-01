@@ -131,7 +131,7 @@ class CredentialWriteError(RuntimeError):
 
 def _store_openai_key(value, settings_saved=False):
     from app.media.recognition.secrets import SecretManager, SecretUnavailable
-    from sqlalchemy.exc import SQLAlchemyError
+    from pymongo.errors import PyMongoError
     manager = SecretManager()
     # 只返回预定义提示，数据库异常可能包含绑定参数。
     try:
@@ -140,8 +140,8 @@ def _store_openai_key(value, settings_saved=False):
             return
     except SecretUnavailable as error:
         message = error.message
-    except SQLAlchemyError:
-        message = "数据库写入或回读失败，请检查数据库写权限、只读状态和剩余空间。使用 SQLite 时还需检查数据库目录的写权限。"
+    except PyMongoError:
+        message = "数据库写入或回读失败，请检查数据库写权限、只读状态和剩余空间。"
     except RuntimeError:
         message = "凭据存储暂不可用，请检查数据库维护状态后重试。"
     else:
@@ -150,11 +150,11 @@ def _store_openai_key(value, settings_saved=False):
 
 
 def save_openai_secret(value, clear, expected_version, patch=None):
-    from sqlalchemy.exc import SQLAlchemyError
+    from pymongo.errors import PyMongoError
     # 获取配置锁、检查版本和最终回读也可能在密钥写入流程之外失败。
     try:
         return _save_openai_secret(value, clear, expected_version, patch)
-    except SQLAlchemyError as error:
+    except PyMongoError as error:
         raise CredentialWriteError("无法访问凭据数据库，请检查连接和数据库读写权限。") from error
     except OSError as error:
         from app.media.recognition.secrets import file_error

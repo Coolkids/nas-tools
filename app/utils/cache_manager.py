@@ -1,12 +1,11 @@
 # -*- coding: utf-8 -*-
 import time
 
-from app.utils.persistent_cache import CacheStore, PersistentCache
+from app.utils.persistent_cache import PersistentCache
 
-_LOCAL_STORE = CacheStore(settings={"backend": "memory"}, maintenance=False)
-TokenCache = PersistentCache('TokenCache', store=_LOCAL_STORE, ttl=4*3600)
+TokenCache = PersistentCache('TokenCache', ttl=4*3600)
 
-ConfigLoadCache = PersistentCache('ConfigLoadCache', store=_LOCAL_STORE, ttl=10)
+ConfigLoadCache = PersistentCache('ConfigLoadCache', ttl=10)
 
 # T2: Torznab搜索结果缓存 300s
 TorznabCache = PersistentCache('TorznabCache', ttl=300, timer=time.time, default=None)

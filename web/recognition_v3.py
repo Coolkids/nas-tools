@@ -2,12 +2,11 @@
 
 from functools import wraps
 
-from flask import Blueprint, request
-from flask_login import current_user
+from web.http import Router, request, current_user
 
 
 def register_recognition_foundation(app, same_origin):
-    routes = Blueprint("recognition_v3_foundation", __name__)
+    routes = Router()
 
     def administrator(method):
         @wraps(method)
@@ -39,7 +38,7 @@ def register_recognition_foundation(app, same_origin):
             raise ValueError("请求内容必须是 JSON 对象")
         return value
 
-    @routes.route("/recognition-records/cleanup/preview", methods=["POST"])
+    @routes.bind("/recognition-records/cleanup/preview", methods=["POST"])
     @administrator
     def preview():
         from app.media.recognition.cleanup import CleanupService
@@ -49,7 +48,7 @@ def register_recognition_foundation(app, same_origin):
         policy = ((Config().get_config("recognition") or {}).get("records") or {}).get("cleanup") if scope == "expired" else None
         return {"code": 0, **CleanupService().preview(current_user.get_id(), scope, policy)}
 
-    @routes.route("/recognition-records/cleanup", methods=["POST"])
+    @routes.bind("/recognition-records/cleanup", methods=["POST"])
     @administrator
     def submit():
         from app.media.recognition.cleanup import CleanupService
@@ -58,14 +57,14 @@ def register_recognition_foundation(app, same_origin):
             data.get("idempotency_key"), scope=data.get("scope", "expired"))
         return {"code": 0, **result}, 202
 
-    @routes.route("/recognition-records/cleanup/jobs/<job_id>", methods=["GET"])
+    @routes.bind("/recognition-records/cleanup/jobs/{job_id}", methods=["GET"])
     @administrator
     def job(job_id):
         from app.media.recognition.repository import RecognitionRepository
         result = RecognitionRepository().get_task(job_id, current_user.get_id())
         return ({"code": 0, **result}, 200) if result else ({"code": 404, "msg": "清理任务不存在"}, 404)
 
-    @routes.route("/recognition-settings", methods=["GET", "PUT"])
+    @routes.bind("/recognition-settings", methods=["GET", "PUT"])
     @administrator
     def settings():
         from app.media.recognition.settings_service import get_settings, save_settings
@@ -76,13 +75,13 @@ def register_recognition_foundation(app, same_origin):
             result = save_settings(data.get("patch", {}), data.get("expected_version"))
         return {"code": 0, **result}
 
-    @routes.route("/recognition-records/cleanup/jobs/<job_id>/resume", methods=["POST"])
+    @routes.bind("/recognition-records/cleanup/jobs/{job_id}/resume", methods=["POST"])
     @administrator
     def resume(job_id):
         from app.media.recognition.cleanup import CleanupService
         return {"code": 0, **CleanupService().resume(job_id, current_user.get_id())}, 202
 
-    @routes.route("/recognition-settings/openai/credential", methods=["PUT"])
+    @routes.bind("/recognition-settings/openai/credential", methods=["PUT"])
     @administrator
     def credential():
         from app.media.recognition.settings_service import save_openai_secret
@@ -91,10 +90,10 @@ def register_recognition_foundation(app, same_origin):
                                     data.get("expected_version"), data.get("patch"))
         return {"code": 0, **result}
 
-    @routes.route("/recognition-settings/openai/test", methods=["POST"])
+    @routes.bind("/recognition-settings/openai/test", methods=["POST"])
     @administrator
     def test_openai():
         from app.media.recognition.settings_service import test_openai_connection
         return {"code": 0, **test_openai_connection()}
 
-    app.register_blueprint(routes, url_prefix="/api/v1")
+    app.include_router(routes, prefix="/api/v1")

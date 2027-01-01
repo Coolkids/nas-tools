@@ -1,4 +1,4 @@
-"""业务缓存接口适配，数据存储由 CacheLib 后端负责。"""
+"""业务缓存接口适配，数据存储由 Valkey负责。"""
 
 import hashlib
 import pickle
@@ -7,7 +7,7 @@ from collections import OrderedDict, namedtuple
 from functools import wraps
 from threading import RLock
 
-from app.utils.cache_backend import CacheStore, STORE
+from app.utils.cache_backend import STORE
 from app.utils.cache_policy import cache_ttl
 
 CacheInfo = namedtuple("CacheInfo", "hits misses maxsize currsize")

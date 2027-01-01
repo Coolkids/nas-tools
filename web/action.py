@@ -18,7 +18,7 @@ from urllib.parse import unquote
 from xml.sax.saxutils import escape
 
 import cn2an
-from flask_login import logout_user, current_user
+from web.http import logout_user, current_user
 from werkzeug.security import generate_password_hash
 
 import log
@@ -87,14 +87,11 @@ class WebAction:
     dbhelper = None
     _actions = {}
     _cache_admin_actions = frozenset({
-        "get_system_cache_info", "clear_system_cache", "update_system_cache_ttl", "check_cache_storage",
-        "start_cache_migration", "get_cache_job", "cancel_cache_job",
-        "retry_cache_restart", "recover_cache_migration",
+        "get_system_cache_info", "clear_system_cache", "update_system_cache_ttl",
     })
     _database_admin_actions = frozenset({
-        "check_database", "prepare_sqlite_migration_target", "start_database_migration",
         "get_database_job", "cancel_database_job", "retry_database_restart",
-        "get_database_info", "start_database_space_reclaim", "start_database_backup",
+        "get_database_info", "start_database_backup",
         "start_database_statistics_refresh",
         "check_database_backup", "start_database_restore",
         "restory_backup",
@@ -130,7 +127,6 @@ class WebAction:
             "rename_udf": self.__rename_udf,
             "delete_history": self.__delete_history,
             "logging": self.__logging,
-            "reset_db_version": self.__reset_db_version,
             "logout": self.__logout,
             "update_config": self.__update_config,
             "update_directory": self.__update_directory,
@@ -265,21 +261,11 @@ class WebAction:
             "get_system_cache_info": self.__get_system_cache_info,
             "clear_system_cache": self.__clear_system_cache,
             "update_system_cache_ttl": self.__update_system_cache_ttl,
-            "check_cache_storage": self.__check_cache_storage,
-            "start_cache_migration": self.__start_cache_migration,
-            "get_cache_job": self.__get_cache_job,
-            "cancel_cache_job": self.__cancel_cache_job,
-            "retry_cache_restart": self.__retry_cache_restart,
-            "recover_cache_migration": self.__recover_cache_migration,
-            "check_database": self.__check_database,
-            "prepare_sqlite_migration_target": self.__prepare_sqlite_migration_target,
-            "start_database_migration": self.__start_database_migration,
             "get_database_job": self.__get_database_job,
             "cancel_database_job": self.__cancel_database_job,
             "retry_database_restart": self.__retry_database_restart,
             "get_database_info": self.__get_database_info,
             "start_database_statistics_refresh": self.__start_database_statistics_refresh,
-            "start_database_space_reclaim": self.__start_database_space_reclaim,
             "start_database_backup": self.__start_database_backup,
             "check_database_backup": self.__check_database_backup,
             "start_database_restore": self.__start_database_restore,
@@ -1115,17 +1101,6 @@ class WebAction:
                     log_list = []
         return {"loglist": log_list}
 
-    def __reset_db_version(self, data):
-        """
-        重置数据库版本
-        """
-        try:
-            self.dbhelper.drop_table("alembic_version")
-            return {"code": 0}
-        except Exception as e:
-            ExceptionUtils.exception_traceback(e)
-            return {"code": 1, "msg": str(e)}
-
     @staticmethod
     def __logout(data):
         """
@@ -1147,6 +1122,8 @@ class WebAction:
                 FileTransfer.attachment_patterns(data["media.attachment_patterns"])
         except ValueError as error:
             return {"code": 1, "msg": str(error)}
+        if any(str(key).split(".", 1)[0] in {"mongodb", "valkey"} for key in data):
+            return {"code": 1, "msg": "请修改配置文件中的存储连接并重启应用"}
         def has_recognition_secret(value):
             if not isinstance(value, dict):
                 return False
@@ -1173,9 +1150,9 @@ class WebAction:
                         nested_parse.pop(field, None)
                         ignored_cache_limits.add(key)
         if any(key.startswith("cache.") for key in data):
-            return {"code": 1, "msg": "缓存保存方式需通过缓存迁移流程修改"}
+            return {"code": 1, "msg": "缓存仅支持 Valkey，请通过缓存管理调整有效期"}
         if any(key == "database" or key.startswith("database.") for key in data):
-            return {"code": 1, "msg": "数据库连接配置需通过受控数据库迁移流程修改"}
+            return {"code": 1, "msg": "旧数据库配置已停用，请使用离线迁移工具"}
         record_mode_key = "recognition.records.mode"
         if record_mode_key in data and data[record_mode_key] not in ("all", "failed", "none"):
             return {"code": 1, "msg": "媒体识别记录类型无效"}
@@ -1361,20 +1338,8 @@ class WebAction:
             if not common_path or common_path == "/":
                 return {"code": 1, "msg": "硬链接不能跨盘"}
 
-        # 编辑先删再增
-        if sid:
-            self.dbhelper.delete_config_sync_path(sid)
-        # 若启用，则关闭其他相同源目录的同步目录
-        if enabled == 1:
-            self.dbhelper.check_config_sync_paths(source=source,
-                                                  enabled=0)
-        # 插入数据库
-        self.dbhelper.insert_config_sync_path(source=source,
-                                              dest=dest,
-                                              unknown=unknown,
-                                              mode=mode,
-                                              rename=rename,
-                                              enabled=enabled)
+        self.dbhelper.insert_config_sync_path(source=source, dest=dest, unknown=unknown, mode=mode,
+                                              rename=rename, enabled=enabled, sid=sid)
         Sync().init_config()
         return {"code": 0, "msg": ""}
 
@@ -1419,11 +1384,6 @@ class WebAction:
             Sync().init_config()
             return {"code": 0}
         elif flag == "enable":
-            # 若启用，则关闭其他相同源目录的同步目录
-            if checked:
-                sync_item = self.dbhelper.get_config_sync_paths(sid=sid)[0]
-                self.dbhelper.check_config_sync_paths(source=sync_item.SOURCE,
-                                                      enabled=0)
             self.dbhelper.check_config_sync_paths(sid=sid,
                                                   enabled=1 if checked else 0)
             Sync().init_config()
@@ -2606,7 +2566,7 @@ class WebAction:
         """
         恢复初始规则组
         """
-        from app.db.seed_data import builtin_filter_groups
+        from app.storage.templates import builtin_filter_groups
 
         groupids = data.get("groupids") or []
         if not isinstance(groupids, list) or not groupids:
@@ -3003,7 +2963,12 @@ class WebAction:
                     raise ValueError("default-category.yaml 内容必须是对象")
             manager = Config()
             current = deepcopy(manager.get_config() or {})
-            incoming["database"] = deepcopy(current.get("database", {"type": "sqlite"}))
+            incoming.pop("database", None)
+            for section in ("mongodb", "valkey"):
+                if section in current:
+                    incoming[section] = deepcopy(current[section])
+                else:
+                    incoming.pop(section, None)
             incoming["cache"] = deepcopy(current.get("cache", {}))
 
             category_temp = None
@@ -3400,15 +3365,13 @@ class WebAction:
                 except ValueError as err:
                     return {"code": 1, "msg": str(err)}
                 regex = "1"
-            if wid:
-                self.dbhelper.delete_custom_word(wid=wid)
             # 电影
             if group_type == "1":
                 season = -2
             # 屏蔽
             if wtype == "1":
-                if not self.dbhelper.is_custom_words_existed(replaced=replaced):
-                    self.dbhelper.insert_custom_word(replaced=replaced,
+                if not self.dbhelper.is_custom_words_existed(exclude=wid, replaced=replaced):
+                    self.dbhelper.insert_custom_word(wid=wid, replaced=replaced,
                                                      replace="",
                                                      front="",
                                                      back="",
@@ -3425,8 +3388,8 @@ class WebAction:
                     return {"code": 1, "msg": "识别词已存在\n（被替换词：%s）" % replaced}
             # 替换
             elif wtype == "2":
-                if not self.dbhelper.is_custom_words_existed(replaced=replaced):
-                    self.dbhelper.insert_custom_word(replaced=replaced,
+                if not self.dbhelper.is_custom_words_existed(exclude=wid, replaced=replaced):
+                    self.dbhelper.insert_custom_word(wid=wid, replaced=replaced,
                                                      replace=replace,
                                                      front="",
                                                      back="",
@@ -3443,8 +3406,8 @@ class WebAction:
                     return {"code": 1, "msg": "识别词已存在\n（被替换词：%s）" % replaced}
             # 集偏移
             elif wtype == "4":
-                if not self.dbhelper.is_custom_words_existed(front=front, back=back):
-                    self.dbhelper.insert_custom_word(replaced="",
+                if not self.dbhelper.is_custom_words_existed(exclude=wid, front=front, back=back):
+                    self.dbhelper.insert_custom_word(wid=wid, replaced="",
                                                      replace="",
                                                      front=front,
                                                      back=back,
@@ -3461,8 +3424,8 @@ class WebAction:
                     return {"code": 1, "msg": "识别词已存在\n（前后定位词：%s@%s）" % (front, back)}
             # 替换+集偏移
             elif wtype == "3":
-                if not self.dbhelper.is_custom_words_existed(replaced=replaced):
-                    self.dbhelper.insert_custom_word(replaced=replaced,
+                if not self.dbhelper.is_custom_words_existed(exclude=wid, replaced=replaced):
+                    self.dbhelper.insert_custom_word(wid=wid, replaced=replaced,
                                                      replace=replace,
                                                      front=front,
                                                      back=back,
@@ -4196,7 +4159,6 @@ class WebAction:
             })
             historys_list.append(history)
         if tmdb_tasks:
-            self.dbhelper.release_session()
             fill_posters(tmdb_tasks)
         TotalPage = floor(totalCount / PageNum) + 1
 
@@ -4348,7 +4310,6 @@ class WebAction:
                     tmdb_tasks.append((group_dict, group_info.TMDBID, gtype == 1, cache_key))
             group_dicts.append(group_dict)
         if tmdb_tasks:
-            self.dbhelper.release_session()
             fill_posters(tmdb_tasks)
         groups.extend(group_dicts)
         return {
@@ -4412,7 +4373,7 @@ class WebAction:
         查询所有过滤规则
         """
         RuleGroups = Filter().get_rule_infos()
-        from app.db.seed_data import builtin_filter_groups
+        from app.storage.templates import builtin_filter_groups
 
         Init_RuleGroups = builtin_filter_groups()
         return {
@@ -4610,9 +4571,7 @@ class WebAction:
         switchs = data.get("switchs")
         interactive = data.get("interactive")
         enabled = data.get("enabled")
-        if cid:
-            self.dbhelper.delete_message_client(cid=cid)
-        self.dbhelper.insert_message_client(name=name,
+        self.dbhelper.insert_message_client(name=name, cid=cid,
                                             ctype=ctype,
                                             config=config,
                                             switchs=switchs,
@@ -4640,9 +4599,6 @@ class WebAction:
         ctype = data.get("type")
         checked = data.get("checked")
         if flag == "interactive":
-            # TG/WX只能开启一个交互
-            if checked:
-                self.dbhelper.check_message_client(interactive=0, ctype=ctype)
             self.dbhelper.check_message_client(cid=cid,
                                                interactive=1 if checked else 0)
             Message().init_config()
@@ -4824,7 +4780,7 @@ class WebAction:
 
     @staticmethod
     def _recognition_access():
-        from flask import has_request_context
+        from web.http import has_request_context
         if has_request_context() and current_user.is_authenticated:
             return {"actor": str(current_user.get_id())}
         return {}
@@ -4905,72 +4861,8 @@ class WebAction:
             return {"code": 1, "msg": "保存缓存有效期失败"}
 
     @staticmethod
-    def __check_cache_storage(data=None):
-        from app.utils.cache_migration import check_cache_storage
-
-        result = check_cache_storage(data or {})
-        if result.get("code"):
-            return result
-        return {"code": 0, **result}
-
-    @staticmethod
-    def __start_cache_migration(data=None):
-        from app.utils.cache_migration import start_cache_migration
-
-        return start_cache_migration(data or {})
-
-    @staticmethod
-    def __get_cache_job(data=None):
-        from app.utils.cache_migration import get_cache_job
-
-        job = get_cache_job((data or {}).get("job_id"))
-        return {"code": 0, "job": job} if job else {"code": 1, "msg": "缓存任务不存在"}
-
-    @staticmethod
-    def __cancel_cache_job(data=None):
-        from app.utils.cache_migration import cancel_cache_job
-
-        if cancel_cache_job((data or {}).get("job_id")):
-            return {"code": 0}
-        return {"code": 1, "msg": "当前阶段不能取消缓存任务"}
-
-    @staticmethod
-    def __retry_cache_restart(data=None):
-        from app.utils.cache_migration import retry_cache_restart
-
-        if retry_cache_restart((data or {}).get("job_id")):
-            return {"code": 0}
-        return {"code": 1, "msg": "没有可重试的缓存重启任务"}
-
-    @staticmethod
-    def __recover_cache_migration(data=None):
-        from app.utils.cache_migration import recover_cache_migration
-
-        if recover_cache_migration((data or {}).get("job_id")):
-            return {"code": 0}
-        return {"code": 1, "msg": "缓存目标回滚仍未完成，系统继续保持维护状态"}
-
-    @staticmethod
-    def __check_database(data=None):
-        from app.db.migration import check_database
-
-        return check_database(data or {})
-
-    @staticmethod
-    def __prepare_sqlite_migration_target(data=None):
-        from app.db.migration import prepare_sqlite_migration_target
-
-        return prepare_sqlite_migration_target(data or {})
-
-    @staticmethod
-    def __start_database_migration(data=None):
-        from app.db.migration import start_database_migration
-
-        return start_database_migration(data or {})
-
-    @staticmethod
     def __get_database_job(data=None):
-        from app.db.migration import get_database_job
+        from app.db.maintenance import get_database_job
 
         job = get_database_job((data or {}).get("job_id"))
         if not job:
@@ -4979,7 +4871,7 @@ class WebAction:
 
     @staticmethod
     def __cancel_database_job(data=None):
-        from app.db.migration import cancel_database_job
+        from app.db.maintenance import cancel_database_job
 
         if cancel_database_job((data or {}).get("job_id")):
             return {"code": 0}
@@ -4987,7 +4879,7 @@ class WebAction:
 
     @staticmethod
     def __retry_database_restart(data=None):
-        from app.db.migration import retry_database_restart
+        from app.db.maintenance import retry_database_restart
 
         if retry_database_restart((data or {}).get("job_id")):
             return {"code": 0}
@@ -4999,20 +4891,13 @@ class WebAction:
 
         result = get_database_info()
         database = result.get("database") or {}
-        for key in ("active", "configured"):
-            database[key] = _sanitize_database_job(database.get(key))
-        for key in ("current_job", "pending_database_job"):
+        for key in ("active", "current_job"):
             database[key] = _sanitize_database_job(database.get(key))
         database["statistics_job"] = _sanitize_database_job(database.get("statistics_job"))
         database["maintenance_jobs"] = {
             kind: _sanitize_database_job(job)
             for kind, job in (database.get("maintenance_jobs") or {}).items()
         }
-        sqlite_info = database.get("sqlite")
-        if isinstance(sqlite_info, dict):
-            sqlite_info.pop("path", None)
-            sqlite_info["last_reclaim"] = _sanitize_database_job(
-                sqlite_info.get("last_reclaim"))
         return result
 
     @staticmethod
@@ -5020,12 +4905,6 @@ class WebAction:
         from app.db.maintenance import start_database_statistics_refresh
 
         return start_database_statistics_refresh(data or {})
-
-    @staticmethod
-    def __start_database_space_reclaim(data=None):
-        from app.db.maintenance import start_database_space_reclaim
-
-        return start_database_space_reclaim(data or {})
 
     @staticmethod
     def __start_database_backup(data=None):
@@ -5247,14 +5126,14 @@ class WebAction:
         """Stream one stable database snapshot as newline-delimited JSON."""
         from app.media.recognition.compatibility import LegacyHistory
         from app.media.recognition.repository import RecognitionRepository
-        helper = DbHelper()
         if created_from:
             datetime.datetime.strptime(created_from, "%Y-%m-%d")
             created_from += " 00:00:00.000000+08:00"
         if created_to:
             datetime.datetime.strptime(created_to, "%Y-%m-%d")
             created_to += " 23:59:59.999999+08:00"
-        yield from LegacyHistory(RecognitionRepository(helper._db.database_manager)).export(
+        # 在请求上下文释放前绑定导出用户，迭代器只负责后续读取。
+        return LegacyHistory(RecognitionRepository()).export(
             title=(title or "").strip(), source=(source or "").strip(), status=(status or "").strip(),
             provider_id=(provider_id or "").strip(), action_type=(action_type or "").strip(), reason=(reason or "").strip(),
             created_from=created_from, created_to=created_to, page_size=min(max(int(page_size or 100), 1), 100),

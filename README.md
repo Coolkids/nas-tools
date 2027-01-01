@@ -7,6 +7,8 @@
 
 > 前端界面已独立拆分至 [nas-tools-web](https://github.com/Coolkids/nas-tools-web)
 
+> [FastAPI、MongoDB 与 Valkey 改造方案](ARCHITECTURE_MIGRATION.md) · [旧库迁移、备份与回退](docs/database-storage.md)
+
 
 Docker：https://hub.docker.com/r/coolkid903/nas-tools
 
@@ -44,14 +46,20 @@ docker pull coolkid903/nas-tools:latest
 ```
 git clone -b main https://github.com/Coolkids/nas-tools.git --recurse-submodules
 cd nas-tools
-uv sync
+uv sync --locked --no-dev
 export NASTOOL_CONFIG="/xxx/config/config.yaml"
-nohup uv run python run.py &
+mkdir -p "$(dirname "$NASTOOL_CONFIG")"
+cp -n config/config.example.yaml "$NASTOOL_CONFIG"
+# 新安装请先编辑配置，把 mongodb 和 valkey 的 mode 设为 external，填写连接参数。
+# 旧安装需先按迁移说明完成离线切换。
+uv run --locked --no-dev python -m app.storage.ready && uv run --locked --no-dev python run.py
 ```
+
+本地运行需自行提供支持事务的 MongoDB 副本集或分片集群，以及 Valkey 服务。只有 Docker 入口负责启动内置服务。
 
 仓库只提供 [默认配置模板](config/config.example.yaml)。启动时若 `NASTOOL_CONFIG` 指向的文件不存在，程序会复制模板生成配置。已有文件会保留。请将密码和 API 密钥写入本地 `config.yaml`，不要写入模板。
 
-缓存选择“内存 + 本地持久化”时，缓存数据库固定保存在配置目录的 `cache/system.sqlite3`；业务数据库使用配置目录下的 `db/nastools.db`。部署时应将整个配置目录持久挂载，缓存与业务数据库文件不会随应用备份接口打包。更改缓存保存方式请在“设置 → 缓存”执行目标检查和迁移，迁移校验完成后应用会保存配置并重启。数据库检查、迁移、完整备份和恢复流程见[数据库与存储维护说明](docs/database-storage.md)。
+本分支使用 MongoDB 和 Valkey，均可独立选择内置或外部服务。内置 MongoDB 数据保存在配置目录的 `db/mongodb`，需持久挂载整个配置目录。旧版先停写并使用独立导出工具迁移，具体步骤见[数据库与存储维护说明](docs/database-storage.md)。
 
 ## 配置
 ### 1、申请相关API KEY

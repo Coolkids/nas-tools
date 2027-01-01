@@ -1,0 +1,331 @@
+[
+  {
+    "id": 1000,
+    "name": "日常观影",
+    "default": "N",
+    "note": null,
+    "rules": [
+      {
+        "id": 10000,
+        "name": "1080p特效-bluray",
+        "priority": "1",
+        "include": "特效\n1080[pi]\nblu-?ray\n[Hx].?26[45]",
+        "exclude": "Blu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC|\\Wsdr\\W|minibd|[\\W_]diy[\\W_]|[\\W_]3d[\\W_]|REMUX",
+        "size_limit": "1,30",
+        "note": null
+      },
+      {
+        "id": 10001,
+        "name": "1080p中字-bluray",
+        "priority": "2",
+        "include": "[中国國繁简](/|\\s|\\\\|\\|)?[繁简英粤]|[英简繁](/|\\s|\\\\|\\|)?[中繁简]|繁體|简体|[中国國][字配]|国语|國語|中文\n1080[pi]\nblu-?ray\n[Hx].?26[45]",
+        "exclude": "Blu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC|\\Wsdr\\W|minibd|[\\W_]diy[\\W_]|[\\W_]3d[\\W_]|REMUX",
+        "size_limit": "1,30",
+        "note": null
+      },
+      {
+        "id": 10002,
+        "name": "4k特效-bluray",
+        "priority": "3",
+        "include": "特效\n4k|2160p\nblu-?ray\n[Hx].?26[45]",
+        "exclude": "Blu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC|\\Wsdr\\W|minibd|[\\W_]diy[\\W_]|[\\W_]3d[\\W_]|REMUX",
+        "size_limit": "1,30",
+        "note": null
+      },
+      {
+        "id": 10003,
+        "name": "4k中字-bluray",
+        "priority": "4",
+        "include": "[中国國繁简](/|\\s|\\\\|\\|)?[繁简英粤]|[英简繁](/|\\s|\\\\|\\|)?[中繁简]|繁體|简体|[中国國][字配]|国语|國語|中文\n4k|2160p\nblu-?ray\n[Hx].?26[45]",
+        "exclude": "Blu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC|\\Wsdr\\W|minibd|[\\W_]diy[\\W_]|[\\W_]3d[\\W_]|REMUX",
+        "size_limit": "1,30",
+        "note": null
+      },
+      {
+        "id": 10004,
+        "name": "高清特效-bluray",
+        "priority": "5",
+        "include": "特效\n720p\nblu-?ray\n[Hx].?26[45]",
+        "exclude": "Blu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC|\\Wsdr\\W|minibd|[\\W_]diy[\\W_]|[\\W_]3d[\\W_]|REMUX",
+        "size_limit": "30",
+        "note": null
+      },
+      {
+        "id": 10005,
+        "name": "高清中字-bluray",
+        "priority": "6",
+        "include": "[中国國繁简](/|\\s|\\\\|\\|)?[繁简英粤]|[英简繁](/|\\s|\\\\|\\|)?[中繁简]|繁體|简体|[中国國][字配]|国语|國語|中文\n720p\nblu-?ray\n[Hx].?26[45]",
+        "exclude": "Blu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC|\\Wsdr\\W|minibd|[\\W_]diy[\\W_]|[\\W_]3d[\\W_]|REMUX",
+        "size_limit": "30",
+        "note": null
+      },
+      {
+        "id": 10006,
+        "name": "1080p-bluray",
+        "priority": "7",
+        "include": "1080[pi]\nblu-?ray\n[Hx].?26[45]",
+        "exclude": "Blu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC|\\Wsdr\\W|minibd|[\\W_]diy[\\W_]|[\\W_]3d[\\W_]|REMUX",
+        "size_limit": "30",
+        "note": null
+      },
+      {
+        "id": 10007,
+        "name": "4k-bluray",
+        "priority": "8",
+        "include": "4k|2160p\nblu-?ray\n[Hx].?26[45]",
+        "exclude": "Blu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC|\\Wsdr\\W|minibd|[\\W_]diy[\\W_]|[\\W_]3d[\\W_]|REMUX",
+        "size_limit": "30",
+        "note": null
+      },
+      {
+        "id": 10008,
+        "name": "高清-bluray",
+        "priority": "9",
+        "include": "720p\nblu-?ray\n[Hx].?26[45]",
+        "exclude": "Blu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC|\\Wsdr\\W|minibd|[\\W_]diy[\\W_]|[\\W_]3d[\\W_]|REMUX",
+        "size_limit": "30",
+        "note": null
+      },
+      {
+        "id": 10025,
+        "name": "1080p特效-其他来源",
+        "priority": "1",
+        "include": "特效\n1080[pi]",
+        "exclude": "Blu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC|\\Wsdr\\W|minibd|[\\W_]diy[\\W_]|[\\W_]3d[\\W_]|REMUX",
+        "size_limit": "1,30",
+        "note": null
+      },
+      {
+        "id": 10026,
+        "name": "1080p中字-其他来源",
+        "priority": "2",
+        "include": "[中国國繁简](/|\\s|\\\\|\\|)?[繁简英粤]|[英简繁](/|\\s|\\\\|\\|)?[中繁简]|繁體|简体|[中国國][字配]|国语|國語|中文\n1080[pi]",
+        "exclude": "Blu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC|\\Wsdr\\W|minibd|[\\W_]diy[\\W_]|[\\W_]3d[\\W_]|REMUX",
+        "size_limit": "1,30",
+        "note": null
+      },
+      {
+        "id": 10027,
+        "name": "4k特效-其他来源",
+        "priority": "3",
+        "include": "特效\n4k|2160p",
+        "exclude": "Blu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC|\\Wsdr\\W|minibd|[\\W_]diy[\\W_]|[\\W_]3d[\\W_]|REMUX",
+        "size_limit": "1,30",
+        "note": null
+      },
+      {
+        "id": 10028,
+        "name": "4k中字-其他来源",
+        "priority": "4",
+        "include": "[中国國繁简](/|\\s|\\\\|\\|)?[繁简英粤]|[英简繁](/|\\s|\\\\|\\|)?[中繁简]|繁體|简体|[中国國][字配]|国语|國語|中文\n4k|2160p",
+        "exclude": "Blu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC|\\Wsdr\\W|minibd|[\\W_]diy[\\W_]|[\\W_]3d[\\W_]|REMUX",
+        "size_limit": "1,30",
+        "note": null
+      },
+      {
+        "id": 10029,
+        "name": "高清特效-其他来源",
+        "priority": "5",
+        "include": "特效\n720p",
+        "exclude": "Blu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC|\\Wsdr\\W|minibd|[\\W_]diy[\\W_]|[\\W_]3d[\\W_]|REMUX",
+        "size_limit": "30",
+        "note": null
+      },
+      {
+        "id": 10030,
+        "name": "高清中字-其他来源",
+        "priority": "6",
+        "include": "[中国國繁简](/|\\s|\\\\|\\|)?[繁简英粤]|[英简繁](/|\\s|\\\\|\\|)?[中繁简]|繁體|简体|[中国國][字配]|国语|國語|中文\n720p",
+        "exclude": "Blu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC|\\Wsdr\\W|minibd|[\\W_]diy[\\W_]|[\\W_]3d[\\W_]|REMUX",
+        "size_limit": "30",
+        "note": null
+      },
+      {
+        "id": 10031,
+        "name": "1080p-其他来源",
+        "priority": "7",
+        "include": "1080[pi]",
+        "exclude": "Blu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC|\\Wsdr\\W|minibd|[\\W_]diy[\\W_]|[\\W_]3d[\\W_]|REMUX",
+        "size_limit": "30",
+        "note": null
+      },
+      {
+        "id": 10032,
+        "name": "4k-其他来源",
+        "priority": "8",
+        "include": "4k|2160p",
+        "exclude": "Blu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC|\\Wsdr\\W|minibd|[\\W_]diy[\\W_]|[\\W_]3d[\\W_]|REMUX",
+        "size_limit": "30",
+        "note": null
+      },
+      {
+        "id": 10033,
+        "name": "高清-其他来源",
+        "priority": "9",
+        "include": "720p",
+        "exclude": "Blu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC|\\Wsdr\\W|minibd|[\\W_]diy[\\W_]|[\\W_]3d[\\W_]|REMUX",
+        "size_limit": "30",
+        "note": null
+      }
+    ]
+  },
+  {
+    "id": 1001,
+    "name": "洗版收藏",
+    "default": "N",
+    "note": null,
+    "rules": [
+      {
+        "id": 10009,
+        "name": "DIY典藏-4K-原盘",
+        "priority": "1",
+        "include": "Mbps@Audies|Oldboys\n4k|2160p\nBlu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC",
+        "exclude": "[Hx].?26[45]",
+        "size_limit": "20,99",
+        "note": null
+      },
+      {
+        "id": 10010,
+        "name": "DIY典藏-1080p-原盘",
+        "priority": "2",
+        "include": "Mbps@Audies|Oldboys\n1080[pi]\nBlu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC",
+        "exclude": "[Hx].?26[45]",
+        "size_limit": "20,99",
+        "note": null
+      },
+      {
+        "id": 10011,
+        "name": "特效典藏-4K-原盘",
+        "priority": "3",
+        "include": "特效\n4k|2160p\nBlu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC",
+        "exclude": "[Hx].?26[45]",
+        "size_limit": "20,99",
+        "note": null
+      },
+      {
+        "id": 10012,
+        "name": "特效典藏-1080p-原盘",
+        "priority": "4",
+        "include": "特效\n1080[pi]\nBlu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC",
+        "exclude": "[Hx].?26[45]",
+        "size_limit": "20,99",
+        "note": null
+      },
+      {
+        "id": 10013,
+        "name": "中字典藏-4K-原盘",
+        "priority": "5",
+        "include": "[中国國繁简](/|\\s|\\\\|\\|)?[繁简英粤]|[英简繁](/|\\s|\\\\|\\|)?[中繁简]|繁體|简体|[中国國][字配]|国语|國語|中文\n4k|2160p\nBlu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC",
+        "exclude": "[Hx].?26[45]",
+        "size_limit": "20,99",
+        "note": null
+      },
+      {
+        "id": 10014,
+        "name": "中字典藏-1080p-原盘",
+        "priority": "6",
+        "include": "[中国國繁简](/|\\s|\\\\|\\|)?[繁简英粤]|[英简繁](/|\\s|\\\\|\\|)?[中繁简]|繁體|简体|[中国國][字配]|国语|國語|中文\n1080[pi]\nBlu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC",
+        "exclude": "[Hx].?26[45]",
+        "size_limit": "20,99",
+        "note": null
+      },
+      {
+        "id": 10015,
+        "name": "典藏-4K-原盘",
+        "priority": "7",
+        "include": "4k|2160p\nBlu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC",
+        "exclude": "[Hx].?26[45]",
+        "size_limit": "20,99",
+        "note": null
+      },
+      {
+        "id": 10016,
+        "name": "典藏-1080p-原盘",
+        "priority": "8",
+        "include": "1080[pi]\nBlu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC",
+        "exclude": "[Hx].?26[45]",
+        "size_limit": "20,99",
+        "note": null
+      },
+      {
+        "id": 10017,
+        "name": "DIY典藏-4K-REMUX",
+        "priority": "1",
+        "include": "Mbps@Audies|Oldboys\n4k|2160p\nremux",
+        "exclude": "[Hx].?26[45]",
+        "size_limit": "20,99",
+        "note": null
+      },
+      {
+        "id": 10018,
+        "name": "DIY典藏-1080p-REMUX",
+        "priority": "2",
+        "include": "Mbps@Audies|Oldboys\n1080[pi]\nremux",
+        "exclude": "[Hx].?26[45]",
+        "size_limit": "20,99",
+        "note": null
+      },
+      {
+        "id": 10019,
+        "name": "特效典藏-4K-REMUX",
+        "priority": "3",
+        "include": "特效\n4k|2160p\nremux",
+        "exclude": "[Hx].?26[45]",
+        "size_limit": "20,99",
+        "note": null
+      },
+      {
+        "id": 10020,
+        "name": "特效典藏-1080p-REMUX",
+        "priority": "4",
+        "include": "特效\n1080[pi]\nremux",
+        "exclude": "[Hx].?26[45]",
+        "size_limit": "20,99",
+        "note": null
+      },
+      {
+        "id": 10021,
+        "name": "中字典藏-4K-REMUX",
+        "priority": "5",
+        "include": "[中国國繁简](/|\\s|\\\\|\\|)?[繁简英粤]|[英简繁](/|\\s|\\\\|\\|)?[中繁简]|繁體|简体|[中国國][字配]|国语|國語|中文\n4k|2160p\nremux",
+        "exclude": "[Hx].?26[45]",
+        "size_limit": "20,99",
+        "note": null
+      },
+      {
+        "id": 10022,
+        "name": "中字典藏-1080p-REMUX",
+        "priority": "6",
+        "include": "[中国國繁简](/|\\s|\\\\|\\|)?[繁简英粤]|[英简繁](/|\\s|\\\\|\\|)?[中繁简]|繁體|简体|[中国國][字配]|国语|國語|中文\n1080[pi]\nremux",
+        "exclude": "[Hx].?26[45]",
+        "size_limit": "20,99",
+        "note": null
+      },
+      {
+        "id": 10023,
+        "name": "典藏-4K-REMUX",
+        "priority": "7",
+        "include": "4k|2160p\nremux",
+        "exclude": "[Hx].?26[45]",
+        "size_limit": "20,99",
+        "note": null
+      },
+      {
+        "id": 10024,
+        "name": "典藏-1080p-REMUX",
+        "priority": "8",
+        "include": "1080[pi]\nremux",
+        "exclude": "[Hx].?26[45]",
+        "size_limit": "20,99",
+        "note": null
+      }
+    ]
+  },
+  {
+    "id": 9999,
+    "name": "不过滤",
+    "default": "Y",
+    "note": null,
+    "rules": []
+  }
+]

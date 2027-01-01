@@ -1,4 +1,4 @@
-"""由所有者驱动的有界任务。SQL 保存控制信息；所有者保留请求正文。"""
+"""所有者保留请求正文，MongoDB 只保存任务控制信息。"""
 
 import atexit
 import asyncio
@@ -14,10 +14,9 @@ import time
 import uuid
 import weakref
 
-from sqlalchemy import select, delete
 
-from app.runtime.lifecycle import Runtime, runtime
-from app.db.models import RECOGNITIONTASK as TaskRow
+from app.runtime.lifecycle import runtime
+from app.storage.recognition import TaskRow
 from app.media.recognition import admission
 from app.media.recognition.budget import RecognitionBudget, RecognitionCancelled, BudgetExceeded, CancellationReason
 from app.media.recognition.contracts import RecognitionOutcome, RecognitionStatus
@@ -132,8 +131,7 @@ class TaskControls:
         """每个所有者执行一次有界控制查询，而不是每个任务都查询一次。"""
         result = {}
         with self.repository.transaction(lock=renew) as (session, _state):
-            rows = session.execute(select(TaskRow).where(TaskRow.KIND == KIND, TaskRow.OWNER_ID == owner,
-                TaskRow.LEASE_UNTIL > 0)).scalars()
+            rows = session.records(TaskRow, {"kind": KIND, "owner_id": owner, "lease_until": {"$gt": 0}})
             for row in rows:
                 control = json.loads(row.CONTROL or "{}")
                 owned = self.owned(row, owner, generation) and not control.get("resource_released_at")
@@ -208,8 +206,8 @@ class TaskControls:
     def recover(self, generation, limit=500):
         count = 0
         with self.repository.transaction() as (session, _state):
-            rows = session.execute(select(TaskRow).where(TaskRow.KIND == KIND,
-                TaskRow.LEASE_UNTIL > 0).order_by(TaskRow.LEASE_UNTIL, TaskRow.TASK_ID).limit(limit)).scalars()
+            rows = session.records(TaskRow, {"kind": KIND, "lease_until": {"$gt": 0}},
+                                   order=[("lease_until", 1), ("task_id", 1)], limit=limit)
             for row in rows:
                 control = json.loads(row.CONTROL or "{}")
                 if (control.get("schema_version") != 3 or control.get("generation") != generation
@@ -224,8 +222,8 @@ class TaskControls:
 
     def inflight(self):
         with self.repository.transaction(lock=False) as (session, _state):
-            return session.execute(select(TaskRow.TASK_ID).where(TaskRow.KIND == KIND,
-                TaskRow.LEASE_UNTIL > time.time()).limit(1)).first() is not None
+            return bool(session.documents(TaskRow, {"kind": KIND, "lease_until": {"$gt": time.time()}},
+                                          fields=["task_id"], limit=1))
 
 
 _services, _services_lock = weakref.WeakSet(), RLock()
@@ -253,12 +251,8 @@ class TaskService:
         self._lock, self._tasks = RLock(), {}
         self._closing, self._paused = False, False
         self.hub = TraceHub(self.root, control=self._command, max_traces=self.running_limit+self.queue_limit+128)
-        # 独立脚本也使用同一套协程队列，退出时只关闭自己创建的循环。
-        self._runtime = runtime if runtime.running else Runtime()
-        if self._runtime is not runtime:
-            self._runtime.start()
         self._ready = Future()
-        self._service = self._runtime.service(self._serve)
+        self._service = runtime.service(self._serve)
         self._loop = self._ready.result(timeout=5)
         with _services_lock:
             _services.add(self)
@@ -573,8 +567,6 @@ class TaskService:
                 for _ in range(self.running_limit):
                     self._loop.call_soon_threadsafe(self._push, None)
         self._service.result(timeout)
-        if self._runtime is not runtime:
-            self._runtime.stop()
         self.hub.close()
 
 

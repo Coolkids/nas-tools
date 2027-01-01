@@ -162,18 +162,20 @@ class Config(object):
     def get_config_for_api(self):
         """返回前端配置快照；缓存口令只报告是否已设置。"""
         config = deepcopy(self._config)
+        # 连接串中可能误填凭据，通用配置接口只公开非敏感状态。
+        for key in ("mongodb", "valkey"):
+            section = config.get(key)
+            if isinstance(section, dict):
+                config[key] = {k: section[k] for k in ("mode", "database", "port", "db", "tls",
+                                                        "connect_timeout_seconds") if k in section}
+                config[key]["password_set"] = bool(section.get("password") or section.get("password_file"))
         cache = config.get("cache")
         if isinstance(cache, dict):
             cache["password_set"] = bool(cache.get("password"))
             cache["username_set"] = bool(cache.get("username"))
             cache["password"] = ""
             cache["username"] = ""
-        database = config.get("database")
-        if isinstance(database, dict):
-            database["password_set"] = bool(database.get("password"))
-            database["username_set"] = bool(database.get("username"))
-            database["password"] = ""
-            database["username"] = ""
+        config.pop("database", None)
         providers = (config.get("recognition") or {}).get("providers") or {}
         if isinstance(providers, dict):
             from app.media.recognition.trace import redact

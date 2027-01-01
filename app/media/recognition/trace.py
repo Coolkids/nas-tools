@@ -395,9 +395,9 @@ def recover_spool(repository=None, root=None, limit=500):
             if trace["status"] in {"RUNNING", "QUEUED"}:
                 finished_at = bundle["updated_at"]
                 if bundle.get("managed_task") and task["control"].get("clear_protected_at"):
-                    from app.db.models import RECOGNITIONRECORDSTATE
+                    from app.storage.recognition import StateRow
                     with repository.transaction(lock=False) as (session, _state):
-                        state = session.get(RECOGNITIONRECORDSTATE, "history")
+                        state = session.get(StateRow, "history")
                         if state is not None and state.CLEAR_FINISHED_BEFORE == task["control"]["clear_protected_at"]:
                             finished_at = utc_now()
                 outcome = trace.get("outcome") or {}

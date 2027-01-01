@@ -117,25 +117,21 @@ async def search_medias_for_web(resources, keyword, ident_flag, filters, tmdbid,
         progress.end("search")
 
 
-def save_web_results(keyword, media_list, ident_flag, content):
-    dbhelper = DbHelper()
-    try:
-        if len(media_list) == 0:
-            log.info("【Web】%s 未检索到任何资源" % content)
-            return 1, "%s 未检索到任何资源" % content
-        else:
-            log.info("【Web】共检索到 %s 个有效资源" % len(media_list))
-            # 插入数据库
-            media_list = sorted(media_list, key=lambda x: "%s%s%s" % (str(x.res_order).rjust(3, '0'),
-                                                                        str(x.site_order).rjust(3, '0'),
-                                                                        str(x.seeders).rjust(10, '0')), reverse=True)
-            dbhelper.insert_search_results(media_items=media_list,
-                                           ident_flag=ident_flag,
-                                           title=content,
-                                           keyword=keyword)
-            return 0, ""
-    finally:
-        dbhelper.release_session()
+def _build_results(keyword, media_list, ident_flag, content):
+    ordered = sorted(media_list, key=lambda item: (str(item.res_order).rjust(3, "0"),
+                                                   str(item.site_order).rjust(3, "0"),
+                                                   str(item.seeders).rjust(10, "0")), reverse=True)
+    return DbHelper.search_documents(ordered, title=content, ident_flag=ident_flag, keyword=keyword)
+
+
+async def save_web_results(resources, keyword, media_list, ident_flag, content):
+    if not media_list:
+        log.info("【Web】%s 未检索到任何资源" % content)
+        return 1, "%s 未检索到任何资源" % content
+    rows = await resources.blocking(_build_results, keyword, media_list, ident_flag, content)
+    await resources.storage.search.replace_results(keyword, rows)
+    log.info("【Web】共保存 %s 个有效资源" % len(rows))
+    return 0, ""
 
 
 def search_media_by_message(input_str, in_from: SearchType, user_id, user_name=None):

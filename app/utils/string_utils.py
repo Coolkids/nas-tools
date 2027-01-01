@@ -179,7 +179,7 @@ class StringUtils:
         """
         if not size:
             return size
-        size = re.sub(r"\s|B|iB", "", str(size), re.I)
+        size = re.sub(r"\s|B|iB", "", str(size), flags=re.I)
         if size.replace(".", "").isdigit():
             try:
                 size = float(size)

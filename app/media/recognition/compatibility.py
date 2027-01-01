@@ -7,12 +7,9 @@ import tempfile
 from types import SimpleNamespace
 from enum import Enum
 
-from sqlalchemy import select, func, or_, and_
-from sqlalchemy.orm import Session
-
-from app.db.models import RECOGNITIONTRACE as TraceRow, RECOGNITIONEVENT as EventRow, RECOGNITIONCANDIDATE as CandidateRow
+from app.storage.recognition import TraceRow, EventRow, CandidateRow
 from app.media.recognition.repository import RecognitionRepository, TERMINAL, utc_now, encode
-from app.media.recognition.query_service import JSONField, HistoryQuery
+from app.media.recognition.query_service import HistoryQuery, trace_page, trace_pipeline, ORDER
 from app.media.recognition.trace import redact
 
 
@@ -183,64 +180,43 @@ class LegacyHistory:
         return payload["request_id"] if self.repository.save(value["trace"], value["events"], value["candidates"]) else False
 
     def conditions(self, actor="0", **filters):
-        conditions = HistoryQuery.permission(actor)
-        # 原生界面和旧版导出对这些新筛选条件使用相同判断，
-        # 因此导出筛选列表时不会悄悄扩大范围。
-        extra = {key: filters[key] for key in ("type", "cache_hit", "duration_min_ms", "duration_max_ms") if key in filters}
-        if extra:
-            conditions += HistoryQuery(self.repository).conditions(actor, extra)
-        def field(*path):
-            return JSONField(TraceRow.OUTCOME, "compatibility", *path)
-        if filters.get("title"):
-            conditions.append(func.lower(JSONField(TraceRow.INPUT, "title")).contains(filters["title"].lower(), autoescape=True))
-        if filters.get("source"):
-            conditions.append(TraceRow.SOURCE == filters["source"])
+        query = HistoryQuery(self.repository).conditions(actor, {k: v for k, v in filters.items() if k != "status"})
+        conditions = [query]
         if filters.get("status"):
             status = filters["status"].lower()
             native = {"success": ["MATCHED", "PARSED"], "failed": ["FAILED", "TIMEOUT", "REVIEW_REQUIRED"],
-                "skipped": ["SKIPPED"], "cancelled": ["CANCELLED"], "running": ["RUNNING", "QUEUED"]}.get(status, [status.upper()])
-            conditions.append(or_(TraceRow.STATUS.in_(native), func.lower(field("overall_result", "status")) == status,
-                func.lower(field("overall_result", "business_result", "status")) == status))
-        if filters.get("reason"):
-            reason = filters["reason"]
-            conditions.append(or_(JSONField(TraceRow.OUTCOME, "failure_code") == reason,
-                field("overall_result", "reason") == reason, field("overall_result", "business_result", "reason") == reason))
-        for key, column, operator in (("created_from", TraceRow.STARTED_AT, "ge"), ("created_to", TraceRow.STARTED_AT, "le"), ("snapshot_at", TraceRow.STARTED_AT, "le")):
+                      "skipped": ["SKIPPED"], "cancelled": ["CANCELLED"], "running": ["RUNNING", "QUEUED"]}.get(
+                          status, [status.upper()])
+            conditions.append({"$or": [{"status": {"$in": native}}, {"view.statuses": status}]})
+        for key, op in (("created_from", "$gte"), ("created_to", "$lte"), ("snapshot_at", "$lte")):
             if filters.get(key):
-                value = timestamp(filters[key])
-                conditions.append(column >= value if operator == "ge" else column <= value)
+                conditions.append({"started_at": {op: timestamp(filters[key])}})
         if filters.get("before_cursor"):
             created, identity = filters["before_cursor"]
-            created = timestamp(created)
-            conditions.append(or_(TraceRow.STARTED_AT < created, and_(TraceRow.STARTED_AT == created, TraceRow.REQUEST_ID < identity)))
-        for key in ("provider_id", "action_type"):
-            if filters.get(key):
-                column = JSONField(EventRow.PAYLOAD, "payload", "provider_id") if key == "provider_id" else func.lower(EventRow.NODE_ID)
-                value = str(filters[key]) if key == "provider_id" else "legacy/"+str(filters[key]).lower()
-                native = EventRow.NODE_ID == value.removeprefix("legacy/") if key == "action_type" else column == value
-                conditions.append(select(EventRow.SEQ).where(EventRow.REQUEST_ID == TraceRow.REQUEST_ID, or_(column == value, native)).exists())
-        return conditions
+            conditions.append(self.before(timestamp(created), str(identity)))
+        return trace_pipeline({"$and": conditions}, filters)
+
+    @staticmethod
+    def before(created, identity):
+        return {"$or": [{"started_at": {"$lt": created}}, {"started_at": created, "request_id": {"$lt": identity}}]}
 
     def listing(self, *, actor="0", page=1, page_size=20, include_total=True, **filters):
-        conditions = self.conditions(actor, **filters)
+        stages = self.conditions(actor, **filters)
         with self.repository.transaction(lock=False) as (session, _):
-            total = session.execute(select(func.count()).select_from(TraceRow).where(*conditions)).scalar_one() if include_total else None
-            rows = session.execute(select(TraceRow.REQUEST_ID, TraceRow.STARTED_AT, TraceRow.SOURCE, TraceRow.STATUS,
-                JSONField(TraceRow.INPUT, "title"), JSONField(TraceRow.INPUT, "stage"),
-                JSONField(TraceRow.OUTCOME, "compatibility", "summary"), JSONField(TraceRow.OUTCOME, "failure_code"),
-                JSONField(TraceRow.OUTCOME, "result", "media_type"), JSONField(TraceRow.OUTCOME, "result", "tmdb_id"),
-                JSONField(TraceRow.OUTCOME, "result", "title"), JSONField(TraceRow.OUTCOME, "duration_ms"))
-                .where(*conditions).order_by(TraceRow.STARTED_AT.desc(), TraceRow.REQUEST_ID.desc())
-                .offset((max(1,int(page))-1)*min(100,int(page_size))).limit(min(100,int(page_size)))).all()
+            total, rows = trace_page(session, stages, max(1, int(page)), min(100, int(page_size)), include_total)
         items = []
         for row in rows:
-            value = json.loads(row[6]) if isinstance(row[6], str) else row[6]
+            view = row["view"]
+            value = view["summary"]
             if not value:
-                payload = legacy_payload({"request_id": row[0], "started_at": row[1], "source": row[2], "status": row[3],
-                    "input": {"title": row[4], "stage": row[5]}, "outcome": {"failure_code": row[7],
-                    "result": {"media_type": row[8], "tmdb_id": row[9], "title": row[10]}, "duration_ms": row[11]}})
+                payload = legacy_payload(dict(row, input={"title": view["title"], "stage": view["stage"]},
+                    outcome={"failure_code": view["failure_code"], "duration_ms": view["duration_ms"],
+                             "result": {"media_type": view["media_type"], "tmdb_id": view["tmdb_id"],
+                                        "title": view["result_title"]}}))
                 value = summary(payload)
-            items.append(SimpleNamespace(REQUEST_ID=row[0], CREATED_AT=row[1], SOURCE=row[2], ORIGINAL_NAME=row[4], STAGE=row[5] or "resolve", SUMMARY=encode(value)))
+            items.append(SimpleNamespace(REQUEST_ID=row["request_id"], CREATED_AT=row["started_at"],
+                                         SOURCE=row["source"], ORIGINAL_NAME=view["title"],
+                                         STAGE=view["stage"] or "resolve", SUMMARY=encode(value)))
         return total, items
 
     def detail(self, request_id, actor="0"):
@@ -278,8 +254,9 @@ class LegacyHistory:
                     if str(attempt.get("error") or "").startswith("ai_deferred"):
                         attempt["error"] = reason
                     break
-            seq = (session.execute(select(func.max(EventRow.SEQ)).where(EventRow.REQUEST_ID == row.REQUEST_ID)).scalar_one() or 0)+1
-            previous_event = session.execute(select(EventRow.PAYLOAD).where(EventRow.REQUEST_ID == row.REQUEST_ID, EventRow.SEQ == seq-1)).scalar_one_or_none()
+            latest = session.documents(EventRow, {"request_id": row.REQUEST_ID}, order=[("seq", -1)], limit=1)
+            seq = latest[0]["seq"] + 1 if latest else 1
+            previous_event = latest[0]["payload"] if latest else None
             offset = json.loads(previous_event).get("offset_ns", 0) if previous_event else 0
             action = {"action_id": f"{request_id}:{seq}", "sequence": seq, "action_type": action_type,
                 "provider_id": "anitopy_ml", "attempt_id": attempt_id, "status": business_status, "input": {}, "output": redact(details or {}), "reason": reason, "time": utc_now()}
@@ -297,44 +274,30 @@ class LegacyHistory:
 
     def export(self, *, actor="0", page_size=100, **filters):
         """开始 HTTP 流式传输前先生成一致的读取快照。"""
-        from app.utils.storage_jobs import STORAGE_JOBS
         with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as output:
-            with self.repository.manager.shared_maintenance_lock():
-                if STORAGE_JOBS.maintenance_gate("database"):
-                    raise RuntimeError("database maintenance in progress")
-                engine = self.repository.manager.engine
-                with engine.connect() as connection:
-                    if engine.dialect.name in {"postgresql", "mysql", "mariadb"}:
-                        connection = connection.execution_options(isolation_level="REPEATABLE READ")
-                    with connection.begin(), Session(bind=connection) as session:
-                        driver = getattr(connection.connection, "driver_connection", None)
-                        if engine.dialect.name == "sqlite" and driver is not None and not driver.in_transaction:
-                            connection.exec_driver_sql("BEGIN")
-                        conditions = self.conditions(actor, **filters)
-                        cursor = None
-                        while True:
-                            query = select(TraceRow).where(*conditions)
-                            if cursor:
-                                query = query.where(or_(TraceRow.STARTED_AT < cursor[0], and_(TraceRow.STARTED_AT == cursor[0], TraceRow.REQUEST_ID < cursor[1])))
-                            rows = session.execute(query.order_by(TraceRow.STARTED_AT.desc(), TraceRow.REQUEST_ID.desc()).limit(min(100,page_size))).scalars().all()
-                            if not rows:
-                                break
-                            identities = [row.REQUEST_ID for row in rows]
-                            events, candidates = {}, {}
-                            for identity, value in session.execute(select(EventRow.REQUEST_ID, EventRow.PAYLOAD).where(
-                                    EventRow.REQUEST_ID.in_(identities)).order_by(EventRow.REQUEST_ID, EventRow.SEQ)):
-                                events.setdefault(identity, []).append(json.loads(value))
-                            for identity, value in session.execute(select(CandidateRow.REQUEST_ID, CandidateRow.PAYLOAD).where(
-                                    CandidateRow.REQUEST_ID.in_(identities)).order_by(CandidateRow.REQUEST_ID, CandidateRow.RANK, CandidateRow.TMDB_ID)):
-                                candidates.setdefault(identity, []).append(json.loads(value))
-                            for row in rows:
-                                trace = {"request_id": row.REQUEST_ID, "started_at": row.STARTED_AT, "finished_at": row.FINISHED_AT,
-                                    "status": row.STATUS, "mode": row.RECORD_MODE, "source": row.SOURCE, "version": row.VERSION,
-                                    "input": json.loads(row.INPUT), "outcome": json.loads(row.OUTCOME),
-                                    "events": events.get(row.REQUEST_ID, []), "candidates": candidates.get(row.REQUEST_ID, [])}
-                                output.write(json.dumps(legacy_payload(trace), ensure_ascii=False, separators=(",", ":"))+"\n")
-                            cursor = rows[-1].STARTED_AT, rows[-1].REQUEST_ID
-                            session.expunge_all()
+            with self.repository.transaction(lock=False) as (session, _):
+                stages = self.conditions(actor, **filters)
+                cursor = None
+                while True:
+                    query = list(stages)
+                    if cursor:
+                        query.append({"$match": self.before(*cursor)})
+                    rows = session.aggregate(TraceRow, [*query, {"$sort": ORDER}, {"$limit": min(100, page_size)}])
+                    if not rows:
+                        break
+                    match = {"request_id": {"$in": [row["request_id"] for row in rows]}}
+                    events, candidates = {}, {}
+                    for model, target, order in ((EventRow, events, [("request_id", 1), ("seq", 1)]),
+                                                 (CandidateRow, candidates, [("request_id", 1), ("rank", 1), ("tmdb_id", 1)])):
+                        for item in session.documents(model, match, order=order, fields=["request_id", "payload"]):
+                            target.setdefault(item["request_id"], []).append(json.loads(item["payload"]))
+                    for row in rows:
+                        identity = row["request_id"]
+                        trace = {k: row[k] for k in ("request_id", "started_at", "finished_at", "status", "source", "version")}
+                        trace.update(mode=row["record_mode"], input=json.loads(row["input"]), outcome=json.loads(row["outcome"]),
+                                     events=events.get(identity, []), candidates=candidates.get(identity, []))
+                        output.write(json.dumps(legacy_payload(trace), ensure_ascii=False, separators=(",", ":"))+"\n")
+                    cursor = rows[-1]["started_at"], rows[-1]["request_id"]
             output.seek(0)
             yield from output
 

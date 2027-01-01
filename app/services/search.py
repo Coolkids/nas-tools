@@ -28,7 +28,7 @@ async def _search_one(resources, client, indexer, keyword, filters, media, ua, m
     if not url:
         return []
     cache_key = f"torznab:metadata:v1:{url}"
-    results = await resources.database(TorznabCache.get, cache_key)
+    results = await resources.storage.read_cache(TorznabCache, cache_key)
     if results is None:
         try:
             xml = await resources.http.get_text(
@@ -42,7 +42,10 @@ async def _search_one(resources, client, indexer, keyword, filters, media, ua, m
             ) from None
         if not xml:
             return []
-        results = await resources.database(client.parse_and_cache, cache_key, xml, stopped)
+        results = await resources.blocking(client.parse_results, xml, stopped)
+        if stopped.is_set():
+            return []
+        await resources.storage.write_cache(TorznabCache, cache_key, results)
     return await resources.database(client.finish_search, results, 100 - int(indexer.pri),
                                     indexer, filters, media, started, stopped)
 

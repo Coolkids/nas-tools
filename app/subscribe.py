@@ -2,7 +2,6 @@ import asyncio
 import json
 
 import log
-from app.db import close_db
 from app.downloader import Downloader
 from app.filter import Filter
 from app.helper import DbHelper, MetaHelper
@@ -490,8 +489,6 @@ class Subscribe:
         self.enqueue_search(state=state).result()
 
     def enqueue_search(self, state="D", movie=None, rssid=None):
-        # 调用线程不得在等待异步任务时保留旧会话及其 ORM 对象缓存。
-        close_db()
         return runtime.submit(lambda resources: self.search_async(resources, state, movie, rssid), write=True)
 
     async def search_async(self, resources, state="D", movie=None, rssid=None):
@@ -657,8 +654,6 @@ class Subscribe:
         media_info.keyword = keyword
         # 表中记录的剩余订阅集数
         episodes = self.get_subscribe_tv_episodes(rss_info.get("id"))
-        # 缺集已转为普通列表，避免跨媒体库和索引器请求保留读事务。
-        close_db()
         if episodes is None:
             episodes = list(range(current_ep, total_ep + 1)) if current_ep else []
         rss_no_exists[media_info.tmdb_id] = [

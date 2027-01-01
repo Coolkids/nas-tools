@@ -1,4 +1,5 @@
-import atexit
+import asyncio
+from contextlib import asynccontextmanager
 import os
 import multiprocessing
 import signal
@@ -27,10 +28,9 @@ if is_windows_exe:
 if multiprocessing.current_process().name == "MainProcess":
     from config import Config
     import log
-    from web.main import App
     from app.utils import SystemUtils, ConfigLoadCache, Torrent
     from app.utils.commons import INSTANCES
-    from app.db import close_db, init_db, update_db, init_data
+    from app.db import init_db
     from app.helper import DisplayHelper, ChromeHelper
     from app.rsschecker import RssChecker
     from app.runtime.lifecycle import runtime as async_runtime
@@ -42,29 +42,23 @@ if multiprocessing.current_process().name == "MainProcess":
     from version import APP_VERSION
 
 
-_asgi_stop = None
+_asgi_stop = threading.Event()
+_restart_requested = threading.Event()
 _auxiliary_schedulers = []
 
 
-def sigal_handler(num, stack):
+def signal_handler(num, stack):
     """
     信号处理
     """
     log.warn('捕捉到退出信号：%s，开始退出...' % num)
-    if _asgi_stop is not None:
-        _asgi_stop.set()
-        return
-    shutdown_services()
-    sys.exit(0)
+    _asgi_stop.set()
 
 
 def shutdown_services():
     from app.scheduler import stop_scheduler
     from app.media.recognition.refresh_worker import stop_refresh_service
     from app.media.recognition.tasks import shutdown_task_services
-    from app.media.recognition.runtime import shutdown_runtime
-    from app.mcp.server import stop as stop_mcp
-    stop_mcp()
     if async_runtime.running:
         stop_monitor()
         stop_scheduler()
@@ -73,8 +67,6 @@ def shutdown_services():
             _auxiliary_schedulers.pop().stop_scheduler()
     stop_refresh_service()
     shutdown_task_services()
-    async_runtime.stop()
-    shutdown_runtime()
     if SystemUtils.is_docker():
         # 停止虚拟显示
         DisplayHelper().quit()
@@ -107,37 +99,16 @@ def get_run_config():
 
 # 退出事件
 if multiprocessing.current_process().name == "MainProcess":
-    signal.signal(signal.SIGINT, sigal_handler)
-    signal.signal(signal.SIGTERM, sigal_handler)
+    signal.signal(signal.SIGINT, signal_handler)
+    signal.signal(signal.SIGTERM, signal_handler)
 
 
 def init_system():
     # 配置
     log.console('NAStool 当前版本号：%s' % APP_VERSION)
-    # 旧双库合并必须早于 ORM 建表，避免在旧数据旁误建空单库。
-    try:
-        from app.utils.storage_jobs import STORAGE_JOBS
-        from app.db.sqlite_files import prepare_sqlite_database
-        # 启动结构升级使用跨进程独占锁，避免两个新版本进程同时迁移同一目录。
-        with STORAGE_JOBS.maintenance_lock(exclusive=True):
-            from app.db.migration import verify_database_startup
-            verify_database_startup()
-            prepare_sqlite_database()
-            update_db()
-            init_db()
-            init_data()
-            # 配置升级会读取数据库，也保持在启动结构锁内，避免并发初始化竞争。
-            update_config()
-            check_config()
-    except Exception as e:
-        log.error(f"数据库布局检查或合库失败：{e}")
-        raise
-    try:
-        from app.db.sqlite_files import finalize_sqlite_migration
-        finalize_sqlite_migration()
-    except Exception as e:
-        # 新单库已通过结构检查；归档失败留待下次启动重试。
-        log.error(f"旧数据库归档待重试：{e}")
+    init_db()
+    update_config()
+    check_config()
     # 清理上次运行遗留在配置 temp 目录中的种子文件
     Torrent().clean_temp_torrent_files()
     # 数据库结构就绪后回放未完成的全量识别记录暂存。
@@ -150,25 +121,14 @@ def init_system():
         recover_tasks()
     except Exception as e:
         log.error(f"恢复识别记录暂存失败：{e}")
-    # 本地缓存布局升级与旧数据导入必须在定时任务和后台服务启动前完成。
-    try:
-        # 初始化缓存格式需要独占维护权；申请前先释放仅用于启动阶段的 ORM 读事务。
-        close_db()
-        from app.utils.cache_backend import STORE
-        STORE.initialize()
-        from app.utils.cache_migration import verify_cache_startup
-        verify_cache_startup()
-    except Exception as e:
-        log.error(f"本地缓存存储初始化失败：{e}")
-        raise
+    from app.utils.cache_backend import STORE
+    STORE.initialize()
     # 恢复异常中断的搜索任务
     try:
         from web.backend.search_task import SearchTaskPool
         SearchTaskPool.recover_crashed_tasks()
     except Exception as e:
         log.error(f"恢复搜索任务失败：{e}")
-    # 启动流程运行在长期存活的主线程中。初始化结束后，不要将读事务带入调度器或 Web 服务。
-    close_db()
     from app.media.recognition.runtime import get_runtime
     runtime = get_runtime()
     for name in ("parser", "tmdb"):
@@ -194,8 +154,6 @@ def start_service():
     # 初始化浏览器
     if not is_windows_exe:
         ChromeHelper().init_driver()
-    # 服务初始化器会在当前线程读取数据库中的配置。
-    close_db()
 
 
 def monitor_config():
@@ -211,25 +169,17 @@ def monitor_config():
         def _reload_config(path):
             if os.path.basename(path) != "config.yaml":
                 return
-            from app.utils.storage_jobs import STORAGE_JOBS
-            if STORAGE_JOBS.maintenance_gates():
-                log.console("存储切换任务尚未完成，暂不热加载配置文件")
-                return
             # 10秒内只能加载一次；原子替换会产生 moved/created 等不同事件。
             if ConfigLoadCache.get(path):
                 return
             ConfigLoadCache.set(path, True)
-            try:
-                log.console("进程 %s 检测到配置文件已修改，正在重新加载..." % os.getpid())
-                time.sleep(1)
-                Config().init_config()
-                for instance in INSTANCES.values():
-                    if hasattr(instance, "init_config"):
-                        instance.init_config()
-                restart_scheduler()
-            finally:
-                # 看门狗线程也会长期运行；处理下一个事件前，释放配置重载钩子打开的会话。
-                close_db()
+            log.console("进程 %s 检测到配置文件已修改，正在重新加载..." % os.getpid())
+            time.sleep(1)
+            Config().init_config()
+            for instance in INSTANCES.values():
+                if hasattr(instance, "init_config"):
+                    instance.init_config()
+            restart_scheduler()
 
         def on_modified(self, event):
             if not event.is_directory:
@@ -248,28 +198,57 @@ def monitor_config():
     _observer.schedule(_ConfigHandler(), path=Config().get_config_path(), recursive=False)
     _observer.daemon = True
     _observer.start()
+    return _observer
 
 
-# Spawn 工作进程会导入此入口，但不会启动调度器或服务。
-if multiprocessing.current_process().name == "MainProcess":
-    init_system()
+def initialize_services():
     from app.transfer_tasks import recover_startup
+    init_system()
     recover_startup()
-    async_runtime.start()
-    atexit.register(async_runtime.stop)
     start_service()
-    from app.mcp.server import start as start_mcp
-    start_mcp()
-    monitor_config()
+    return monitor_config()
 
-# 本地运行
+
+@asynccontextmanager
+async def lifespan(app):
+    import hmac
+    from app.mcp.server import lifespan as mcp_lifespan
+    async with async_runtime.lifespan() as resources:
+        app.state.resources = resources
+        app.state.streams = set()
+        # 恢复或更换业务库后，旧登录会话不能继续使用。
+        app.state.secret_key = hmac.digest(app.state.signing_key.encode(), resources.storage.instance.encode(),
+                                           "sha256").hex()
+        observer = None
+        try:
+            observer = await asyncio.to_thread(initialize_services)
+            async with mcp_lifespan():
+                yield
+        finally:
+            if observer:
+                observer.stop()
+                await asyncio.to_thread(observer.join)
+            await asyncio.to_thread(shutdown_services)
+
+
 if __name__ == '__main__':
-    options = get_run_config()
-    App.debug = options.pop("debug")
+    from web.main import create_app
     from web.asgi import serve
-    _asgi_stop = threading.Event()
+    from app.db.maintenance import set_restart_callback
+
+    options = get_run_config()
+    app = create_app(lifespan, debug=options.pop("debug"))
+
+    def request_restart():
+        _restart_requested.set()
+        _asgi_stop.set()
+
+    set_restart_callback(request_restart)
     try:
-        # 与后台协程共用应用循环，主线程保留原有信号处理。
-        async_runtime.submit(lambda resources: serve(resources, App, options, _asgi_stop)).result()
+        asyncio.run(serve(app, options, _asgi_stop))
     finally:
-        shutdown_services()
+        from app.media.recognition.runtime import shutdown_runtime
+        shutdown_runtime()
+    if _restart_requested.is_set():
+        args = sys.argv[1:] if getattr(sys, "frozen", False) else sys.argv
+        os.execv(sys.executable, [sys.executable, *args])

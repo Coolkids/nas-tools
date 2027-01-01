@@ -92,7 +92,7 @@ def record_usage(usage, actor_id="0", call_id=None, *, attempts=(), prices=None,
     if not usage or usage.get("api_calls") == 0:
         return
     try:
-        from app.db.models import RECOGNITIONUSAGE
+        from app.storage.recognition import UsageRow
         from app.media.recognition.repository import RecognitionRepository, encode, utc_now
         call_id = call_id or uuid.uuid4().hex
         rows = []
@@ -108,7 +108,7 @@ def record_usage(usage, actor_id="0", call_id=None, *, attempts=(), prices=None,
             usage.update(totals([part for _, part in rows]))
         with RecognitionRepository().transaction(lock=False, write=True) as (session, _):
             for index, (timestamp, part) in enumerate(rows or [(utc_now(), usage)]):
-                session.add(RECOGNITIONUSAGE(CALL_ID=f"{call_id}:{index}" if index else call_id,
+                session.add(UsageRow(CALL_ID=f"{call_id}:{index}" if index else call_id,
                     ACTOR_ID=str(actor_id), RECORDED_AT=timestamp, USAGE_DATA=encode({**part, "source": source})))
     except Exception as error:
         import log

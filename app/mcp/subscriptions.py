@@ -12,11 +12,8 @@ from typing import Literal
 
 from mcp_types import ToolAnnotations
 from pydantic import StrictInt
-from sqlalchemy import or_, and_
 
-from app.db import close_db
 from config import Config
-from app.db.models import DOWNLOADSETTING, RSSMOVIES, RSSTVS, McpSubscriptionReceipt
 from app.mcp.access import authorize_in_session, transaction
 from app.mcp.keywords import Spec, Review, default_word, make_word, sample_info, text
 from app.indexer import Indexer
@@ -100,34 +97,33 @@ def _detail(item):
 
 
 def _existing(session, item, season):
-    model = RSSMOVIES if season is None else RSSTVS
-    query = session.query(model).filter(or_(model.TMDBID == str(item["tmdb_id"]),
-        and_(model.NAME == item["title"], model.YEAR == item["year"])))
+    name = "rss_movies" if season is None else "rss_tvs"
+    query = {"$or": [{"tmdbid": str(item["tmdb_id"])}, {"name": item["title"], "year": item["year"]}]}
     if season is not None:
-        query = query.filter(model.SEASON.in_({f"S{season:02d}", f"S{season}", str(season)}))
-    matches = query.limit(2).all()
+        query["season"] = {"$in": [f"S{season:02d}", f"S{season}", str(season)]}
+    matches = session.rows(name, query, limit=2)
     if not matches:
         return None
     row = matches[0]
-    if len(matches) > 1 or str(row.TMDBID) != str(item["tmdb_id"]) or row.FUZZY_MATCH:
+    if len(matches) > 1 or str(row.tmdbid) != str(item["tmdb_id"]) or row.fuzzy_match:
         return dict(status="conflict", reason="同名同年记录身份不同或无法唯一核实")
-    return dict(status="exists", rssid=row.ID, existing_keyword=row.KEYWORD,
-                existing_search_sites=json.loads(row.SEARCH_SITES or "[]"))
+    return dict(status="exists", rssid=row.id, existing_keyword=row.keyword,
+                existing_search_sites=json.loads(row.search_sites or "[]"))
 
 
 def _settings(session, profile_id):
     # 仅接受本机已有的下载设置编号，不向客户端开放站点凭据或任意保存路径。
     profile = None
     if profile_id is not None:
-        profile = session.get(DOWNLOADSETTING, profile_id)
+        profile = session.get("download_setting", int(profile_id))
         if not profile:
             raise Review("下载设置不存在，请选择有效的 profile_id 或使用默认设置")
     config = Config()
     snapshot = [config.get_config(k) for k in ("pt", "downloaddir", "laboratory", "indexer")]
     if profile:
-        snapshot.append([getattr(profile, col.name) for col in profile.__table__.columns])
+        snapshot.append(vars(profile))
     digest = hashlib.sha256(json.dumps(snapshot, sort_keys=True, default=str).encode()).hexdigest()
-    return digest, profile.NAME if profile else "默认"
+    return digest, profile.name if profile else "默认"
 
 
 def _season_counts(info):
@@ -219,12 +215,12 @@ def preview(owner, candidate, seasons, spec, per_season, profile_id, site_mode, 
 
 
 def _replay(session, key, preview_id):
-    receipt = session.get(McpSubscriptionReceipt, key)
+    receipt = session.get("mcp_subscription_receipt", key)
     if receipt:
         if receipt.preview != preview_id:
             raise Review("请求号已用于另一个预览，请更换请求号")
         return {**json.loads(receipt.result), "replayed": True}
-    if session.query(McpSubscriptionReceipt).filter_by(preview=preview_id).first():
+    if session.one("mcp_subscription_receipt", {"preview": preview_id}):
         raise Review("预览已使用，请用原请求号查询结果")
     return None
 
@@ -249,10 +245,8 @@ def add(owner, preview_id, request_id, confirmed_sites, origin, credential):
     current_sites = _available_sites()
     if set(current_sites) != set(available):
         raise Review("系统索引器已变化，请重新预览并确认", available_sites=current_sites)
-    close_db()
     with transaction() as session:
-        # 对所有 MCP 写操作按服务行串行化，SQLite 也在查重前取得写锁。
-        service.dbhelper.lock_subscription_writes(session)
+        service.dbhelper.subscription_unit = session
         status, token_id, scopes = authorize_in_session(session, origin, credential, lock=True)
         if status != 200 or token_id != owner or "subscriptions:add" not in scopes:
             raise Review("令牌失效或没有订阅权限")
@@ -299,8 +293,8 @@ def add(owner, preview_id, request_id, confirmed_sites, origin, credential):
                 row.update(status="added", rssid=actual["rssid"])
         result = dict(**item, items=results, request_id=request_id, profile_id=profile_id, search_sites=selected,
                       added=sum(row["status"] == "added" for row in results))
-        session.add(McpSubscriptionReceipt(id=key, preview=preview_id, result=json.dumps(result, ensure_ascii=False),
-                                           created=int(time.time())))
+        session.insert("mcp_subscription_receipt", id=key, preview=preview_id, result=json.dumps(result, ensure_ascii=False),
+                       created=int(time.time()))
         return result
 
 
@@ -321,8 +315,6 @@ def register(server, current):
             except Review as error:
                 client["result"] = "待核对"
                 return dict(status="review", message=str(error), **error.details)
-            finally:
-                close_db()
         return await asyncio.to_thread(execute)
 
     @server.tool(annotations=readonly)

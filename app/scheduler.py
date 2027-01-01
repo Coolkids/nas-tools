@@ -15,7 +15,7 @@ from app.helper.db_helper import DEFAULT_HISTORY_LIMITS, history_record_limit
 from app.services.scheduled import HybridExecutor
 from app.utils import ExceptionUtils
 from app.utils.commons import singleton
-from app.utils.storage_jobs import STORAGE_JOBS
+from app.db.maintenance import latest as latest_maintenance_job
 from config import PT_TRANSFER_INTERVAL, METAINFO_SAVE_INTERVAL, \
     SYNC_TRANSFER_INTERVAL, RSS_CHECK_INTERVAL, \
     RSS_REFRESH_TMDB_INTERVAL, META_DELETE_UNKNOWN_INTERVAL, REFRESH_WALLPAPER_INTERVAL, Config
@@ -219,9 +219,6 @@ class Scheduler:
                                        hours=REFRESH_WALLPAPER_INTERVAL,
                                        next_run_time=datetime.datetime.now())
 
-        # 定时 WAL checkpoint，防止 WAL 文件过度膨胀
-        self.SCHEDULER.add_interval_job('app.db.main_db:MainDb.wal_checkpoint', id='wal_checkpoint', hours=6)
-
         self._schedule_database_statistics()
         from app.media.recognition.refresh_worker import sync_schedule
         sync_schedule(self.SCHEDULER)
@@ -294,7 +291,7 @@ class Scheduler:
             return
         now = datetime.datetime.now(datetime.timezone.utc)
         next_run = now
-        latest = STORAGE_JOBS.latest('database_statistics')
+        latest = latest_maintenance_job('database_statistics')
         if latest and latest.get('created_at'):
             last_started = datetime.datetime.fromtimestamp(float(latest['created_at']), datetime.timezone.utc)
             next_run = max(now, last_started + datetime.timedelta(hours=options['interval_hours']))

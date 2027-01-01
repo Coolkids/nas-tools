@@ -5,10 +5,7 @@ import re
 import secrets
 import time
 import uuid
-from contextlib import contextmanager
-
-from app.db import DATABASE, close_db
-from app.db.models import McpService, McpToken, McpAudit
+from app.storage.unit import transaction
 
 SCOPES = {"organize:write": "执行媒体整理", "organize:attachments": "处理同名附件",
           "organize:preview": "扫描授权目录和审核整理清单", "status:read": "查看服务状态", "subscriptions:read": "查询作品及订阅、预览搜索词",
@@ -34,24 +31,15 @@ TOOL_SCOPES = {
 }
 
 
-@contextmanager
-def transaction(*, read_only=False):
-    try:
-        context = DATABASE.read_transaction if read_only else DATABASE.transaction
-        with context() as session:
-            yield session
-    finally:
-        close_db()
-
-
 def audit(session, action, result, token_id=None, request_id=None):
-    session.add(McpAudit(request_id=request_id or uuid.uuid4().hex, action=action,
-                         token_id=token_id, result=result, created=int(time.time())))
-    # 只保留最近约两千条事件。
+    session.insert("mcp_audit", request_id=request_id or uuid.uuid4().hex, action=action,
+                   token_id=token_id, result=result, created=int(time.time()))
     if secrets.randbelow(64) == 0:
-        oldest = session.query(McpAudit.id).order_by(McpAudit.id.desc()).offset(1999).first()
-        if oldest:
-            session.query(McpAudit).filter(McpAudit.id < oldest[0]).delete()
+        async def prune(db, tx):
+            boundary = await db.mcp_audit.find({}, {"_id": 1}, session=tx).sort("_id", -1).skip(1999).limit(1).to_list()
+            if boundary:
+                await db.mcp_audit.delete_many({"_id": {"$lt": boundary[0]["_id"]}}, session=tx)
+        session.call(prune)
 
 
 def active(token):
@@ -83,9 +71,8 @@ def issue(session, name, scopes, expires):
     validate_scopes(scopes)
     key = secrets.token_hex(10)
     value = f"nt_{key}.{secrets.token_urlsafe(32)}"
-    token = McpToken(id=key, name=name.strip(), owner="0", created=int(time.time()), expires=expires,
+    session.insert("mcp_token", id=key, revoked=None, last_used=None, name=name.strip(), owner="0", created=int(time.time()), expires=expires,
                      scopes=",".join(sorted(set(scopes))), digest=hashlib.sha256(value.encode()).hexdigest())
-    session.add(token)
     audit(session, "签发令牌", "成功", key)
     return key, value
 
@@ -97,13 +84,18 @@ def authorize(origin, credential):
 
 def authorize_in_session(session, origin, credential, lock=False):
     """写入时在同一事务内复核服务、令牌及权限，避免嵌套事务。"""
-    service = session.get(McpService, 1)
+    if lock:
+        # 写操作要与停服和撤销动作产生写冲突，不能只基于旧快照放行。
+        session.call(lambda db, tx: db.mcp_service.update_one({"_id": 1}, {"$inc": {"revision": 1}}, session=tx))
+    service = session.get("mcp_service", 1)
     if not service or not service.enabled:
         return 404, None, ()
     if service.origin != origin:
         return 403, None, ()
     match = re.fullmatch(r"Bearer (nt_([a-f0-9]{20})\.[a-zA-Z0-9_-]{43})", credential)
-    token = session.get(McpToken, match[2], with_for_update=lock) if match else None
+    if lock and match:
+        session.call(lambda db, tx: db.mcp_token.update_one({"_id": match[2]}, {"$inc": {"revision": 1}}, session=tx))
+    token = session.get("mcp_token", match[2]) if match else None
     if not active(token) or not hmac.compare_digest(
             token.digest, hashlib.sha256(match[1].encode()).hexdigest()):
         return 401, None, ()

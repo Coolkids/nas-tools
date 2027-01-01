@@ -3,8 +3,7 @@
 import os
 import re
 
-from flask import Blueprint, request
-from flask_login import current_user
+from web.http import Router, request, current_user
 
 from app import transfer_tasks
 from app.services import transfers
@@ -13,7 +12,7 @@ from web.action import WebAction
 from web.asgi import stream_response
 from web.browser_security import BrowserAPIError, session_route
 
-routes = Blueprint("transfer_tasks", __name__)
+routes = Router()
 FIELD_LABELS = {
     "inpath": "来源路径", "outpath": "目标目录", "syncmod": "转移方式", "type": "媒体类型",
     "tmdb": "TMDB ID", "season": "季数", "min_filesize": "最小文件大小",
@@ -86,7 +85,7 @@ def browser_error(error):
     return {"code": error.code, "message": error.message, "details": error.details}, error.status
 
 
-@routes.route("", methods=["POST"])
+@routes.bind("", methods=["POST"])
 @session_route()
 def submit():
     nonce, params = validate_params(request.get_json(silent=True))
@@ -100,7 +99,7 @@ def submit():
     return {"task_id": task}, 202
 
 
-@routes.route("/<task_id>/cancel", methods=["POST"])
+@routes.bind("/{task_id}/cancel", methods=["POST"])
 @session_route()
 def cancel(task_id):
     if not transfer_tasks.request_stop(str(current_user.get_id()), task_id):
@@ -108,7 +107,7 @@ def cancel(task_id):
     return {"task_id": task_id}, 202
 
 
-@routes.route("/stream")
+@routes.bind("/stream")
 @session_route()
 def stream():
     actor = str(current_user.get_id())

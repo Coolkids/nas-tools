@@ -49,12 +49,8 @@ def enqueue(task, execute):
 
 async def scheduled_async(resources, operation):
     def execute(stopping):
-        from app.db import close_db
-        try:
-            if not stopping.is_set():
-                operation()
-        finally:
-            close_db()
+        if not stopping.is_set():
+            operation()
 
     return await _dispatch(resources, execute, resources.stopping)
 

@@ -75,87 +75,39 @@ def resume_recognition():
 @contextmanager
 def v3_recognition_lease(budget):
     """维护准入使用请求预算，也支持无限期等待。"""
-    from app.db.manager import DATABASE
-    from app.utils.storage_jobs import STORAGE_JOBS
     from app.media.recognition.admission import gate
     global _active_recognitions
-    lock = None
-    while lock is None:
-        budget.check()
-        with _recognition_condition:
-            if _recognition_paused or gate():
-                _recognition_condition.wait(.05)
-                continue
-        candidate = DATABASE.shared_maintenance_lock(timeout=.1)
-        try:
-            candidate.__enter__()
-        except TimeoutError:
-            continue
-        with _recognition_condition:
-            if _recognition_paused or gate() or STORAGE_JOBS.maintenance_gate("database"):
-                candidate.__exit__(None, None, None)
-            else:
-                lock = candidate
-                _active_recognitions += 1
-        if lock is None:
-            time.sleep(.02)
+    with _recognition_condition:
+        while _recognition_paused or gate():
+            budget.check()
+            _recognition_condition.wait(.05)
+        _active_recognitions += 1
     try:
         budget.check()
         yield
     finally:
-        lock.__exit__(None, None, None)
         with _recognition_condition:
             _active_recognitions -= 1
             _recognition_condition.notify_all()
 
 
 def _recognition_generation():
-    """按本进程实际连接配置标记 spool，避免跨数据库切换回放旧记录。"""
-    try:
-        from app.db.manager import DATABASE
-        settings = DATABASE._settings
-        if settings is None:
-            from app.db.migration import _current_settings
-            settings = _current_settings()
-        from app.db.migration import _fingerprint
-        from app.db.recognition_upgrade import generation
-        from config import Config
-        return generation(_fingerprint(settings), Config().get_config_path())
-    except Exception:
-        return None
+    """只允许向本次启动时绑定的业务库回放暂存记录。"""
+    from app.runtime.lifecycle import runtime
+    return runtime.database_instance
 
 
 def _acquire_recognition_lease(timeout=120):
-    """整个请求期间持有共享的跨进程维护租约。"""
-    from app.db.manager import DATABASE
-    from app.utils.storage_jobs import STORAGE_JOBS
     from app.media.recognition.admission import gate
-
+    global _active_recognitions
     deadline = time.monotonic() + timeout
-    while True:
-        with _recognition_condition:
-            while _recognition_paused or gate():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("数据库维护期间等待识别请求恢复超时")
-                _recognition_condition.wait(min(remaining, 1.0))
-        lock = DATABASE.shared_maintenance_lock(timeout=1)
-        try:
-            lock.__enter__()
-        except TimeoutError:
-            if time.monotonic() >= deadline:
-                raise TimeoutError("等待数据库维护任务结束超时")
-            continue
-
-        with _recognition_condition:
-            paused = _recognition_paused
-        if paused or gate() or STORAGE_JOBS.maintenance_gate("database"):
-            lock.__exit__(None, None, None)
-            if time.monotonic() >= deadline:
+    with _recognition_condition:
+        while _recognition_paused or gate():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise TimeoutError("数据库维护期间等待识别请求恢复超时")
-            time.sleep(0.25)
-            continue
-        return lock
+            _recognition_condition.wait(min(remaining, 1.0))
+        _active_recognitions += 1
 
 
 def _write_spool(payload):
@@ -275,9 +227,9 @@ class RecognitionRecorder:
         self.stage = stage
         self.context = json_safe(context or {})
         self.actor_id = "0"
-        from flask import has_request_context
+        from web.http import has_request_context
         if has_request_context():
-            from flask_login import current_user
+            from web.http import current_user
             if current_user.is_authenticated:
                 self.actor_id = str(current_user.get_id())
         self.started = time.monotonic()
@@ -305,7 +257,6 @@ class RecognitionRecorder:
         self._tmdb_timeout_reason = None
         self._tmdb_failure_events = []
         self._registered = False
-        self._maintenance_lock = None
         self._runtime_foreground = None
 
     def __enter__(self):
@@ -316,13 +267,18 @@ class RecognitionRecorder:
             self._delegate = parent
             return parent
         global _active_recognitions
-        self._maintenance_lock = _acquire_recognition_lease()
-        with _recognition_condition:
-            _active_recognitions += 1
-            self._registered = True
-        self._runtime_config = _runtime_config_snapshot()
-        recognition = (self._runtime_config or {}).get("recognition", {})
-        self._record_mode = recognition_record_mode(recognition)
+        _acquire_recognition_lease()
+        self._registered = True
+        try:
+            self._runtime_config = _runtime_config_snapshot()
+            recognition = (self._runtime_config or {}).get("recognition", {})
+            self._record_mode = recognition_record_mode(recognition)
+        except BaseException:
+            with _recognition_condition:
+                _active_recognitions -= 1
+                self._registered = False
+                _recognition_condition.notify_all()
+            raise
         queue_metrics = {}
         if recognition:
             try:
@@ -348,8 +304,6 @@ class RecognitionRecorder:
                     self.deadline_monotonic = None if deadline is None else deadline / 1e9
             except BaseException:
                 self._runtime_foreground = None
-                self._maintenance_lock.__exit__(None, None, None)
-                self._maintenance_lock = None
                 with _recognition_condition:
                     _active_recognitions -= 1
                     self._registered = False
@@ -451,9 +405,6 @@ class RecognitionRecorder:
             if self._runtime_foreground is not None:
                 self._runtime_foreground.__exit__(None, None, None)
                 self._runtime_foreground = None
-            if self._maintenance_lock is not None:
-                self._maintenance_lock.__exit__(None, None, None)
-                self._maintenance_lock = None
             if self._token is not None:
                 _current.reset(self._token)
             if self._registered:

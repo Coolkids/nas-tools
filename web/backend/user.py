@@ -1,14 +1,14 @@
-from flask_login import UserMixin
 from werkzeug.security import check_password_hash
 
 from app.helper import DbHelper
 from config import Config
 
 
-class User(UserMixin):
+class User:
     """
     用户
     """
+    is_authenticated = True
     dbhelper = None
     admin_users = []
 
@@ -49,12 +49,8 @@ class User(UserMixin):
         for user in self.admin_users:
             if user.get('id') == user_id:
                 return User(user)
-        for user in self.dbhelper.get_users():
-            if not user:
-                continue
-            if user.ID == user_id:
-                return User({"id": user.ID, "name": user.NAME, "password": user.PASSWORD, "pris": user.PRIS})
-        return None
+        user = self.dbhelper.get_user(uid=user_id)
+        return User(user) if user else None
 
     def get_user(self, user_name):
         """
@@ -63,7 +59,5 @@ class User(UserMixin):
         for user in self.admin_users:
             if user.get("name") == user_name:
                 return User(user)
-        for user in self.dbhelper.get_users():
-            if user.NAME == user_name:
-                return User({"id": user.ID, "name": user.NAME, "password": user.PASSWORD, "pris": user.PRIS})
-        return None
+        user = self.dbhelper.get_user(name=user_name)
+        return User(user) if user else None

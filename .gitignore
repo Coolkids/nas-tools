@@ -7,7 +7,9 @@ media.db
 user.db
 venv
 .venv
-/tests/
+/tests/*
+!/tests/conftest.py
+!/tests/test_*.py
 /.test-runtime/
 
 ### IntelliJ IDEA ###
@@ -37,4 +39,12 @@ config/tmdb.dat
 /config/.recognition-master.key
 todo.md
 docs/
+!/docs/
+/docs/*
+!/docs/database-storage.md
+/config/config.next.yaml
 /AGENTS.md
+
+/config/.mongodb-password
+/config/cache/valkey/
+/config/.valkey-signing-key

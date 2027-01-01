@@ -22,7 +22,7 @@ TIMEOUT_STAGES = (
     "query_plan", "tmdb_request", "tmdb_stage", "rank", "episode", "fallback",
 )
 CACHE_LAYERS = ("identity", "search", "detail", "episode")
-CACHE_BACKENDS = ("memory", "memory_disk", "redis", "valkey")
+CACHE_BACKENDS = ("valkey",)
 MAX_DURATION_SECONDS = 36500 * 86400
 
 
@@ -92,7 +92,7 @@ def recognition_v3_defaults():
             },
             "tracing": {"stream_enabled": True},
         },
-        "cache": {"backend": "memory_disk", "ttl_seconds": {
+        "cache": {"ttl_seconds": {
             "recognition_identity": 0, "recognition_search": 86400,
             "recognition_detail": 604800, "recognition_episode": 259200,
         }},
@@ -252,7 +252,6 @@ def validate_recognition_v3(config):
     _integer(cleanup.get("max_records"), "recognition.records.cleanup.max_records")
     _boolean(rec["tracing"].get("stream_enabled"), "recognition.tracing.stream_enabled")
     cache = _object(root.get("cache"), "cache")
-    _choice(cache.get("backend"), "cache.backend", CACHE_BACKENDS)
     ttls = _object(cache.get("ttl_seconds"), "cache.ttl_seconds")
     for layer in CACHE_LAYERS:
         _integer(ttls.get(f"recognition_{layer}"), f"cache.ttl_seconds.recognition_{layer}",
@@ -375,7 +374,7 @@ def recognition_cache_capabilities(config, actual_backend, storage_generation=No
     _choice(actual_backend, "actual_backend", CACHE_BACKENDS)
     requested = config["recognition"]["cache_v3"]["hot_refresh_enabled"]
     enabled = config["recognition"]["cache"]["enabled"]
-    supported = actual_backend != "memory"
+    supported = True
     effective = enabled and requested and supported
     reason = "cache_disabled" if not enabled else "backend_unsupported" if not supported else "disabled_by_user" if not requested else None
     ahead = config["recognition"]["cache_v3"]["refresh_ahead_seconds"]
@@ -384,7 +383,7 @@ def recognition_cache_capabilities(config, actual_backend, storage_generation=No
         ttl = config["cache"]["ttl_seconds"]["recognition_"+layer]
         windows[layer] = {"requested_seconds": ahead, "effective_seconds": None if ttl == 0 else ttl/2 if ahead >= ttl else ahead,
                           "reason": "never_expires" if ttl == 0 else "limited_to_half_ttl" if ahead >= ttl else None}
-    return {"configured_backend": config["cache"]["backend"], "actual_backend": actual_backend,
+    return {"configured_backend": "valkey", "actual_backend": actual_backend,
             "cache_enabled": enabled, "hot_refresh_supported": supported,
             "requested_enabled": requested, "effective_enabled": effective,
             "reason": reason, "storage_generation": storage_generation, "refresh_windows": windows}

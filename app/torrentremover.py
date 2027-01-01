@@ -266,9 +266,8 @@ class TorrentRemover(object):
             "tr_state": tr_state,
             "tr_error_key": tr_error_key,
         }
-        if tid:
-            self.dbhelper.delete_torrent_remove_task(tid=tid)
         self.dbhelper.insert_torrent_remove_task(
+            tid=tid,
             name=name,
             action=action,
             interval=interval,

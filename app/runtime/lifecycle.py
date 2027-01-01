@@ -4,7 +4,8 @@ import asyncio
 from collections import defaultdict
 import threading
 from contextvars import Context
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 
 from app.network_async.client import HttpPool
 from app.runtime.background import LIMITS, BackgroundBusy, run_job
@@ -13,6 +14,7 @@ from app.runtime.background import LIMITS, BackgroundBusy, run_job
 class Resources:
     def __init__(self, workers=8):
         self.http = HttpPool()
+        self.storage = None
         self.background_slots = {name: asyncio.Semaphore(limit) for name, (limit, _) in LIMITS.items()}
         # 默认执行器最少 5 个线程，给嵌套的识别缓存操作和进程提交预留执行空间。
         self.background_sync_slots = asyncio.Semaphore(4)
@@ -48,18 +50,39 @@ class Resources:
         return await asyncio.shield(future)
 
     async def database(self, func, *args):
-        def execute():
-            from app.db import close_db
-            try:
-                return func(*args)
-            finally:
-                close_db()
+        return await self.blocking(func, *args)
 
-        return await self.blocking(execute)
+    async def open_storage(self):
+        from pathlib import Path
+        from config import Config
+        from app.storage.clients import StorageClients
+        from app.storage.documents import prepare_business_database
+        from app.storage.settings import StorageSettings
+        from app.storage.ready import record_version
+
+        cfg = Config()
+        settings = StorageSettings.model_validate(cfg.get_config())
+        directory = Path(cfg.get_config_path())
+        self.storage = StorageClients(settings, directory)
+        version = await self.storage.open()
+        await self.blocking(record_version, directory, settings.mongodb.mode, version)
+        from app.db.maintenance import initialize_maintenance
+        self.storage.mode = settings.mongodb.mode
+        self.storage.version = version
+        instance = await prepare_business_database(self.storage.database, directory, cfg.get_config())
+        self.storage.instance = await initialize_maintenance(self.storage.database, directory, instance)
+        from app.storage.bootstrap import private_file
+        await self.blocking(private_file, directory / "db" / "cache-generation", self.storage.instance)
+        from app.utils.cache_backend import STORE
+        STORE.close()
 
     async def close(self):
         try:
-            await self.http.close()
+            try:
+                if self.storage is not None:
+                    await self.storage.close()
+            finally:
+                await self.http.close()
         finally:
             # 此时循环已停止接单，退出阶段不能再创建默认执行器。
             self._pool.shutdown(cancel_futures=True)
@@ -74,60 +97,57 @@ class Runtime:
         self._draining = False
         self._thread = None
         self._loop = None
-        self._stop = None
+        self._tasks = set()
 
     @property
     def running(self):
         with self._lock:
             return self._loop is not None
 
-    def start(self):
+    @property
+    def database_instance(self):
         with self._lock:
-            if self._thread and self._thread.is_alive():
-                if self._loop is None:
-                    raise RuntimeError("异步运行时正在关闭")
-                return
-            self._draining = False
-            ready = Future()
-            self._thread = threading.Thread(target=self._run, args=(ready,), name="app-async", daemon=True)
-            self._thread.start()
-            self._loop, self._stop, self._resources = ready.result()
+            if self._loop is None:
+                raise RuntimeError("业务数据库尚未就绪")
+            return self._resources.storage.instance
 
-    def _run(self, ready):
-        try:
-            asyncio.run(self._serve(ready))
-        except BaseException as exc:
-            if not ready.done():
-                ready.set_exception(exc)
-            else:
-                raise
-
-    async def _serve(self, ready):
-        stop = asyncio.Event()
+    @asynccontextmanager
+    async def lifespan(self):
         resources = Resources()
-        ready.set_result((asyncio.get_running_loop(), stop, resources))
         try:
-            await stop.wait()
+            await resources.open_storage()
+            with self._lock:
+                self._thread = threading.current_thread()
+                self._loop = asyncio.get_running_loop()
+                self._resources = resources
+                self._draining = False
+            try:
+                yield resources
+            finally:
+                await self._drain()
         finally:
-            # 此循环为应用专用，先收回在途请求再关闭连接池。
-            pending = asyncio.all_tasks() - {asyncio.current_task()}
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
             await resources.close()
+
+    async def _execute(self, factory):
+        task = asyncio.current_task()
+        self._tasks.add(task)
+        try:
+            return await factory(self._resources)
+        finally:
+            self._tasks.discard(task)
 
     def service(self, factory):
         """已接单业务的内部控制协程不占用外部请求名额，关闭时由循环统一取消。"""
         with self._lock:
             if self._loop is None or threading.current_thread() is self._thread:
                 raise RuntimeError("内部服务需要从工作线程提交到已启动的应用循环")
-            return Context().run(asyncio.run_coroutine_threadsafe, factory(self._resources), self._loop)
+            return Context().run(asyncio.run_coroutine_threadsafe, self._execute(factory), self._loop)
 
     def submit(self, factory, *, write=False):
         """接收协程工厂，在确认运行时可用后才创建协程。"""
         with self._lock:
-            if self._loop is None:
-                raise RuntimeError("异步运行时未启动")
+            if self._loop is None or self._resources.stopping.is_set():
+                raise RuntimeError("异步运行时未启动或正在关闭")
             if threading.current_thread() is self._thread:
                 raise RuntimeError("应用循环内请直接 await")
             # 文件任务等待期间也要给交互请求保留接入容量。
@@ -136,8 +156,8 @@ class Runtime:
             if not self._capacity.acquire(blocking=False):
                 raise RuntimeError("异步任务队列已满")
             try:
-                # 不把请求线程的 Flask 上下文带入应用循环。
-                future = Context().run(asyncio.run_coroutine_threadsafe, factory(self._resources), self._loop)
+                # 不把请求线程的请求上下文带入应用循环。
+                future = Context().run(asyncio.run_coroutine_threadsafe, self._execute(factory), self._loop)
             except BaseException:
                 self._capacity.release()
                 raise
@@ -181,27 +201,32 @@ class Runtime:
     async def from_other_loop(self, factory):
         return await asyncio.wrap_future(self.submit(factory))
 
-    def stop(self):
+    async def _drain(self):
         with self._lock:
-            thread = self._thread
-            if thread is threading.current_thread():
-                raise RuntimeError("不能在应用循环内等待自身退出")
             self._draining = True
             jobs = [job for group in self._background.values() for job in group]
-        # 已接单的消息可能继续调用站点搜索或文件转移，先让这些任务完成。
-        wait(jobs)
+        # 后台任务执行期间仍可提交文件操作，写回最终状态后才关闭内部服务。
+        await asyncio.gather(*(asyncio.wrap_future(job) for job in jobs), return_exceptions=True)
         with self._lock:
-            loop = self._loop
-            if loop is not None:
-                self._loop = None
-                self._resources.stopping.set()
-                writes = tuple(self._writes)
-        if loop is not None:
-            # 禁止新提交后，先等真实文件操作写回最终状态，再关闭应用循环。
-            wait(writes)
-            loop.call_soon_threadsafe(self._stop.set)
-        if thread:
-            thread.join()
+            self._resources.stopping.set()
+            writes = tuple(self._writes)
+        await asyncio.gather(*(asyncio.wrap_future(job) for job in writes), return_exceptions=True)
+        with self._lock:
+            self._loop = None
+            self._thread = None
+        # 跨线程回调先创建任务，再由同一循环执行屏障，避免取消服务器自身的生命周期协程。
+        loop = asyncio.get_running_loop()
+        barrier = loop.create_future()
+        loop.call_soon(loop.call_soon, barrier.set_result, None)
+        await barrier
+        tasks = tuple(self._tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        from app.db.maintenance import drain_maintenance
+        await drain_maintenance()
+        from app.utils.cache_backend import STORE
+        await asyncio.to_thread(STORE.close)
 
 
 runtime = Runtime()

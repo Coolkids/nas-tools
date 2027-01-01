@@ -11,6 +11,7 @@ services:
     user: "1000:1000"
     environment:
       - UMASK=000
+    stop_grace_period: 5m
     restart: always
     network_mode: bridge
     hostname: nas-tools

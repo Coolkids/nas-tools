@@ -1,24 +1,10 @@
-"""同端口提供 Flask 接口和原生异步事件流。"""
-
+"""FastAPI 与原生异步事件流共用应用循环。"""
 import asyncio
 import socket
-from contextlib import aclosing
+from contextlib import aclosing, nullcontext
 
-from a2wsgi import WSGIMiddleware
-from flask import Response, request
 import uvicorn
-
-
-def stream_response(factory):
-    """仅在 Flask 路由完成鉴权后登记流，保留会话刷新和响应头处理。"""
-    scope = request.environ.get("asgi.scope")
-    if request.method == "GET":
-        if scope is None or "nas.stream" not in scope:
-            return Response("事件流需要 ASGI 服务", status=503)
-        scope["nas.stream"] = factory
-    return Response(mimetype="text/event-stream", headers={
-        "Cache-Control": "no-cache, no-store", "X-Accel-Buffering": "no", "Vary": "Cookie"
-    })
+from starlette.responses import StreamingResponse
 
 
 async def _disconnect(receive):
@@ -34,41 +20,19 @@ async def _pump(stream, send):
     await send({"type": "http.response.body", "body": b""})
 
 
-class Gateway:
-    def __init__(self, flask_app, resources, workers=24):
-        self.resources = resources
-
-        def wsgi(environ, start_response):
-            # ASGI 服务器已经完成分块解码，告知 Werkzeug 可以按流读取至消息末尾。
-            if environ.get("HTTP_TRANSFER_ENCODING", "").lower() == "chunked":
-                environ["wsgi.input_terminated"] = True
-            return flask_app(environ, start_response)
-
-        self.wsgi = WSGIMiddleware(wsgi, workers=workers, send_queue_size=2)
-        self.streams = set()
+class EventStream(StreamingResponse):
+    def __init__(self, factory):
+        self.factory = factory
+        super().__init__((), media_type="text/event-stream", headers={
+            "Cache-Control": "no-cache, no-store", "X-Accel-Buffering": "no", "Vary": "Cookie"
+        })
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or scope["method"] != "GET" or not scope["path"].endswith("/stream"):
-            return await self.wsgi(scope, receive, send)
-
-        scope = {**scope, "nas.stream": None}
-        factory = None
-
-        async def handshake(message):
-            nonlocal factory
-            if message["type"] == "http.response.start" and message["status"] == 200:
-                factory = scope["nas.stream"]
-                if factory:
-                    message["headers"] = [(k, v) for k, v in message["headers"] if k != b"content-length"]
-            if not factory or message["type"] == "http.response.start":
-                await send(message)
-
-        await self.wsgi(scope, receive, handshake)
-        if not factory:
-            return
-        sender = asyncio.create_task(_pump(factory(self.resources), send))
+        state = scope["app"].state
+        await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
+        sender = asyncio.create_task(_pump(self.factory(state.resources), send))
         listener = asyncio.create_task(_disconnect(receive))
-        self.streams.add(sender)
+        state.streams.add(sender)
         try:
             await asyncio.wait((sender, listener), return_when=asyncio.FIRST_COMPLETED)
             if sender.cancelled() and not listener.done():
@@ -78,10 +42,14 @@ class Gateway:
         except (OSError, TimeoutError):
             pass
         finally:
-            self.streams.discard(sender)
+            state.streams.discard(sender)
             sender.cancel()
             listener.cancel()
             await asyncio.gather(sender, listener, return_exceptions=True)
+
+
+def stream_response(factory):
+    return EventStream(factory)
 
 
 class Server(uvicorn.Server):
@@ -89,23 +57,26 @@ class Server(uvicorn.Server):
         super().__init__(config)
         self.stopping = stopping
 
+    def capture_signals(self):
+        # 主进程统一处理退出和恢复重启信号。
+        return nullcontext()
+
     async def on_tick(self, counter):
         return self.stopping.is_set() or await super().on_tick(counter)
 
     async def shutdown(self, sockets=None):
         # 长连接不应阻碍普通请求的优雅退出。
-        for stream in tuple(self.config.app.streams):
+        for stream in tuple(self.config.app.state.streams):
             stream.cancel()
         await super().shutdown(sockets)
 
 
-async def serve(resources, app, options, stopping):
-    gateway = Gateway(app, resources)
+async def serve(app, options, stopping):
     cert, key = options.get("ssl_context", (None, None))
     config = uvicorn.Config(
-        gateway, host=options["host"], port=options["port"],
+        app, host=options["host"], port=options["port"],
         ssl_certfile=cert, ssl_keyfile=key, proxy_headers=False,
-        access_log=False, ws="none", lifespan="off",
+        access_log=False, ws="none", lifespan="on",
         timeout_graceful_shutdown=15, log_config=None,
     )
     server = Server(config, stopping)
@@ -119,5 +90,5 @@ async def serve(resources, app, options, stopping):
             await server.serve()
     except SystemExit as error:
         raise RuntimeError("ASGI 服务启动失败") from error
-    finally:
-        gateway.wsgi.executor.shutdown(wait=False, cancel_futures=True)
+    if not server.started:
+        raise RuntimeError("FastAPI 生命周期启动失败")

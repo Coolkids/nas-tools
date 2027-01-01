@@ -3,8 +3,8 @@
 from functools import wraps
 from urllib.parse import urlparse
 
-from flask import request
-from flask_login import current_user
+from web.http import request
+from web.http import current_user
 
 
 def is_same_origin_request(strict=False):
@@ -51,11 +51,6 @@ def session_route(administrator=False):
                 raise BrowserAPIError("ORIGIN_NOT_ALLOWED", "请求来源与当前站点不一致", 403)
             if request.content_length and request.content_length > 128*1024:
                 raise BrowserAPIError("PAYLOAD_TOO_LARGE", "请求内容过大", 413)
-            try:
-                return method(*args, **kwargs)
-            finally:
-                # In particular, do not retain a user-loader ORM session for SSE.
-                from app.db import close_db
-                close_db()
+            return method(*args, **kwargs)
         return wrapped
     return decorate

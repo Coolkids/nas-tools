@@ -1,15 +1,19 @@
 """按订阅实例记录可获取时间和已确认入库的集数。"""
 import json
 import time
-import uuid
 from datetime import date
 
-from app.db import DATABASE, close_db
-from app.db.models import RSSMOVIES, RSSTVS, RSSTVEPISODES, SubscriptionWatch
+from app.storage.unit import transaction
+from app.storage.subscriptions import COLLECTIONS as MODELS, watch_document
 from app.utils.types import MediaType
 
 DAY = 86400
-MODELS = {"MOV": RSSMOVIES, "TV": RSSTVS}
+
+
+def business_rows(session, collection, query=None):
+    from app.helper.db_helper import BusinessRow
+    for doc in session.rows(collection, query):
+        yield BusinessRow(**{k.upper(): v for k, v in vars(doc).items() if k != "_id"})
 
 
 def season_of(row):
@@ -17,28 +21,18 @@ def season_of(row):
     return int(value) if value.isdecimal() and len(value) <= 4 else None
 
 
-def watch_row(session, row, previous=None):
-    kind = "MOV" if isinstance(row, RSSMOVIES) else "TV"
-    season = season_of(row)
-    if not (previous and row.TMDBID and previous.tmdb == row.TMDBID and previous.season == season):
-        previous = SubscriptionWatch(id=uuid.uuid4().hex, kind=kind, since=int(time.time()))
-        session.add(previous)
-    previous.rss_id, previous.ended = row.ID, None
-    previous.tmdb, previous.season = row.TMDBID, season
-    return previous
-
-
-def retire(session, kind, ids):
-    matches = session.query(SubscriptionWatch).filter(
-        SubscriptionWatch.kind == kind, SubscriptionWatch.rss_id.in_(ids),
-        SubscriptionWatch.ended.is_(None)).all()
-    for item in matches:
-        item.ended = int(time.time())
-    return matches[0] if len(matches) == 1 else None
+def watch_row(session, kind, row):
+    from types import SimpleNamespace
+    fields = {k.lower(): v for k, v in vars(row).items()}
+    fields["_id"] = row.ID
+    watch = watch_document(kind, fields)
+    watch.pop("_id")
+    session.insert("subscription_watch", **watch)
+    return SimpleNamespace(**watch)
 
 
 def observe_transfer(media):
-    with DATABASE.transaction() as session:
+    with transaction() as session:
         _record_transfer(session, media)
 
 
@@ -49,13 +43,12 @@ def _record_transfer(session, media):
     seasons = [] if movie else media.get_season_list()
     if not movie and len(seasons) != 1:
         return
-    matches = session.query(SubscriptionWatch).filter_by(
-        kind="MOV" if movie else "TV", tmdb=str(media.tmdb_id),
-        season=None if movie else seasons[0], ended=None).with_for_update().all()
+    matches = session.rows("subscription_watch", dict(kind="MOV" if movie else "TV", tmdb=str(media.tmdb_id),
+                           season=None if movie else seasons[0], ended=None), limit=2)
     if len(matches) != 1:
         return
     item = matches[0]
-    row = session.get(MODELS[item.kind], item.rss_id)
+    row = next(business_rows(session, MODELS[item.kind], {"_id": item.rss_id}), None)
     if not row or row.OVER_EDITION or row.FUZZY_MATCH:
         return
     received = set(json.loads(item.received or "[]"))
@@ -63,8 +56,8 @@ def _record_transfer(session, media):
                                   if (row.CURRENT_EP or 1) <= n <= (row.TOTAL_EP or row.TOTAL or 0)}
     # 提交下载可能提前改写缺集表。按真实入库集号去重，避免丢掉刚补齐的一集。
     if episodes - received:
-        item.received = json.dumps(sorted(received | episodes))
-        item.progress = int(time.time())
+        session.update("subscription_watch", {"_id": item.id, "ended": None},
+                       {"received": json.dumps(sorted(received | episodes)), "progress": int(time.time())})
 
 
 def _calendar(kind, tmdb, season):
@@ -91,24 +84,21 @@ def _calendar(kind, tmdb, season):
 def refresh(stop, force=False):
     """获取 TMDB 时不占用观测写事务。每轮只刷新到期数据。"""
     pending = []
-    try:
-        with DATABASE.transaction() as session:
-            for kind, model in MODELS.items():
-                current = {w.rss_id: w for w in session.query(SubscriptionWatch).filter_by(kind=kind, ended=None)}
-                for row in session.query(model):
-                    item = current.pop(row.ID, None)
-                    if item is None:
-                        item = watch_row(session, row)
-                    elif (item.tmdb, item.season) != (row.TMDBID, season_of(row)):
-                        item.ended = int(time.time())
-                        item = watch_row(session, row)
-                    interval = 60 if force else (1800 if item.error else 21600)
-                    if not row.FUZZY_MATCH and (item.checked or 0) + interval <= time.time():
-                        pending.append((item.id, kind, item.tmdb, item.season))
-                for old in current.values():
-                    old.ended = int(time.time())
-    finally:
-        close_db()
+    with transaction() as session:
+        for kind, model in MODELS.items():
+            current = {w.rss_id: w for w in session.rows("subscription_watch", {"kind": kind, "ended": None})}
+            for row in business_rows(session, model):
+                item = current.pop(row.ID, None)
+                if item and (item.tmdb, item.season) != (row.TMDBID, season_of(row)):
+                    session.update("subscription_watch", {"_id": item.id}, {"ended": int(time.time())})
+                    item = None
+                if not item:
+                    item = watch_row(session, kind, row)
+                interval = 60 if force else (1800 if item.error else 21600)
+                if not row.FUZZY_MATCH and (item.checked or 0) + interval <= time.time():
+                    pending.append((item.id, kind, item.tmdb, item.season))
+            for old in current.values():
+                session.update("subscription_watch", {"_id": old.id}, {"ended": int(time.time())})
     for key, kind, tmdb, season in pending:
         if stop.wait(0.25):
             break
@@ -116,21 +106,11 @@ def refresh(stop, force=False):
             dates = _calendar(kind, tmdb, season)
         except Exception:
             dates = None
-        finally:
-            close_db()
-        try:
-            with DATABASE.transaction() as session:
-                item = session.get(SubscriptionWatch, key)
-                if item and not item.ended:
-                    item.checked = int(time.time())
-                    if dates is None:
-                        item.error = "TMDB 查询失败"
-                    else:
-                        item.error = None
-                        item.succeeded = item.checked
-                        item.schedule = json.dumps(dates)
-        finally:
-            close_db()
+        fields = {"checked": int(time.time()), "error": "TMDB 查询失败" if dates is None else None}
+        if dates is not None:
+            fields.update(succeeded=fields["checked"], schedule=json.dumps(dates))
+        with transaction() as session:
+            session.update("subscription_watch", {"_id": key, "ended": None}, fields)
 
 
 def _classify(row, watch, missing, now, days, evidence):
@@ -184,13 +164,13 @@ def _classify(row, watch, missing, now, days, evidence):
 def report(days=30, kind=None, season=None, cursor=0, limit=50, group=None):
     now = int(time.time())
     rows, counts = [], {}
-    with DATABASE.read_transaction() as session:
-        missing = dict(session.query(RSSTVEPISODES.RSSID, RSSTVEPISODES.EPISODES).all())
+    with transaction(read_only=True) as session:
+        missing = {row.rssid: row.episodes for row in session.rows("rss_tv_episodes")}
         for key, model in MODELS.items():
             if kind and kind != key:
                 continue
-            watches = {w.rss_id: w for w in session.query(SubscriptionWatch).filter_by(kind=key, ended=None)}
-            for row in session.query(model).filter(model.STATE.in_(("D", "R", "S"))):
+            watches = {w.rss_id: w for w in session.rows("subscription_watch", {"kind": key, "ended": None})}
+            for row in business_rows(session, model, {"state": {"$in": ["D", "R", "S"]}}):
                 number = season_of(row)
                 if season is not None and season != number:
                     continue

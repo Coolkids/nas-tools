@@ -16,7 +16,9 @@ on:
       - .github/workflows/build.yml
       - pyproject.toml
       - uv.lock
-      - requirements.txt
+      - docker/valkey.conf
+      - app/storage/**
+      - migration/**
 
 permissions:
   contents: write
@@ -24,6 +26,9 @@ permissions:
 jobs:
   build:
     name: Build Docker Image
+    outputs:
+      frontend: ${{ steps.frontend.outputs.sha }}
+      digest: ${{ steps.image.outputs.digest }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -53,6 +58,7 @@ jobs:
           password: ${{ secrets.DOCKER_PASSWORD }}
 
       - name: Build & Push
+        id: image
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -71,6 +77,7 @@ jobs:
             ${{ secrets.DOCKER_USERNAME }}/nas-tools:${{ env.app_version }}
 
   release:
+    needs: build
     name: Create Tag and Release
     runs-on: ubuntu-latest
     steps:
@@ -112,6 +119,18 @@ jobs:
               "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$VERSION" >> "$RUNNER_TEMP/release.md"
           fi
 
+      - name: 生成发行清单
+        env:
+          FRONTEND: ${{ needs.build.outputs.frontend }}
+          IMAGE_DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          jq -n --arg backend "$GITHUB_SHA" --arg frontend "$FRONTEND" \
+            --arg image "$IMAGE_DIGEST" --arg lock "$(sha256sum uv.lock | cut -d ' ' -f1)" \
+            '{backend:$backend,frontend:$frontend,image_digest:$image,uv_lock_sha256:$lock,
+              mongodb:"9.0.9",cache:"valkey",migration_sources:["sqlite","mysql","mariadb","postgresql"]}' \
+            > "$RUNNER_TEMP/nastools-release.json"
+          git archive -o "$RUNNER_TEMP/nastools-migration.zip" HEAD migration/legacy docs/database-storage.md config/config.example.yaml ARCHITECTURE_MIGRATION.md
+
       - name: Create tag and release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -123,4 +142,4 @@ jobs:
           fi
           git tag "$VERSION"
           git push origin "$VERSION"
-          gh release create "$VERSION" --notes-file "$RUNNER_TEMP/release.md"
+          gh release create "$VERSION" "$RUNNER_TEMP/nastools-release.json" "$RUNNER_TEMP/nastools-migration.zip" --notes-file "$RUNNER_TEMP/release.md"

@@ -8,9 +8,8 @@ import math
 import re
 import time
 
-from sqlalchemy import select
 from app.runtime.periodic import Periodic
-from app.db.models import RECOGNITIONOVERRIDE as OverrideRow
+from app.storage.recognition import OverrideRow, TaskRow
 from app.media.recognition.contracts import IdentityEntry
 from app.media.recognition.query_planner import canonical_title, query_planning_policy
 from app.media.recognition.ranker import MATCHING_VERSION
@@ -126,9 +125,8 @@ class OverrideRepository:
                 raise ValueError("unverified_override_choice")
         with self.repository.transaction() as (session, _state):
             if task_fence is not None:
-                from app.db.models import RECOGNITIONTASK
                 from app.media.recognition.budget import RecognitionCancelled
-                task = session.get(RECOGNITIONTASK, request_id)
+                task = session.get(TaskRow, request_id)
                 control = json.loads(task.CONTROL or "{}") if task is not None else {}
                 if (task is None or task.OWNER_ID != task_fence["owner"] or task.LEASE_UNTIL <= time.time()
                         or control.get("generation") != task_fence["generation"] or task.CANCEL_REASON
@@ -161,7 +159,7 @@ class OverrideRepository:
         if not keys:
             return []
         with self.repository.transaction(lock=False) as (session, _state):
-            rows = session.execute(select(OverrideRow).where(OverrideRow.OVERRIDE_KEY.in_(keys))).scalars()
+            rows = session.records(OverrideRow, {"_id": {"$in": keys}})
             return sorted((json.loads(row.PAYLOAD) for row in rows), key=lambda value: value["version"])
 
 

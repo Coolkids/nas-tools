@@ -6,10 +6,10 @@ import time
 import uuid
 from collections import deque
 from contextvars import ContextVar
+from contextlib import asynccontextmanager, nullcontext
 from typing import Literal
 
 from app.mcp.access import TOOL_SCOPES, audit, authorize, transaction
-from app.db.models import McpToken
 
 logger = logging.getLogger(__name__)
 _server = None
@@ -45,7 +45,7 @@ def _observer():
 def _log(key, action, result, request_id):
     with transaction() as session:
         if key and result == "成功":
-            session.query(McpToken).filter_by(id=key).update({"last_used": int(time.time())})
+            session.update("mcp_token", {"_id": key}, {"last_used": int(time.time())})
         audit(session, action, result, key, request_id)
 
 
@@ -118,11 +118,7 @@ def application():
             raise ValueError("参数越界")
 
         def query():
-            from app.db import close_db
-            try:
-                return report(days, type, season, cursor, limit, group)
-            finally:
-                close_db()
+            return report(days, type, season, cursor, limit, group)
         return await asyncio.to_thread(query)
 
     from app.mcp.subscriptions import register
@@ -202,27 +198,42 @@ def application():
     return gateway
 
 
-def _serve():
+async def _serve():
     global _server
     try:
         import uvicorn
-        config = uvicorn.Config(application(), host="127.0.0.1", port=3001, proxy_headers=False,
-                                log_config=None, access_log=False, ws="none", limit_concurrency=32)
-        _server = uvicorn.Server(config)
-        _server.run()
+
+        class LoopbackServer(uvicorn.Server):
+            def capture_signals(self):
+                return nullcontext()
+
+        # 构建应用时恢复整理计划，需要从工作线程访问数据库。
+        gateway = await asyncio.to_thread(application)
+        if _stop.is_set():
+            return
+        config = uvicorn.Config(gateway, host="127.0.0.1", port=3001, proxy_headers=False,
+                                log_config=None, access_log=False, ws="none", limit_concurrency=32,
+                                timeout_graceful_shutdown=15)
+        _server = LoopbackServer(config)
+        await _server.serve()
     except (Exception, SystemExit):
         logger.exception("内置 MCP 启动失败，管理页面仍可使用")
     finally:
         _server = None
 
 
-def start():
-    threading.Thread(target=_serve, daemon=True, name="mcp-http").start()
-    threading.Thread(target=_observer, daemon=True, name="subscription-watch").start()
-
-
-def stop():
-    _stop.set()
-    _wake.set()
-    if _server:
-        _server.should_exit = True
+@asynccontextmanager
+async def lifespan():
+    _stop.clear()
+    observer = threading.Thread(target=_observer, daemon=True, name="subscription-watch")
+    observer.start()
+    server = asyncio.create_task(_serve(), name="mcp-http")
+    try:
+        yield
+    finally:
+        _stop.set()
+        _wake.set()
+        if _server:
+            _server.should_exit = True
+        await server
+        await asyncio.to_thread(observer.join)

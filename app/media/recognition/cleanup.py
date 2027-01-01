@@ -11,16 +11,12 @@ import time
 import uuid
 
 from dateutil.relativedelta import relativedelta
-from sqlalchemy import delete, exists, func, select
 
 from app.runtime.background import BackgroundBusy
 from app.runtime.lifecycle import BackgroundLane
-from app.db.models import (
-    RECOGNITIONTRACE as TraceRow, RECOGNITIONEVENT as EventRow,
-    RECOGNITIONCANDIDATE as CandidateRow, RECOGNITIONTASK as TaskRow,
-)
+from app.storage.recognition import TraceRow, EventRow, CandidateRow, TaskRow
 from app.media.recognition.repository import (
-    RecognitionRepository, TERMINAL, ACTIVE_TASKS, utc_now, encode, live_task_reservation,
+    RecognitionRepository, TERMINAL, ACTIVE_TASKS, utc_now, encode, reserved_tasks, active_requests,
 )
 
 
@@ -86,11 +82,10 @@ class CleanupService:
         return secret
 
     @staticmethod
-    def _eligible(cutoff):
-        active = exists(select(TaskRow.TASK_ID).where(TaskRow.REQUEST_ID == TraceRow.REQUEST_ID,
-            TaskRow.STATE.in_(ACTIVE_TASKS), TaskRow.LEASE_UNTIL > time.time()))
-        return (TraceRow.STATUS.in_(TERMINAL), TraceRow.FINISHED_AT <= cutoff,
-                TraceRow.EXPORT_UNTIL <= time.time(), ~active)
+    def _eligible(session, cutoff):
+        now = time.time()
+        return {"status": {"$in": list(TERMINAL)}, "finished_at": {"$lte": cutoff},
+                "export_until": {"$lte": now}, "request_id": {"$nin": active_requests(session, now)}}
 
     @staticmethod
     def _claim(state, owner):
@@ -100,12 +95,12 @@ class CleanupService:
 
     @staticmethod
     def _protection_counts(session):
-        active = exists(select(TaskRow.TASK_ID).where(TaskRow.REQUEST_ID == TraceRow.REQUEST_ID,
-            TaskRow.STATE.in_(ACTIVE_TASKS), TaskRow.LEASE_UNTIL > time.time()))
-        running = session.execute(select(func.count()).select_from(TraceRow).where(
-            (TraceRow.STATUS.not_in(TERMINAL)) | active)).scalar_one()
-        exported = session.execute(select(func.count()).select_from(TraceRow).where(
-            TraceRow.STATUS.in_(TERMINAL), ~active, TraceRow.EXPORT_UNTIL > time.time())).scalar_one()
+        now = time.time()
+        active = active_requests(session, now)
+        running = session.count(TraceRow, {"$or": [{"status": {"$nin": list(TERMINAL)}},
+                                                   {"request_id": {"$in": active}}]})
+        exported = session.count(TraceRow, {"status": {"$in": list(TERMINAL)}, "request_id": {"$nin": active},
+                                            "export_until": {"$gt": now}})
         return {"protected_active": running, "protected_export": exported}
 
     def preview(self, owner, scope="all_completed", policy=None):
@@ -121,12 +116,11 @@ class CleanupService:
             if type(maximum) is not int or maximum < 1:
                 raise ValueError("invalid record limit")
         with self.repository.transaction() as (session, _state):
-            eligible = session.execute(select(func.count()).select_from(TraceRow).where(*self._eligible(cutoff))).scalar_one()
-            total = session.execute(select(func.count()).select_from(TraceRow)).scalar_one()
+            eligible = session.count(TraceRow, self._eligible(session, cutoff))
+            total = session.count(TraceRow, {})
             protections = self._protection_counts(session)
             if retention is not None:
-                old = session.execute(select(func.count()).select_from(TraceRow).where(
-                    *self._eligible(cutoff), TraceRow.STARTED_AT < retention)).scalar_one()
+                old = session.count(TraceRow, dict(self._eligible(session, cutoff), started_at={"$lt": retention}))
                 eligible = old + min(max(total-old-maximum, 0), eligible-old)
         payload = {"owner": str(owner), "scope": scope, "cutoff": cutoff,
                    "expires": time.time()+300, "nonce": uuid.uuid4().hex}
@@ -181,8 +175,8 @@ class CleanupService:
                 # 仍在运行。之后发生的崩溃属于新的中断，不是
                 # 应被抑制的旧已完成暂存记录。
                 from app.media.recognition.admission import process_alive
-                active = session.execute(select(TaskRow).where(TaskRow.KIND == "recognition_async",
-                    TaskRow.STATE.in_(ACTIVE_TASKS), TaskRow.LEASE_UNTIL > time.time())).scalars()
+                active = session.records(TaskRow, {"kind": "recognition_async", "state": {"$in": list(ACTIVE_TASKS)},
+                                                   "lease_until": {"$gt": time.time()}})
                 for task in active:
                     metadata = json.loads(task.CONTROL or "{}")
                     if process_alive(metadata.get("owner_pid"), metadata.get("process_start")):
@@ -230,26 +224,27 @@ class CleanupService:
         if not request_ids:
             return 0
         # 同事务回收关联控制记录；仍占用资源或仍用于幂等去重的任务由后续回收处理。
-        tasks = (TaskRow.REQUEST_ID.in_(request_ids), TaskRow.STATE.not_in(ACTIVE_TASKS),
-                 TaskRow.LEASE_UNTIL <= time.time(), ~live_task_reservation())
-        task_ids = session.execute(select(TaskRow.TASK_ID).where(*tasks)).scalars().all()
-        if task_ids:
-            if counters is not None:
-                counters["deleted_tasks"] = counters.get("deleted_tasks", 0)+len(task_ids)
-            session.execute(delete(TaskRow).where(TaskRow.TASK_ID.in_(task_ids)))
+        now = time.time()
+        query = {"request_id": {"$in": list(request_ids)}}
+        removed = session.remove(TaskRow, {**query, "state": {"$nin": list(ACTIVE_TASKS)},
+                                          "lease_until": {"$lte": now}, "task_id": {"$nin": reserved_tasks(session, now)}})
+        if counters is not None:
+            counters["deleted_tasks"] = counters.get("deleted_tasks", 0) + removed
         for model, name in ((CandidateRow, "deleted_candidates"), (EventRow, "deleted_events"), (TraceRow, "deleted_traces")):
+            count = session.remove(model, query)
             if counters is not None:
-                count = session.execute(select(func.count()).select_from(model).where(model.REQUEST_ID.in_(request_ids))).scalar_one()
-                counters[name] = counters.get(name, 0)+count
-            session.execute(delete(model).where(model.REQUEST_ID.in_(request_ids)))
+                counters[name] = counters.get(name, 0) + count
         return len(request_ids)
 
     def _batch(self, session, cutoff, *, retention=None, limit=None, counters=None):
-        query = select(TraceRow.REQUEST_ID).where(*self._eligible(cutoff))
+        query = self._eligible(session, cutoff)
         if retention is not None:
-            query = query.where(TraceRow.STARTED_AT < retention)
-        ids = session.execute(query.order_by(TraceRow.STARTED_AT, TraceRow.REQUEST_ID).limit(
-            min(self.batch_size, limit) if limit is not None else self.batch_size)).scalars().all()
+            query["started_at"] = {"$lt": retention}
+        size = min(self.batch_size, limit) if limit is not None else self.batch_size
+        if size <= 0:
+            return 0
+        ids = [row["request_id"] for row in session.documents(
+            TraceRow, query, order=[("started_at", 1), ("request_id", 1)], limit=size, fields=["request_id"])]
         return self._delete(session, ids, counters)
 
     def run_job(self, job_id, owner):
@@ -267,12 +262,12 @@ class CleanupService:
                     control = json.loads(job.CONTROL)
                     deleted = self._batch(session, control["cutoff"], retention=control.get("retention_cutoff"), counters=control)
                     if not deleted and control["scope"] == "expired":
-                        total = session.execute(select(func.count()).select_from(TraceRow)).scalar_one()
+                        total = session.count(TraceRow, {})
                         deleted = self._batch(session, control["cutoff"], limit=total-control["max_records"], counters=control) if total > control["max_records"] else 0
                     control["deleted"] += deleted
                     control.update(self._protection_counts(session))
                     if not deleted:
-                        control["remaining"] = session.execute(select(func.count()).select_from(TraceRow)).scalar_one()
+                        control["remaining"] = session.count(TraceRow, {})
                         control["skipped"] = control["remaining"]
                         job.STATE, job.LEASE_UNTIL = "SUCCEEDED", 0
                         state.CLEANUP_OWNER, state.CLEANUP_UNTIL = None, 0
@@ -312,7 +307,7 @@ class CleanupService:
                     self._claim(state, owner)
                     batch = self._batch(session, cutoff, retention=retention)
                     if not batch:
-                        total = session.execute(select(func.count()).select_from(TraceRow)).scalar_one()
+                        total = session.count(TraceRow, {})
                         batch = self._batch(session, cutoff, limit=total-max_records) if total > max_records else 0
                     deleted += batch
                 if not batch:

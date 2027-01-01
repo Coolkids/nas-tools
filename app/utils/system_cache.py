@@ -8,7 +8,6 @@ from app.utils import cache_manager
 from app.utils.cache_memory import cache_memory_info
 from app.utils.cache_policy import CACHE_GROUPS, MAX_TTL_SECONDS
 from app.utils.persistent_cache import FUNCTION_CACHES, STORE
-from app.utils.storage_jobs import STORAGE_JOBS
 
 
 LABELS = {
@@ -117,77 +116,52 @@ def update_cache_ttl(name, value, unit, expected_version=None):
             raise ValueError("有效期必须精确为正整数秒，且不超过 36500 天") from None
     # 兼容旧客户端按组设置，新客户端只更新指定子项。
     updates = {key: seconds for key in (name, *CACHE_GROUPS.get(name, ()))}
-    with STORAGE_JOBS.maintenance_lock(exclusive=False):
-        if STORE.status().get("maintenance"):
-            raise ValueError("缓存迁移期间不能修改有效期")
-        if expected_version is not None:
-            from app.media.recognition.settings_service import save_settings
-            save_settings({"cache": {"ttl_seconds": updates}}, expected_version)
-            return seconds
-        with CONFIG_LOCK:
-            config = deepcopy(Config().get_config())
-            settings = config.get("cache") or {}
-            policies = dict(settings.get("ttl_seconds") or {})
-            policies.update(updates)
-            config["cache"] = {**settings, "ttl_seconds": policies}
-            Config().save_config(config)
+    if expected_version is not None:
+        from app.media.recognition.settings_service import save_settings
+        save_settings({"cache": {"ttl_seconds": updates}}, expected_version)
+        return seconds
+    with CONFIG_LOCK:
+        config = deepcopy(Config().get_config())
+        settings = config.get("cache") or {}
+        policies = dict(settings.get("ttl_seconds") or {})
+        policies.update(updates)
+        config["cache"] = {**settings, "ttl_seconds": policies}
+        Config().save_config(config)
     return seconds
 
 
 def backend_status():
-    from app.utils.storage_jobs import STORAGE_JOBS
-
-    status = STORE.status()
-    tasks = STORAGE_JOBS.active("cache_migration")
-    latest = STORAGE_JOBS.latest("cache_migration")
-    current = next((job for job in tasks if job.get("status") not in {"CHECKING", "READY"}), None)
-    if (current is None and latest and latest.get("stage") != "CHECK_FAILED"
-            and latest.get("status") not in {"CHECKING", "READY"}):
-        current = latest
-    task_info = ({"job_id": current["job_id"], "status": current["status"],
-                  "stage": current["stage"], "updated_at": current["updated_at"],
-                  "error": current.get("error"),
-                  "result": {key: (current.get("result") or {}).get(key)
-                             for key in ("entries", "expired_during_migration",
-                                         "wallpaper_entries_limited")
-                             if key in (current.get("result") or {})}}
-                 if current else None)
-    status["current_task"] = task_info
-    status["recent_task"] = task_info
-    return status
+    return STORE.status()
 
 
 def clear_cache(name):
     from app.helper.meta_helper import MetaHelper
     from app.media.recognition import cache
 
-    with STORAGE_JOBS.maintenance_lock(exclusive=False):
-        if STORE.status().get("maintenance"):
-            raise ValueError("缓存迁移期间不能清理缓存")
-        caches = _caches()
-        from app.media.recognition.cache_repository import LAYERS
-        layers = {"recognition_" + layer for layer in LAYERS}
-        valid = set(caches) | layers | {"recognition_parse", "tmdb_metadata"}
-        if not isinstance(name, str) or name not in valid | set(CACHE_GROUPS) | {"all"}:
-            raise ValueError("缓存类型无效")
-        names = sorted(valid) if name == "all" else (
-            [member for member in CACHE_GROUPS[name] if member in caches]
-            if name in CACHE_GROUPS else [name])
-        cleared = 0
-        for target in names:
-            if target in layers:
-                cleared += STORE.memory_info(target)["entries"]
-                STORE.envelope_clear(target)
-            elif target.startswith("recognition_"):
-                namespace = target.removeprefix("recognition_")
-                cleared += cache.info(namespace)["entries"]
-                cache.clear(namespace)
-            elif target == "tmdb_metadata":
-                helper = MetaHelper()
-                cleared += helper.cache_info()["entries"]
-                helper.clear_meta_data(include_recognition=False)
-            else:
-                instance = caches[target]
-                cleared += instance.memory_info()["entries"]
-                instance.clear()
-        return cleared
+    caches = _caches()
+    from app.media.recognition.cache_repository import LAYERS
+    layers = {"recognition_" + layer for layer in LAYERS}
+    valid = set(caches) | layers | {"recognition_parse", "tmdb_metadata"}
+    if not isinstance(name, str) or name not in valid | set(CACHE_GROUPS) | {"all"}:
+        raise ValueError("缓存类型无效")
+    names = sorted(valid) if name == "all" else (
+        [member for member in CACHE_GROUPS[name] if member in caches]
+        if name in CACHE_GROUPS else [name])
+    cleared = 0
+    for target in names:
+        if target in layers:
+            cleared += STORE.memory_info(target)["entries"]
+            STORE.envelope_clear(target)
+        elif target.startswith("recognition_"):
+            namespace = target.removeprefix("recognition_")
+            cleared += cache.info(namespace)["entries"]
+            cache.clear(namespace)
+        elif target == "tmdb_metadata":
+            helper = MetaHelper()
+            cleared += helper.cache_info()["entries"]
+            helper.clear_meta_data(include_recognition=False)
+        else:
+            instance = caches[target]
+            cleared += instance.memory_info()["entries"]
+            instance.clear()
+    return cleared

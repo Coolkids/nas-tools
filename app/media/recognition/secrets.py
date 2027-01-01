@@ -8,9 +8,7 @@ import stat
 import tempfile
 from pathlib import Path
 from Crypto.Cipher import AES
-from sqlalchemy import delete, select
-from app.db.models import RECOGNITIONSECRET as SecretRow
-from app.media.recognition.repository import RecognitionRepository
+from app.storage.recognition import SecretRow
 
 
 OPENAI_SECRET = "recognition.openai.api_key"
@@ -79,11 +77,18 @@ def check_permissions(fd, repair, temporary=False):
 
 class SecretManager:
     def __init__(self, repository=None, root=None):
-        self.repository = repository or RecognitionRepository()
+        self._repository = repository
         if root is None:
             from config import Config
             root = Path(Config().get_config_path())
         self.root = Path(root)
+
+    @property
+    def repository(self):
+        if self._repository is None:
+            from app.media.recognition.repository import RecognitionRepository
+            self._repository = RecognitionRepository()
+        return self._repository
 
     def _key(self, create=False, repair=False):
         external = os.environ.get("NASTOOL_RECOGNITION_MASTER_KEY")
@@ -177,7 +182,7 @@ class SecretManager:
             except SecretUnavailable as error:
                 if str(error) != "recognition_master_key_missing":
                     raise
-                if session.execute(select(SecretRow.NAME).where(SecretRow.NAME != name).limit(1)).first():
+                if session.count(SecretRow, {"name": {"$ne": name}}):
                     raise SecretUnavailable(str(error), "其他凭据仍依赖缺失的主密钥，请恢复原 .recognition-master.key。") from None
                 key = self._key(create=True, repair=True)
             cipher = AES.new(key, AES.MODE_GCM, nonce=os.urandom(12))
@@ -212,7 +217,11 @@ class SecretManager:
         except Exception:
             raise SecretUnavailable("recognition_secret_decryption_failed") from None
 
+    def verify_ciphertext(self, document):
+        """离线验收只校验凭据，禁止写回明文或生成新主密钥。"""
+        self._decrypt(document["name"], document["ciphertext"], document["key_id"])
+
     def clear(self, name=OPENAI_SECRET):
         with self.repository.transaction() as (session, _state):
-            session.execute(delete(SecretRow).where(SecretRow.NAME == name))
+            session.remove(SecretRow, {"name": name})
         return self.metadata(name)

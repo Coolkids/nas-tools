@@ -12,7 +12,7 @@
 
 宿主机先准备好可写的配置目录和媒体目录，按实际情况替换示例中的路径与 UID/GID。假设下载目录为 `/srv/media/downloads`、媒体库为 `/srv/media/library`，将 `/srv/media` 整体映射至 `/data`。在 NAS-Tools 中分别填写 `/data/downloads` 和 `/data/library`。已有部署请沿用原容器路径，避免使历史记录、目录授权和下载器路径失效。
 
-持久挂载整个 `/config`。默认 SQLite 部署中的服务配置、令牌记录及整理批次数据依赖此目录，包括 `db/nastools.db` 和 `transfer-tasks.sqlite3`。
+持久挂载整个 `/config`。内置 MongoDB 数据位于 `db/mongodb`，内置 Valkey 数据位于 `cache/valkey`。已有部署需先按[数据库迁移和备份恢复](../docs/database-storage.md)进行离线迁移。
 
 首次启动时，若挂载目录中没有 `config.yaml`，NAS-Tools 会从镜像内的 `config/config.example.yaml` 创建 `/config/config.yaml`。重启和升级不会覆盖已有配置。请勿将模板直接挂载为运行配置。
 
@@ -52,7 +52,7 @@ services:
 
 ## MCP 访问与反向代理
 
-容器内 Nginx 监听 `3010`，将管理接口 `/api/v1/mcp-admin` 交给 Flask，将精确路径 `/mcp` 转发到 `127.0.0.1:3001`。MCP 随后端启动，管理员需在网页启用访问。保留 Flask 默认的 HTTP 端口 `3000`，不要单独映射 3000 或 3001。
+容器内 Nginx 监听 `3010`，将管理接口 `/api/v1/mcp-admin` 交给 FastAPI，将精确路径 `/mcp` 转发到 `127.0.0.1:3001`。MCP 随后端启动，管理员需在网页启用访问。保留 FastAPI 默认的 HTTP 端口 `3000`，不要单独映射 3000 或 3001。
 
 - **本机使用**：将端口映射改为 `127.0.0.1:3010:3010`，从 `http://localhost:3010` 登录，对应的客户端地址为 `http://localhost:3010/mcp`。请统一使用同一主机名。
 - **跨设备使用**：在 HTTPS 反向代理上使用独立域名，代理整个站点，保留外部 Host（含非默认端口）、请求路径和 Authorization，覆盖客户端传入的 X-Forwarded-Proto。限制后端端口仅对可信代理开放。若代理与 NAS-Tools 在同一宿主机上，可使用上面的回环端口映射。

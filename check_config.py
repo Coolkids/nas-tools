@@ -183,6 +183,10 @@ def update_config():
 
     # 已移除站点自动签到配置，升级时一并清除旧字段。
     pt_config = _config.get('pt') or {}
+    # 旧模板中的 builtin 一直回退到 Jackett，升级后显式保存实际选择。
+    if isinstance(pt_config, dict) and pt_config.get('search_indexer') == 'builtin':
+        pt_config['search_indexer'] = 'jackett'
+        overwrite_cofig = True
     if isinstance(pt_config, dict) and 'ptsignin_cron' in pt_config:
         pt_config.pop('ptsignin_cron')
         overwrite_cofig = True
@@ -308,12 +312,6 @@ def update_config():
 
     if not isinstance(_config.get('recognition'), dict):
         _config['recognition'] = {}
-        overwrite_cofig = True
-    if "database" not in _config:
-        _config["database"] = {"type": "sqlite"}
-        overwrite_cofig = True
-    elif isinstance(_config.get("database"), dict) and not _config["database"].get("type"):
-        _config["database"]["type"] = "sqlite"
         overwrite_cofig = True
     merge_recognition_defaults(_config['recognition'], recognition_defaults)
     recognition = _config['recognition']
@@ -571,10 +569,6 @@ def update_config():
                         SyncPath['to'] = os.path.normpath(paths[1])
                     if len(paths) > 2:
                         SyncPath['unknown'] = os.path.normpath(paths[2])
-                    # 相同from的同步目录不能同时开启
-                    if SyncPath['enabled'] == 1:
-                        _dbhelper.check_config_sync_paths(source=SyncPath['from'],
-                                                          enabled=0)
                     _dbhelper.insert_config_sync_path(source=SyncPath['from'],
                                                       dest=SyncPath['to'],
                                                       unknown=SyncPath['unknown'],

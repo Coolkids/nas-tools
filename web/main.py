@@ -1,5 +1,4 @@
 import asyncio
-import base64
 import datetime
 import hashlib
 import io
@@ -19,13 +18,16 @@ from pathlib import Path
 from threading import Lock
 from urllib import parse
 
-from flask import Flask, request, json, make_response, session, send_from_directory, send_file, Response, stream_with_context
-from flask_compress import Compress
-from flask_login import LoginManager, login_user, login_required, current_user, logout_user
+import json
+from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
+from starlette.responses import JSONResponse
+from starlette.middleware.gzip import GZipMiddleware
+from starlette.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
+from web.http import Router, request, attachment, login_user, login_required, current_user, logout_user
 
 import log
 from app.conf import ModuleConf
-from app.db import close_db
 from app.helper import SecurityHelper
 from app.runtime.background import BackgroundBusy
 from app.runtime.lifecycle import runtime
@@ -38,12 +40,13 @@ from app.utils import DomUtils, SystemUtils, ExceptionUtils, StringUtils
 from app.utils.types import *
 from config import PT_TRANSFER_INTERVAL, Config
 from web.action import WebAction
-from web.apiv1 import apiv1_bp
+from web.apiv1 import api
 from web.backend.WXBizMsgCrypt3 import WXBizMsgCrypt
 from web.backend.user import User
 from web.backend.wallpaper import get_login_wallpaper
 from web.backend.web_utils import WebUtils
 from web.security import require_auth
+from web.browser_security import is_same_origin_request as _is_same_origin_request
 
 # 配置文件锁
 ConfigLock = Lock()
@@ -51,7 +54,7 @@ DATABASE_BACKUP_UPLOAD_LIMIT = 100 * 1024 * 1024 * 1024
 
 
 def get_session_secret_key():
-    """Return a stable Flask signing key, creating one beside the config file."""
+    """读取会话签名密钥，首次运行时保存在配置目录。"""
     configured_key = os.environ.get('NASTOOL_SECRET_KEY')
     if configured_key:
         return configured_key
@@ -86,50 +89,8 @@ def get_session_secret_key():
     return secrets.token_hex(32)
 
 
-# Flask 应用
-App = Flask(__name__)
-App.config['JSON_AS_ASCII'] = False
-# 数据库归档采用流式写入磁盘，并单独设置 100 GiB 的应用层大小限制。
-App.config['MAX_CONTENT_LENGTH'] = DATABASE_BACKUP_UPLOAD_LIMIT + 1024 * 1024
-# 服务重启后仍须能够验证会话 Cookie。
-App.secret_key = get_session_secret_key()
-App.permanent_session_lifetime = datetime.timedelta(days=30)
+routes = Router(max_body_size=16 * 1024**2)
 
-# 启用压缩
-Compress(App)
-
-# 登录管理模块
-LoginManager = LoginManager()
-LoginManager.login_view = "login"
-LoginManager.init_app(App)
-
-# API注册
-App.register_blueprint(apiv1_bp, url_prefix="/api/v1")
-
-
-@App.after_request
-def add_header(r):
-    """
-    统一添加Http头，标用缓存，避免Flask多线程+Chrome内核会发生的静态资源加载出错的问题
-    r.headers["Cache-Control"] = "no-cache, no-store, max-age=0"
-    r.headers["Pragma"] = "no-cache"
-    r.headers["Expires"] = "0"
-    """
-    return r
-
-
-@App.teardown_request
-def shutdown_session(exception=None):
-    """
-    请求结束时释放 scoped_session，及时归还连接，避免 SQLite 小连接池耗尽。
-    """
-    close_db()
-
-
-# 定义获取登录用户的方法
-@LoginManager.user_loader
-def load_user(user_id):
-    return User().get(user_id)
 
 def action_login_check(func):
     """
@@ -147,19 +108,19 @@ def action_login_check(func):
 
 
 # 主页面 - SPA 前端已分离至 nas-tools-web，后端仅提供 JSON API
-@App.route("/", methods=["GET"])
+@routes.bind("/", methods=["GET"])
 def index_root():
     return {"code": 0, "message": "NAStool API is running. Frontend should be served separately."}
 
 
-@App.route("/index", methods=["GET"])
+@routes.bind("/index", methods=["GET"])
 def index_health():
     return {"code": 0, "message": "ok"}
 
 
 
 # 壁纸接口（供 Vue 前端使用，无登录要求）
-@App.route('/wallpaper', methods=['GET'])
+@routes.bind('/wallpaper', methods=['GET'])
 def get_wallpaper():
     from web.backend.wallpaper import get_login_wallpaper
     try:
@@ -171,7 +132,7 @@ def get_wallpaper():
 
 
 # JSON 登录接口（供 Vue 前端使用，前后端分离）
-@App.route('/login_json', methods=['POST'])
+@routes.bind('/login_json', methods=['POST'])
 def login_json():
     username = request.form.get('username')
     password = request.form.get('password')
@@ -182,10 +143,6 @@ def login_json():
     if not user_info or not user_info.verify_password(password):
         return {"code": 1, "success": False, "message": "用户名或密码错误"}
     login_user(user_info, remember=remember)
-    session.permanent = remember
-    if not remember:
-        # 清除之前“记住我”登录留下的 Cookie。
-        session['_remember'] = 'clear'
     return {
         "code": 0,
         "success": True,
@@ -199,28 +156,14 @@ def login_json():
 
 
 # JSON 登出接口
-@App.route('/logout_json', methods=['POST'])
+@routes.bind('/logout_json', methods=['POST'])
 def logout_json():
     logout_user()
     return {"code": 0, "success": True, "message": "已退出登录"}
 
 
-# CORS 支持（前后端分离开发模式备用，生产环境由 nginx 同源处理）
-@App.after_request
-def add_cors_headers(r):
-    if request.path.startswith("/api/v1/mcp-admin"):
-        return r
-    origin = request.headers.get('Origin')
-    if origin:
-        r.headers['Access-Control-Allow-Origin'] = origin
-        r.headers['Access-Control-Allow-Credentials'] = 'true'
-        r.headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, DELETE, OPTIONS'
-        r.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-Requested-With'
-    return r
-
-
 # 事件响应
-@App.route('/do', methods=['POST'])
+@routes.bind('/do', methods=['POST'])
 @action_login_check
 def do():
     try:
@@ -236,31 +179,19 @@ def do():
     return WebAction().action(cmd, data)
 
 
-from web.browser_security import is_same_origin_request as _is_same_origin_request
-
-
-from web.recognition_v3 import register_recognition_foundation
-register_recognition_foundation(App, _is_same_origin_request)
-from web.recognition import register_recognition
-register_recognition(App)
-from app.mcp.admin import routes as mcp_admin_routes
-App.register_blueprint(mcp_admin_routes, url_prefix="/api/v1/mcp-admin")
-from web.download_stream import routes as download_routes
-App.register_blueprint(download_routes, url_prefix="/api/v1/downloads")
-
-from web.transfer_tasks import routes as transfer_task_routes
-App.register_blueprint(transfer_task_routes, url_prefix="/api/v1/transfer-tasks")
-
-
-@App.route('/api/v1/database/backups/upload', methods=['POST'])
-@login_required
-def upload_database_backup():
+def check_backup_upload():
     if str(current_user.get_id()) != "0":
         return {"code": 403, "msg": "仅管理员可以上传数据库备份"}, 403
     if not _is_same_origin_request():
         return {"code": 403, "msg": "数据库管理请求缺少有效的同源来源信息"}, 403
     if request.content_length and request.content_length > DATABASE_BACKUP_UPLOAD_LIMIT + 1024 * 1024:
         return {"code": 1, "msg": "上传备份超过服务器允许大小"}, 413
+
+
+@routes.bind('/api/v1/database/backups/upload', methods=['POST'], preflight=check_backup_upload,
+             max_body_size=DATABASE_BACKUP_UPLOAD_LIMIT + 1024 * 1024)
+@login_required
+def upload_database_backup():
     uploaded = request.files.get('file')
     if not uploaded or not uploaded.filename:
         return {"code": 1, "msg": "请选择 ZIP 数据库备份"}, 400
@@ -271,33 +202,21 @@ def upload_database_backup():
     return (result, 201) if result.get("code") == 0 else (result, 400)
 
 
-@App.route('/api/v1/database/backups/<backup_id>/download', methods=['GET'])
+@routes.bind('/api/v1/database/backups/{backup_id}/download', methods=['GET', 'HEAD'])
 @login_required
 def download_database_backup(backup_id):
     if str(current_user.get_id()) != "0":
         return {"code": 403, "msg": "仅管理员可以下载数据库备份"}, 403
     from app.db.maintenance import database_backup_path
-    from app.utils.storage_jobs import STORAGE_JOBS
-
-    lock = STORAGE_JOBS.maintenance_lock(exclusive=False)
-    lock.__enter__()
-    try:
-        artifact = database_backup_path(backup_id)
-        if not artifact:
-            lock.__exit__(None, None, None)
-            return {"code": 404, "msg": "完整数据库备份不存在或已过期"}, 404
-        path, filename = artifact
-        response = send_file(path, as_attachment=True, download_name=filename,
-                             mimetype='application/zip', conditional=True)
-        response.call_on_close(lambda: lock.__exit__(None, None, None))
-        return response
-    except Exception:
-        lock.__exit__(None, None, None)
-        raise
+    artifact = database_backup_path(backup_id)
+    if not artifact:
+        return {"code": 404, "msg": "完整数据库备份不存在或已过期"}, 404
+    path, filename = artifact
+    return attachment(path, download_name=filename, mimetype='application/zip')
 
 
 # 目录事件响应
-@App.route('/dirlist', methods=['POST'])
+@routes.bind('/dirlist', methods=['POST'])
 @login_required
 def dirlist():
     r = ['<ul class="jqueryFileTree" style="display: none;">']
@@ -337,22 +256,22 @@ def dirlist():
         ExceptionUtils.exception_traceback(e)
         r.append('加载路径失败: %s' % str(e))
     r.append('</ul>')
-    return make_response(''.join(r), 200)
+    return PlainTextResponse(''.join(r), 200)
 
 
 # 禁止搜索引擎
-@App.route('/robots.txt', methods=['GET', 'POST'])
+@routes.bind('/robots.txt', methods=['GET', 'POST'])
 def robots():
-    return send_from_directory("", "robots.txt")
+    return FileResponse(Path(__file__).with_name("robots.txt"))
 
 
 # 响应企业微信消息
-@App.route('/wechat', methods=['GET', 'POST'])
+@routes.bind('/wechat', methods=['GET', 'POST'])
 def wechat():
     # 当前在用的交互渠道
     interactive_client = Message().get_interactive_client(SearchType.WX)
     if not interactive_client:
-        return make_response("NAStool没有启用微信交互", 200)
+        return PlainTextResponse("NAStool没有启用微信交互", 200)
     conf = interactive_client.get("config")
     sToken = conf.get('token')
     sEncodingAESKey = conf.get('encodingAESKey')
@@ -381,7 +300,7 @@ def wechat():
             ret, sMsg = wxcpt.DecryptMsg(sReqData, sVerifyMsgSig, sVerifyTimeStamp, sVerifyNonce)
             if ret != 0:
                 log.error("解密微信消息失败 DecryptMsg ret = %s" % str(ret))
-                return make_response("ok", 200)
+                return PlainTextResponse("ok", 200)
             # 解析XML报文
             """
             1、消息格式：
@@ -413,7 +332,7 @@ def wechat():
             # 没的消息类型和用户ID的消息不要
             if not msg_type or not user_id:
                 log.info("收到微信心跳报文...")
-                return make_response("ok", 200)
+                return PlainTextResponse("ok", 200)
             # 解析消息内容
             content = ""
             if msg_type == "event":
@@ -433,16 +352,16 @@ def wechat():
                                                in_from=SearchType.WX,
                                                user_id=user_id,
                                                user_name=user_id)
-            return make_response(content, 200)
+            return PlainTextResponse(content, 200)
         except BackgroundBusy:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
             log.error("微信消息处理发生错误：%s - %s" % (str(err), traceback.format_exc()))
-            return make_response("ok", 200)
+            return PlainTextResponse("ok", 200)
 
 
-@App.errorhandler(BackgroundBusy)
+@routes.errorhandler(BackgroundBusy)
 def background_busy(error):
     return str(error), 503, {"Retry-After": "5"}
 
@@ -476,23 +395,23 @@ def _media_webhook(channel, field=None):
     return 'Ok'
 
 
-@App.route('/plex', methods=['POST'])
+@routes.bind('/plex', methods=['POST'])
 def plex_webhook():
     return _media_webhook("plex", "payload")
 
 
-@App.route('/jellyfin', methods=['POST'])
+@routes.bind('/jellyfin', methods=['POST'])
 def jellyfin_webhook():
     return _media_webhook("jellyfin")
 
 
-@App.route('/emby', methods=['POST'])
+@routes.bind('/emby', methods=['POST'])
 def emby_webhook():
     return _media_webhook("emby", "data")
 
 
 # Telegram消息响应
-@App.route('/telegram', methods=['POST', 'GET'])
+@routes.bind('/telegram', methods=['POST', 'GET'])
 def telegram():
     """
     {
@@ -554,7 +473,7 @@ def telegram():
 
 
 # Synology Chat 消息响应
-@App.route('/synology', methods=['POST', 'GET'])
+@routes.bind('/synology', methods=['POST', 'GET'])
 def synology():
     """Synology Chat消息回调。"""
     interactive_client = Message().get_interactive_client(SearchType.SYNOLOGY)
@@ -582,7 +501,7 @@ def synology():
 
 
 # Slack 消息响应
-@App.route('/slack', methods=['POST'])
+@routes.bind('/slack', methods=['POST'])
 def slack():
     """
     # 消息
@@ -714,7 +633,7 @@ def slack():
 
 
 # Jellyseerr、Overseerr 订阅接口
-@App.route('/subscribe', methods=['POST', 'GET'])
+@routes.bind('/subscribe', methods=['POST', 'GET'])
 @require_auth
 def subscribe():
     """
@@ -756,15 +675,15 @@ def subscribe():
     """
     req_json = request.get_json()
     if not req_json:
-        return make_response("非法请求！", 400)
+        return PlainTextResponse("非法请求！", 400)
     notification_type = req_json.get("notification_type")
     if notification_type not in ["MEDIA_APPROVED", "MEDIA_AUTO_APPROVED"]:
-        return make_response("ok", 200)
+        return PlainTextResponse("ok", 200)
     subject = req_json.get("subject")
     media_type = MediaType.MOVIE if req_json.get("media", {}).get("media_type") == "movie" else MediaType.TV
     tmdbId = req_json.get("media", {}).get("tmdbId")
     if not media_type or not tmdbId or not subject:
-        return make_response("请求参数不正确！", 500)
+        return PlainTextResponse("请求参数不正确！", 500)
     # 添加订阅
     code = 0
     msg = "ok"
@@ -792,20 +711,20 @@ def subscribe():
             Message().send_rss_success_message(in_from=SearchType.API,
                                                media_info=meta_info)
     if code == 0:
-        return make_response("ok", 200)
+        return PlainTextResponse("ok", 200)
     else:
-        return make_response(msg, 500)
+        return PlainTextResponse(msg, 500)
 
 
 # 备份配置文件
-@App.route('/backup', methods=['POST'])
+@routes.bind('/backup', methods=['POST'])
 @login_required
 def backup():
     """旧端点只导出设置；完整业务数据库必须使用 /api/v1/database/backups。"""
     if str(current_user.get_id()) != "0":
-        return make_response("仅管理员可以备份设置", 403)
+        return PlainTextResponse("仅管理员可以备份设置", 403)
     if not _is_same_origin_request():
-        return make_response("备份请求缺少有效的同源来源信息", 403)
+        return PlainTextResponse("备份请求缺少有效的同源来源信息", 403)
     try:
         config_path = Path(Config().get_config_path())
         archive_data = io.BytesIO()
@@ -821,13 +740,13 @@ def backup():
         archive_data.seek(0)
     except Exception as e:
         ExceptionUtils.exception_traceback(e)
-        return make_response("创建备份失败", 400)
-    return send_file(archive_data, mimetype='application/zip', as_attachment=True,
-                     download_name=f"nastools-settings-{time.strftime('%Y%m%d%H%M%S')}.zip")
+        return PlainTextResponse("创建备份失败", 400)
+    return attachment(archive_data, mimetype='application/zip',
+                      download_name=f"nastools-settings-{time.strftime('%Y%m%d%H%M%S')}.zip")
 
 
 # 上传文件到服务器
-@App.route('/upload', methods=['POST'])
+@routes.bind('/upload', methods=['POST'], max_body_size=100 * 1024**2)
 @login_required
 def upload():
     file_path = None
@@ -871,7 +790,7 @@ def upload():
         return {"code": 1, "msg": str(e), "filepath": ""}
 
 
-@App.route('/rss_import_upload', methods=['POST'])
+@routes.bind('/rss_import_upload', methods=['POST'], max_body_size=15 * 1024**2)
 @login_required
 def rss_import_upload():
     """上传订阅导入文件；与通用上传接口隔离，避免使用用户提供的文件名。"""
@@ -893,43 +812,40 @@ def rss_import_upload():
         return {"code": 1, "msg": "上传 Excel 文件失败"}
 
 
-@App.route('/rss_import_template', methods=['GET'])
+@routes.bind('/rss_import_template', methods=['GET'])
 @login_required
 def rss_import_template():
     rss_type = request.args.get('type', 'MOV')
     if rss_type not in ('MOV', 'TV'):
-        return make_response('订阅类型无效', 400)
+        return PlainTextResponse('订阅类型无效', 400)
     filename = '电视剧订阅导入模板.xlsx' if rss_type == 'TV' else '电影订阅导入模板.xlsx'
-    return send_file(
+    return attachment(
         io.BytesIO(WebAction.get_rss_import_template(rss_type)),
-        as_attachment=True,
         download_name=filename,
         mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
     )
 
 
-@App.route('/rss_import_errors/<job_id>.xlsx', methods=['GET'])
+@routes.bind('/rss_import_errors/{job_id}.xlsx', methods=['GET'])
 @login_required
 def rss_import_errors(job_id):
     workbook = WebAction.get_rss_import_error_xlsx(job_id)
     if not workbook:
-        return make_response('没有可导出的错误数据，任务可能已过期', 404)
-    return send_file(
+        return PlainTextResponse('没有可导出的错误数据，任务可能已过期', 404)
+    return attachment(
         io.BytesIO(workbook),
-        as_attachment=True,
         download_name='订阅导入错误数据.xlsx',
         mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
     )
 
 
-@App.route('/ai_recognition_export.xlsx', methods=['GET'])
+@routes.bind('/ai_recognition_export.xlsx', methods=['GET'])
 @login_required
 def ai_recognition_export():
     """导出 AI 识别核对记录。"""
     workbook = WebAction.get_ai_recognition_xlsx(request.args.get('title', ''))
-    return send_file(
+    return attachment(
         io.BytesIO(workbook),
-        as_attachment=True,
         download_name='AI识别核对记录.xlsx',
         mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
     )
@@ -953,7 +869,7 @@ def _recognition_export_extra_filters():
     return values
 
 
-@App.route('/recognition_export.jsonl', methods=['GET'])
+@routes.bind('/recognition_export.jsonl', methods=['GET'])
 @login_required
 def recognition_export_jsonl():
     """Stream the complete five-part recognition records as JSONL."""
@@ -965,7 +881,7 @@ def recognition_export_jsonl():
         if created_to:
             datetime.datetime.strptime(created_to, "%Y-%m-%d")
     except ValueError:
-        return make_response("日期筛选格式应为 YYYY-MM-DD", 400)
+        return PlainTextResponse("日期筛选格式应为 YYYY-MM-DD", 400)
     data = {
         "title": request.args.get("title", ""),
         "source": request.args.get("source", ""),
@@ -979,16 +895,16 @@ def recognition_export_jsonl():
     try:
         data.update(_recognition_export_extra_filters())
     except ValueError:
-        return make_response("识别导出筛选条件无效", 400)
-    response = Response(
-        stream_with_context(WebAction.iter_recognition_jsonl(**data)),
-        mimetype="application/x-ndjson",
+        return PlainTextResponse("识别导出筛选条件无效", 400)
+    response = StreamingResponse(
+        WebAction.iter_recognition_jsonl(**data),
+        media_type="application/x-ndjson",
     )
     response.headers["Content-Disposition"] = "attachment; filename=recognition-records.jsonl"
     return response
 
 
-@App.route('/recognition_export.xlsx', methods=['GET'])
+@routes.bind('/recognition_export.xlsx', methods=['GET'])
 @login_required
 def recognition_export_xlsx():
     """Export the same filtered recognition snapshot in a disk-backed workbook."""
@@ -1000,7 +916,7 @@ def recognition_export_xlsx():
         if created_to:
             datetime.datetime.strptime(created_to, "%Y-%m-%d")
     except ValueError:
-        return make_response("日期筛选格式应为 YYYY-MM-DD", 400)
+        return PlainTextResponse("日期筛选格式应为 YYYY-MM-DD", 400)
     data = {
         "title": request.args.get("title", ""),
         "source": request.args.get("source", ""),
@@ -1014,28 +930,15 @@ def recognition_export_xlsx():
     try:
         data.update(_recognition_export_extra_filters())
     except ValueError:
-        return make_response("识别导出筛选条件无效", 400)
-    return send_file(
+        return PlainTextResponse("识别导出筛选条件无效", 400)
+    return attachment(
         WebAction.get_recognition_xlsx(**data),
-        as_attachment=True,
         download_name="媒体识别记录.xlsx",
         mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 
 
-# base64 模板过滤器
-@App.template_filter('b64encode')
-def b64encode(s):
-    return base64.b64encode(s.encode()).decode()
-
-
-# split 模板过滤器
-@App.template_filter('split')
-def split(string, char, pos):
-    return string.split(char)[pos]
-
-
-@App.route('/img')
+@routes.bind('/img')
 @login_required
 def Img():
     """
@@ -1043,18 +946,46 @@ def Img():
     """
     url = request.args.get('url')
     if not url:
-        return make_response("参数错误", 400)
+        return PlainTextResponse("参数错误", 400)
     # 计算Etag
     etag = hashlib.sha256(url.encode('utf-8')).hexdigest()
     # 检查协商缓存
     if_none_match = request.headers.get('If-None-Match')
     if if_none_match and if_none_match == etag:
-        return make_response('', 304)
+        return PlainTextResponse('', 304)
     # 获取图片数据
     response = Response(
         WebUtils.request_cache(url),
-        mimetype='image/jpeg'
+        media_type='image/jpeg'
     )
-    response.headers.set('Cache-Control', 'max-age=604800')
-    response.headers.set('Etag', etag)
+    response.headers['Cache-Control'] = 'max-age=604800'
+    response.headers['Etag'] = etag
     return response
+
+
+def create_app(lifespan, debug=False):
+    from app.mcp.admin import routes as mcp_admin_routes
+    from web.download_stream import routes as download_routes
+    from web.transfer_tasks import routes as transfer_task_routes
+    from web.recognition_v3 import register_recognition_foundation
+    from web.recognition import register_recognition
+
+    app = FastAPI(title="NAStool API", docs_url="/api/v1/", openapi_url="/api/v1/openapi.json",
+                  redoc_url=None, lifespan=lifespan, debug=debug)
+    app.state.signing_key = get_session_secret_key()
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_fields(_request, error):
+        # 保留客户端使用的 400 响应结构，不将密码等原始输入回显到响应。
+        errors = {str(item["loc"][-1]): item["msg"] for item in error.errors() if item["loc"]}
+        return JSONResponse({"message": "Input payload validation failed", "errors": errors}, 400)
+
+    app.include_router(api, prefix="/api/v1")
+    register_recognition_foundation(app, _is_same_origin_request)
+    register_recognition(app)
+    app.include_router(mcp_admin_routes, prefix="/api/v1/mcp-admin")
+    app.include_router(download_routes, prefix="/api/v1/downloads")
+    app.include_router(transfer_task_routes, prefix="/api/v1/transfer-tasks")
+    app.include_router(routes)
+    return app

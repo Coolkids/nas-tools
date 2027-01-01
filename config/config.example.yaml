@@ -188,10 +188,10 @@ pt:
   pt_monitor_only: true
   # 【下载完成后转移到媒体库的转移模式】：link、copy、softlink、move、rclone、rclonecopy、minio、miniocopy，详情参考顶部说明
   rmt_mode: link
-  #【聚合检索使用的检索器】：jackett、prowlarr、builtin，需要配置jackett或prowlarr对应的配置区域，builtin为内置索引器需要在配置文件目录/sites目录下存入对应的站点配置文件
+  # 聚合检索使用 jackett 或 prowlarr，需配置对应服务。
   # 1、通过微信发送关键字，实时检索下载，发送格式示例：电视剧 西部世界、西部世界第1季、西部世界第1季第2集、西部世界 2022，只会匹配真实名称，命中后会自动下载，使用说明参考：https://github.com/jxxghp/nas-tools/wiki/
   # 2、使用WEB UI中的搜索界面搜索资源，会识别显示真实名称，并显示媒体图片和评分等信息，会同时匹配种子名称跟真实名称
-  search_indexer: builtin
+  search_indexer: jackett
   # 【内建索引器使用的站点】：只有在该站点列表中内建索引器搜索时才会使用
   indexer_sites:
   # 【远程搜索自动择优下载开关】：如开启则微信等渠道搜索后会自动择优选择一项下载，如不开启则需要手工点击进入WEB页面选择下载
@@ -327,3 +327,22 @@ laboratory:
   search_en_title: true
   # 【使用TMDB代理】
   tmdb_proxy: false
+
+# 存储服务独立选择 internal 或 external。使用外部服务时替换对应节点。
+mongodb:
+  mode: internal
+  database: nastools
+  # uri: "mongodb://mongo.lan:27017/?replicaSet=rs0&authSource=admin&tls=true"
+  # username: nastools
+  # password_file: /run/secrets/mongo_password
+  # tls_ca_file: /run/secrets/mongo_ca.pem
+valkey:
+  mode: internal
+  db: 0
+  prefix: "nastool:cache:v2:"
+  # host: valkey.lan
+  # port: 6379
+  # username: nastools
+  # password_file: /run/secrets/valkey_password
+  # tls: true
+  # tls_ca_file: /run/secrets/valkey_ca.pem

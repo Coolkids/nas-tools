@@ -1,4 +1,6 @@
-"""Session-authenticated V3 task, history, SSE and administration endpoints."""
+"""通过浏览器会话访问识别任务、历史、事件流和管理接口。"""
+
+import logging
 
 from dataclasses import asdict
 from functools import wraps
@@ -8,9 +10,8 @@ import math
 import re
 import time
 
-from flask import Blueprint, current_app, request
-from flask_login import current_user
-from werkzeug.exceptions import HTTPException
+from web.http import Router, request, current_user
+from starlette.exceptions import HTTPException
 
 from web.asgi import stream_response
 from web.browser_security import BrowserAPIError, session_route
@@ -27,11 +28,11 @@ from app.media.recognition.tasks import get_task_service, TaskUnavailable
 from app.media.recognition.trace_ipc import get_active_trace
 
 
-routes = Blueprint("recognition", __name__)
+routes = Router()
 
 
 def service():
-    return current_app.extensions.get("recognition_v3_service") or get_task_service()
+    return get_task_service()
 
 
 def history():
@@ -40,7 +41,7 @@ def history():
 
 def store():
     from app.utils.cache_backend import STORE
-    return current_app.extensions.get("recognition_v3_store", STORE)
+    return STORE
 
 
 def actor():
@@ -126,7 +127,7 @@ def browser_error(error):
 @routes.errorhandler(Exception)
 def operation_error(error):
     if isinstance(error, HTTPException):
-        return {"code": "HTTP_ERROR", "message": "请求无法处理"}, error.code
+        return {"code": "HTTP_ERROR", "message": "请求无法处理"}, error.status_code
     if isinstance(error, CleanupConflict):
         return {"code": "IDEMPOTENCY_CONFLICT", "message": "该幂等标识已用于另一项清理请求"}, 409
     if isinstance(error, CleanupConfirmationError):
@@ -153,10 +154,10 @@ def operation_error(error):
         return {"code": "INVALID_ARGUMENT", "message": str(error), "field": error.field}, 400
     if isinstance(error, (ValueError, TypeError)):
         return {"code": "INVALID_ARGUMENT", "message": "请求参数不符合接口要求"}, 400
-    from sqlalchemy.exc import SQLAlchemyError
-    if isinstance(error, SQLAlchemyError) or isinstance(error, RuntimeError) and "maintenance" in str(error):
+    from pymongo.errors import PyMongoError
+    if isinstance(error, PyMongoError) or isinstance(error, RuntimeError) and "maintenance" in str(error):
         return {"code": "STORAGE_UNAVAILABLE", "message": "存储暂时不可用，请稍后重试"}, 503
-    current_app.logger.error("recognition API error: %s", type(error).__name__)
+    logging.getLogger(__name__).error("recognition API error: %s", type(error).__name__)
     return {"code": "INTERNAL_ERROR", "message": "识别请求处理失败"}, 500
 
 
@@ -198,7 +199,7 @@ def events_data(request_id, who, after_seq, limit=100):
     return result
 
 
-@routes.route("/recognitions", methods=["POST"])
+@routes.bind("/recognitions", methods=["POST"])
 @session_route()
 def submit():
     data = body({"title", "secondary_title", "context", "idempotency_key"})
@@ -213,27 +214,27 @@ def submit():
     return accepted(service().submit(input, actor(), idempotency_key=idempotency(data)))
 
 
-@routes.route("/recognitions", methods=["GET"])
+@routes.bind("/recognitions", methods=["GET"])
 @session_route()
 def listing():
     page, size = paging()
     return {"code": 0, **history().listing(actor(), page, size, filters())}
 
 
-@routes.route("/recognitions/stats", methods=["GET"])
+@routes.bind("/recognitions/stats", methods=["GET"])
 @session_route()
 def stats():
     mode = effective_settings(service().settings)["recognition"]["records"]["mode"]
     return {"code": 0, "can_manage": actor() == "0", **history().stats(actor(), mode, filters(False))}
 
 
-@routes.route("/recognitions/<request_id>", methods=["GET"])
+@routes.bind("/recognitions/{request_id}", methods=["GET"])
 @session_route()
 def detail(request_id):
     return {"code": 0, **read_detail(request_id, actor())}
 
 
-@routes.route("/recognitions/<request_id>/events", methods=["GET"])
+@routes.bind("/recognitions/{request_id}/events", methods=["GET"])
 @session_route()
 def events(request_id):
     if set(request.args)-{"after_seq", "limit"}:
@@ -242,7 +243,7 @@ def events(request_id):
     return {"code": 0, **events_data(request_id, actor(), after, integer(request.args.get("limit"), 100, 1, 200))}
 
 
-@routes.route("/recognitions/<request_id>/candidates", methods=["GET"])
+@routes.bind("/recognitions/{request_id}/candidates", methods=["GET"])
 @session_route()
 def candidates(request_id):
     if set(request.args)-{"page", "page_size"}:
@@ -258,7 +259,7 @@ def candidates(request_id):
     return {"code": 0, **result}
 
 
-@routes.route("/recognitions/<request_id>/cancel", methods=["POST"])
+@routes.bind("/recognitions/{request_id}/cancel", methods=["POST"])
 @session_route()
 def cancel(request_id):
     identifier(request_id)
@@ -266,7 +267,7 @@ def cancel(request_id):
     return accepted(service().cancel(request_id, actor()))
 
 
-@routes.route("/recognitions/<request_id>/retry", methods=["POST"])
+@routes.bind("/recognitions/{request_id}/retry", methods=["POST"])
 @session_route()
 def retry(request_id):
     identifier(request_id)
@@ -274,7 +275,7 @@ def retry(request_id):
     return accepted(service().retry(request_id, actor(), bypass_identity_cache=data.get("bypass_identity_cache", False), idempotency_key=idempotency(data)))
 
 
-@routes.route("/recognitions/<request_id>/confirm", methods=["POST"])
+@routes.bind("/recognitions/{request_id}/confirm", methods=["POST"])
 @session_route(administrator=True)
 def confirm(request_id):
     parent = read_detail(request_id, actor())
@@ -302,7 +303,7 @@ def frame(event, data, seq=None):
     return (f"id: {seq}\n" if seq is not None else "")+f"event: {event}\ndata: "+json.dumps(data, ensure_ascii=False, separators=(",", ":"))+"\n\n"
 
 
-@routes.route("/recognitions/<request_id>/stream", methods=["GET"])
+@routes.bind("/recognitions/{request_id}/stream", methods=["GET"])
 @session_route()
 def stream(request_id):
     if set(request.args)-{"after_seq"}:
@@ -312,14 +313,11 @@ def stream(request_id):
     initial = read_detail(request_id, who)
     if start_seq > initial["last_seq"]:
         raise BrowserAPIError("EVENT_CURSOR_AHEAD", "事件游标超出当前记录范围", 409)
-    heartbeat = max(.05, float(current_app.config.get("RECOGNITION_SSE_HEARTBEAT_SECONDS", 15)))
-    poll = max(.01, float(current_app.config.get("RECOGNITION_SSE_POLL_SECONDS", .25)))
-
-    app = current_app._get_current_object()
+    heartbeat = 15
+    poll = .25
 
     def read_page(after_seq):
-        with app.app_context():
-            return events_data(request_id, who, after_seq, 200)
+        return events_data(request_id, who, after_seq, 200)
 
     async def native(resources):
         cursor = start_seq
@@ -333,8 +331,7 @@ def stream(request_id):
                 yield frame("unavailable", {"code": error.code, "message": error.message})
                 return
             except Exception as error:
-                with app.app_context():
-                    value, _status = operation_error(error)
+                value, _status = operation_error(error)
                 yield frame("unavailable", value)
                 return
             if page["reset_required"]:
@@ -356,7 +353,7 @@ def stream(request_id):
     return stream_response(native)
 
 
-@routes.route("/recognition-settings", methods=["GET", "PUT"])
+@routes.bind("/recognition-settings", methods=["GET", "PUT"])
 @session_route(administrator=True)
 def settings():
     from app.media.recognition.settings_service import get_settings, save_settings
@@ -368,7 +365,7 @@ def settings():
     return {"code": 0, **result}, 200, {"Cache-Control": "private, no-store"}
 
 
-@routes.route("/recognition-settings/openai/credential", methods=["PUT"])
+@routes.bind("/recognition-settings/openai/credential", methods=["PUT"])
 @session_route(administrator=True)
 def credential():
     from app.media.recognition.settings_service import save_openai_secret
@@ -377,7 +374,7 @@ def credential():
                                            data.get("expected_version"), data.get("patch"))}
 
 
-@routes.route("/recognition-settings/openai/test", methods=["POST"])
+@routes.bind("/recognition-settings/openai/test", methods=["POST"])
 @session_route(administrator=True)
 def test_openai():
     from app.media.recognition.settings_service import test_openai_connection
@@ -385,7 +382,7 @@ def test_openai():
     return {"code": 0, **test_openai_connection(data.get("options"), data.get("api_key"), data.get("expected_version"))}
 
 
-@routes.route("/recognition-records/cleanup/preview", methods=["POST"])
+@routes.bind("/recognition-records/cleanup/preview", methods=["POST"])
 @session_route(administrator=True)
 def cleanup_preview():
     data = body({"scope"})
@@ -393,7 +390,7 @@ def cleanup_preview():
     return {"code": 0, **CleanupService(service().repository, root=service().root).preview(actor(), data.get("scope", "expired"), config["recognition"]["records"]["cleanup"])}
 
 
-@routes.route("/recognition-records/cleanup", methods=["POST"])
+@routes.bind("/recognition-records/cleanup", methods=["POST"])
 @session_route(administrator=True)
 def cleanup_submit():
     data = body({"scope", "confirmation_token", "idempotency_key"})
@@ -401,7 +398,7 @@ def cleanup_submit():
         idempotency(data), scope=data.get("scope", "expired"))}, 202
 
 
-@routes.route("/recognition-records/cleanup/jobs/<job_id>", methods=["GET"])
+@routes.bind("/recognition-records/cleanup/jobs/{job_id}", methods=["GET"])
 @session_route(administrator=True)
 def cleanup_job(job_id):
     if not re.fullmatch(r"[0-9a-f]{64}", job_id):
@@ -412,7 +409,7 @@ def cleanup_job(job_id):
     return {"code": 0, **result}
 
 
-@routes.route("/recognition-records/cleanup/jobs/<job_id>/resume", methods=["POST"])
+@routes.bind("/recognition-records/cleanup/jobs/{job_id}/resume", methods=["POST"])
 @session_route(administrator=True)
 def cleanup_resume(job_id):
     body(set())
@@ -423,13 +420,13 @@ def cache_view():
     return CacheView(store(), service().repository, effective_settings(service().settings))
 
 
-@routes.route("/recognition-cache/stats", methods=["GET"])
+@routes.bind("/recognition-cache/stats", methods=["GET"])
 @session_route(administrator=True)
 def cache_stats():
     return {"code": 0, **cache_view().stats()}
 
 
-@routes.route("/recognition-cache/entries", methods=["GET"])
+@routes.bind("/recognition-cache/entries", methods=["GET"])
 @session_route(administrator=True)
 def cache_entries():
     if set(request.args)-{"layer", "key", "search", "page", "page_size"}:
@@ -469,19 +466,19 @@ def cache_operation(operation, data, retry_of=None):
     return accepted(service().enqueue(input, actor(), operation=operation, retry_of=retry_of, idempotency_key=idem))
 
 
-@routes.route("/recognition-cache/refresh", methods=["POST"])
+@routes.bind("/recognition-cache/refresh", methods=["POST"])
 @session_route(administrator=True)
 def cache_refresh():
     return cache_operation("refresh", body({"layer", "cache_key", "expected_version", "idempotency_key"}))
 
 
-@routes.route("/recognition-cache/invalidate", methods=["POST"])
+@routes.bind("/recognition-cache/invalidate", methods=["POST"])
 @session_route(administrator=True)
 def cache_invalidate():
     return cache_operation("invalidate", body({"layer", "cache_key", "expected_version", "idempotency_key"}))
 
 
-@routes.route("/recognition-cache/refresh-jobs", methods=["GET"])
+@routes.bind("/recognition-cache/refresh-jobs", methods=["GET"])
 @session_route(administrator=True)
 def cache_jobs():
     if set(request.args)-{"page", "page_size"}:
@@ -490,7 +487,7 @@ def cache_jobs():
     return {"code": 0, **cache_view().jobs(actor(), page, size)}
 
 
-@routes.route("/recognition-cache/refresh-jobs/<job_id>", methods=["GET"])
+@routes.bind("/recognition-cache/refresh-jobs/{job_id}", methods=["GET"])
 @session_route(administrator=True)
 def cache_job(job_id):
     identifier(job_id)
@@ -500,7 +497,7 @@ def cache_job(job_id):
     return {"code": 0, **value}
 
 
-@routes.route("/recognition-cache/refresh-jobs/<job_id>/retry", methods=["POST"])
+@routes.bind("/recognition-cache/refresh-jobs/{job_id}/retry", methods=["POST"])
 @session_route(administrator=True)
 def cache_retry(job_id):
     data = body({"idempotency_key"})
@@ -519,4 +516,4 @@ def cache_retry(job_id):
 
 
 def register_recognition(app):
-    app.register_blueprint(routes, url_prefix="/api/v1/media")
+    app.include_router(routes, prefix="/api/v1/media")

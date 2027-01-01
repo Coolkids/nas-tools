@@ -4,7 +4,6 @@ import time
 from threading import Lock
 
 import log
-from app.db import close_db
 from app.runtime.background import BackgroundBusy
 from app.runtime.lifecycle import BackgroundLane
 from app.utils.torrent import Torrent
@@ -56,7 +55,6 @@ def _resolve(name):
     except Exception as error:
         log.error(f"识别下载任务失败：{error}")
     finally:
-        close_db()
         with _lock:
             _pending.pop(name, None)
             # 保留识别期间下载入口传入的已确认结果。

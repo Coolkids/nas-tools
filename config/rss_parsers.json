@@ -1,0 +1,47 @@
+[
+  {
+    "id": 1,
+    "name": "通用",
+    "type": "XML",
+    "format": "{\n    \"list\": \"//channel/item\",\n    \"item\": {\n        \"title\": {\n            \"path\": \".//title/text()\"\n        },\n        \"enclosure\": {\n            \"path\": \".//enclosure[@type='application/x-bittorrent']/@url\"\n        },\n        \"link\": {\n            \"path\": \".//link/text()\"\n        },\n        \"date\": {\n            \"path\": \".//pubDate/text()\"\n        },\n        \"description\": {\n            \"path\": \".//description/text()\"\n        },\n        \"size\": {\n            \"path\": \".//link/@length\"\n        }\n    }\n}",
+    "params": "",
+    "note": "",
+    "sysdef": "Y"
+  },
+  {
+    "id": 2,
+    "name": "蜜柑计划",
+    "type": "XML",
+    "format": "{\n    \"list\": \"//channel/item\",\n    \"item\": {\n        \"title\": {\n            \"path\": \".//title/text()\"\n        },\n        \"enclosure\": {\n            \"path\": \".//enclosure[@type='application/x-bittorrent']/@url\"\n        },\n        \"link\": {\n            \"path\": \"link/text()\",\n            \"namespaces\": \"https://mikanani.me/0.1/\"\n        },\n        \"date\": {\n            \"path\": \"pubDate/text()\",\n            \"namespaces\": \"https://mikanani.me/0.1/\"\n        },\n        \"description\": {\n            \"path\": \".//description/text()\"\n        },\n        \"size\": {\n            \"path\": \".//enclosure[@type='application/x-bittorrent']/@length\"\n        }\n    }\n}",
+    "params": "",
+    "note": "",
+    "sysdef": "Y"
+  },
+  {
+    "id": 3,
+    "name": "TMDB电影片单",
+    "type": "JSON",
+    "format": "{\n    \"list\": \"$.items\",\n    \"item\": {\n        \"title\": {\n            \"path\": \"title\"\n        },\n        \"year\": {\n            \"path\": \"release_date\"\n        },\n        \"type\": {\n            \"value\": \"movie\"\n        }\n    }\n}",
+    "params": "api_key={TMDBKEY}&language=zh-CN",
+    "note": "",
+    "sysdef": "Y"
+  },
+  {
+    "id": 4,
+    "name": "TMDB电视剧片单",
+    "type": "JSON",
+    "format": "{\n    \"list\": \"$.items\",\n    \"item\": {\n        \"title\": {\n            \"path\": \"name\"\n        },\n        \"year\": {\n            \"path\": \"first_air_date\"\n        },\n        \"type\": {\n            \"value\": \"tv\"\n        }\n    }\n}",
+    "params": "api_key={TMDBKEY}&language=zh-CN",
+    "note": "",
+    "sysdef": "Y"
+  },
+  {
+    "id": 5,
+    "name": "Nyaa",
+    "type": "XML",
+    "format": "{\n    \"list\": \"//channel/item\",\n    \"item\": {\n    \"title\": {\n        \"path\": \".//title/text()\"\n    },\n    \"enclosure\": {\n         \"path\": \".//link/text()\"\n    },\n    \"link\": {\n        \"path\": \".//guid/text()\"\n    },\n    \"date\": {\n        \"path\": \".//pubDate/text()\"\n    },\n    \"description\": {\n        \"path\": \".//description/text()\"\n    },\n    \"size\": {\n        \"path\": \"size/text()\",\n        \"namespaces\": \"https://nyaa.si/xmlns/nyaa\"\n    }\n    }\n}",
+    "params": "",
+    "note": "",
+    "sysdef": "Y"
+  }
+]

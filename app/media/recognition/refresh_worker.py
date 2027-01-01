@@ -22,7 +22,7 @@ from app.media.recognition.runtime import get_runtime, ResourceBusy
 from app.media.recognition.tmdb_client import TMDBClient, TMDBRequestError
 from app.media.recognition.trace import Trace
 from app.utils.cache_backend import STORE
-from app.utils.storage_jobs import STORAGE_JOBS
+from app.media.recognition.admission import gate
 
 
 _workers, _workers_lock = weakref.WeakSet(), RLock()
@@ -87,7 +87,7 @@ class RefreshWorker:
         result["configured_backend"] = backend["configured_backend"]
         from app.media.recognition import records
         paused = refresh_paused(self.store)
-        if paused or backend["maintenance"] or records._recognition_paused or STORAGE_JOBS.maintenance_gate("database"):
+        if paused or backend["maintenance"] or records._recognition_paused or gate():
             result.update(effective_enabled=False, reason="storage_maintenance")
         elif backend["restart_required"]:
             result.update(effective_enabled=False, reason="backend_change_pending")
@@ -315,11 +315,11 @@ def sync_schedule(scheduler=None, *, settings=None, store=None):
     if scheduler is None:
         from app.scheduler import Scheduler
         scheduler = Scheduler().SCHEDULER
-    if scheduler is None or STORAGE_JOBS.maintenance_gates():
+    if scheduler is None or gate():
         return
     worker = RefreshWorker(settings, store=store)
     config, caps = worker.config(), worker.capabilities()
-    requested = caps["requested_enabled"] and caps["cache_enabled"] and caps["configured_backend"] != "memory"
+    requested = caps["requested_enabled"] and caps["cache_enabled"]
     for identity in ("recognition_hot_refresh", "recognition_hot_refresh_control"):
         enabled = caps["effective_enabled"] if identity == "recognition_hot_refresh" else requested
         if enabled:

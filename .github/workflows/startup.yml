@@ -26,12 +26,25 @@ jobs:
           python-version: "3.14"
       - name: 安装锁定的生产依赖
         run: uv sync --locked --no-dev
+      - name: 准备启动校验使用的独立存储
+        run: |
+          docker run -d --name nastools-mongo -p 127.0.0.1:27017:27017 mongo:9.0.9-resolute --replSet rs0 --bind_ip_all
+          docker run -d --name nastools-valkey -p 127.0.0.1:6379:6379 valkey/valkey:8
+          .venv/bin/python - <<'PYTHON'
+          from pymongo import MongoClient
+          with MongoClient("mongodb://127.0.0.1:27017/?directConnection=true") as client:
+              client.admin.command("replSetInitiate", {"_id": "rs0", "members": [{"_id": 0, "host": "localhost:27017"}]})
+          PYTHON
       - name: 启动服务并检查健康接口
         shell: bash
         run: |
           export NASTOOL_CONFIG="$RUNNER_TEMP/nastool/config.yaml"
           mkdir -p "$(dirname "$NASTOOL_CONFIG")"
           sed "s/^  web_host:.*/  web_host: '127.0.0.1'/" config/config.example.yaml > "$NASTOOL_CONFIG"
+          sed -i -e 's/^  mode: internal/  mode: external/' \
+            -e '/^mongodb:$/a\  uri: "mongodb://127.0.0.1:27017/?replicaSet=rs0"' \
+            -e '/^valkey:$/a\  host: 127.0.0.1' "$NASTOOL_CONFIG"
+          .venv/bin/python -m app.storage.ready
           .venv/bin/python -u run.py &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true' EXIT

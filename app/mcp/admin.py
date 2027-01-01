@@ -2,12 +2,11 @@
 import re
 import secrets
 import time
-from flask import Blueprint, request, session
-from app.mcp.access import SCOPES, TOOL_SCOPES, active, audit, issue, public, transaction, validate_scopes
-from app.db.models import McpService, McpToken, McpAudit
+from web.http import Router, request, session
+from app.mcp.access import SCOPES, TOOL_SCOPES, active, audit, issue, public, validate_scopes
 from web.browser_security import BrowserAPIError, session_route
 
-routes = Blueprint("mcp_admin", __name__)
+routes = Router()
 
 
 def expiration(days, now):
@@ -27,7 +26,7 @@ def denied(error):
     return {"message": error.message}, error.status
 
 
-@routes.route("", methods=["GET", "POST"], strict_slashes=False)
+@routes.bind("", methods=["GET", "POST"])
 @session_route(administrator=True)
 def manage():
     from app.mcp import plan as mcp_plan, batch as mcp_batch
@@ -41,10 +40,10 @@ def manage():
     origin = f"{scheme}://{request.host.lower()}"
     if request.method == "GET":
         csrf = session.setdefault("mcp_csrf", secrets.token_hex(24))
-        with transaction(read_only=True) as db:
-            service = db.get(McpService, 1)
-            tokens = db.query(McpToken).order_by(McpToken.created.desc()).all()
-            logs = db.query(McpAudit).order_by(McpAudit.id.desc()).limit(50)
+        with mcp_plan.store() as db:
+            service = db.get("mcp_service", 1)
+            tokens = db.rows("mcp_token", order=[("created", -1)])
+            logs = db.rows("mcp_audit", order=[("_id", -1)], limit=50)
             return dict(enabled=bool(service and service.enabled), running=running(),
                         origin=service.origin if service else origin, current=origin,
                         csrf=csrf, roots=mcp_plan.roots(), batches=mcp_batch.pending(), scopes=SCOPES, tools=TOOL_SCOPES, tokens=[public(t) for t in tokens],
@@ -59,25 +58,26 @@ def manage():
     action = data.get("action")
     now = int(time.time())
     try:
-        with transaction() as db:
+        with mcp_plan.store(write=action not in ("report", "refresh")) as db:
             if action in ("enable", "disable"):
-                db.merge(McpService(id=1, origin=origin, enabled=int(action == "enable")))
+                db.update("mcp_service", {"_id": 1}, dict(id=1, origin=origin, enabled=int(action == "enable")), upsert=True)
                 audit(db, "启用服务" if action == "enable" else "停用服务", "成功")
             elif action in ("approve_batch", "cancel_batch", "pause_batch"):
-                owner = mcp_batch.decide(data.get("id"), action)
+                if not isinstance(data.get("id"), str):
+                    raise ValueError("批次编号无效")
+                owner = mcp_batch.decide(data["id"], action)
                 verb = {"approve_batch": "批准", "cancel_batch": "取消", "pause_batch": "暂停"}[action]
                 audit(db, verb + "整理批次", "成功", owner)
             elif action == "grant_root":
                 key = data.get("owner")
-                token = db.get(McpToken, key) if isinstance(key, str) else None
+                token = db.get("mcp_token", key) if isinstance(key, str) else None
                 if (not active(token)
                         or "organize:preview" not in token.scopes.split(",")):
                     raise ValueError("请选择有整理预览权限的有效令牌")
                 mcp_plan.grant_paths(key, [data.get("path")], "organize:write" in token.scopes.split(","))
                 audit(db, "授权整理来源", "成功", key)
             elif action == "revoke_root":
-                with mcp_plan.store(True) as plans:
-                    plans.execute("DELETE FROM mcp_roots WHERE id=?", (data.get("id"),))
+                db.delete("mcp_roots", {"id": str(data.get("id"))})
                 audit(db, "取消目录授权", "成功")
             elif action == "create":
                 scopes = data.get("scopes")
@@ -90,7 +90,7 @@ def manage():
                 key = data.get("id")
                 if not isinstance(key, str):
                     raise ValueError("令牌编号无效")
-                token = db.get(McpToken, key, with_for_update=True)
+                token = db.get("mcp_token", key)
                 if not token or token.owner != "0" or token.revoked:
                     raise ValueError("该令牌已撤销或不存在")
                 if not active(token) and action != "revoke" and not (action == "update" and "days" in data):
@@ -104,9 +104,8 @@ def manage():
                     expires = token.expires
                     if action == "update" and "days" in data:
                         expires = expiration(data["days"], now)
-                    changed = db.query(McpToken).filter_by(
-                        id=key, revoked=None, scopes=token.scopes, expires=token.expires
-                    ).update({"scopes": ",".join(sorted(set(new))), "expires": expires})
+                    changed = db.update("mcp_token", dict(_id=key, revoked=None, scopes=token.scopes,
+                                        expires=token.expires), {"scopes": ",".join(sorted(set(new))), "expires": expires})
                     if not changed:
                         raise ValueError("令牌已变化，请刷新页面")
                     if "organize:preview" in new:
@@ -118,7 +117,7 @@ def manage():
                             mcp_plan.check_writable(key)
                     audit(db, "修改令牌", "成功", key)
                 else:
-                    changed = db.query(McpToken).filter_by(id=key, revoked=None, scopes=token.scopes).update({"revoked": now})
+                    changed = db.update("mcp_token", dict(_id=key, revoked=None, scopes=token.scopes), {"revoked": now})
                     if not changed:
                         raise ValueError("令牌已失效")
                     audit(db, "轮换令牌" if action == "rotate" else "撤销令牌", "成功", key)

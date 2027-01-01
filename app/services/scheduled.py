@@ -84,7 +84,6 @@ async def _serial(reference, resources, worker, *args, **kwargs):
 _MAINTENANCE = (
     "app.helper.meta_helper:MetaHelper.save_meta_data",
     "app.helper.meta_helper:MetaHelper.delete_unknown_meta",
-    "app.db.main_db:MainDb.wal_checkpoint",
     "app.scheduler:Scheduler.refresh_database_statistics",
     "app.scheduler:Scheduler.cleanup_expired_recognition_records",
     "app.scheduler:Scheduler.cleanup_expired_transfer_history",
@@ -122,11 +121,7 @@ class HybridExecutor(ThreadPoolExecutor):
 
     async def _worker(self, func, *args):
         def invoke():
-            from app.db import close_db
-            try:
-                return func(*args)
-            finally:
-                close_db()
+            return func(*args)
 
         # RSS 后处理还可能同步调用搜索，不能与搜索解析共用一个线程池。
         return await asyncio.get_running_loop().run_in_executor(self._pool, invoke)

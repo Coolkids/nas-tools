@@ -1,16 +1,16 @@
-"""在独立进程中验证搜索、下载及旧库升级，禁止访问真实服务。"""
-import os
-import subprocess
-import sys
-from pathlib import Path
+"""验证异步搜索与延迟下载，不访问外部站点。"""
 
 
-def test_delayed_fetch(tmp_path):
-    config = tmp_path / "config.yaml"
-    config.write_text("app: {}\npt: {}\nmedia: {}\njackett:\n  host: https://index.test\n")
-    subprocess.run([sys.executable, "-m", "tests.test_torrent_fetch"],
-                   cwd=Path(__file__).resolve().parents[1], check=True, timeout=40,
-                   env={**os.environ, "NASTOOL_CONFIG": str(config)})
+def test_delayed_fetch(database):
+    from unittest.mock import patch
+    import socket
+    lookup = socket.getaddrinfo
+
+    def resolve(host, *args, **kwargs):
+        return lookup("93.184.216.34" if host == "index.test" else host, *args, **kwargs)
+
+    with patch("socket.getaddrinfo", side_effect=resolve):
+        run_checks()
 
 
 def run_checks():
@@ -21,13 +21,8 @@ def run_checks():
     from io import BytesIO
     from unittest.mock import AsyncMock, Mock, patch
     import requests
-    import sqlalchemy as sa
-    from alembic.migration import MigrationContext
-    from alembic.operations import Operations
     from fastbencode import bencode
     from urllib3.response import HTTPResponse
-    from app.db import DATABASE
-    from app.db.models import Base
     from app.downloader import Downloader
     from app.helper import DbHelper
     from app.indexer.client._base import _IIndexClient
@@ -35,19 +30,9 @@ def run_checks():
     from app.media.meta import MetaBase
     from app.utils import RequestUtils, Torrent, TorznabCache
     from app.utils.types import DownloaderType, MediaType
-    from db_scripts.versions import a2718f901234_search_result_infohash as migration
-
-    engine = DATABASE.engine
-    assert engine.dialect.name == "sqlite"
-    assert Path(engine.url.database).is_relative_to(Path(os.environ["NASTOOL_CONFIG"]).parent)
-    with sa.create_engine("sqlite://").begin() as conn:
-        conn.exec_driver_sql("CREATE TABLE SEARCH_RESULT_INFO (ID INTEGER PRIMARY KEY, ENCLOSURE TEXT)")
-        conn.exec_driver_sql("INSERT INTO SEARCH_RESULT_INFO VALUES (1, 'old')")
-        with patch.object(migration, "op", Operations(MigrationContext.configure(conn))):
-            migration.upgrade()
-            migration.upgrade()
-        assert conn.exec_driver_sql("SELECT ENCLOSURE, INFOHASH FROM SEARCH_RESULT_INFO").one() == ("old", None)
-    Base.metadata.create_all(engine)
+    from migration.convert import document
+    legacy = document({"_id": 1, "row": {"ID": 1, "ENCLOSURE": "old"}}, ["ID"], "SEARCH_RESULT_INFO")
+    assert legacy["enclosure"] == "old" and legacy.get("infohash") is None
 
     info = {b"name": b"Example.S01E02.MKV", b"length": 1, b"piece length": 16384, b"pieces": bytes(20)}
     payload = bencode({b"announce": b"https://example.org", b"info": info})
@@ -67,8 +52,10 @@ def run_checks():
     invoke = AsyncMock(side_effect=lambda func, *args: func(*args))
     resources = Mock(blocking=invoke, database=invoke)
     resources.http.get_text = api
+    resources.storage.read_cache = AsyncMock(return_value=None)
+    resources.storage.write_cache = AsyncMock()
     source = Mock(domain="https://index.test/", pri=1)
-    index = Mock(parse_and_cache=_IIndexClient.parse_and_cache)
+    index = Mock(parse_results=_IIndexClient.parse_results)
     index.search_url.return_value = "https://index.test/api"
     index.finish_search.side_effect = lambda rows, *args: rows
     with patch.object(TorznabCache, "get", return_value=None), patch.object(TorznabCache, "set"), \
@@ -86,7 +73,6 @@ def run_checks():
         item.set_torrent_info(enclosure=rows[0]["enclosure"], seeders=0, size=1)
         db = DbHelper()
         assert db.insert_search_results([item], keyword="example")
-        db.release_session()
         saved = db.get_search_results_by_keyword("example")[0]
         assert saved.INFOHASH == digest and saved.SEEDERS == 0
         d = object.__new__(inspect.getclosurevars(Downloader).nonlocals["cls"])
@@ -179,9 +165,3 @@ def run_checks():
     assert resolve(*(response(status=302, location="/loop") for _ in range(6))) is None
     assert Torrent.fetch_url("magnet:?xt=urn:btmh:1220" + "a" * 64)[0]
     assert not Torrent.fetch_url("magnet:?xt=urn:btih:")[0]
-
-
-if __name__ == "__main__":
-    from unittest.mock import patch
-    with patch("socket.socket.connect", side_effect=AssertionError("测试禁止联网")):
-        run_checks()

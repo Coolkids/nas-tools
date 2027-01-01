@@ -34,44 +34,46 @@ class Attachment(BaseModel):
     destination: str | None = None
 
 
+OPEN_STATES = ["waiting", "approved", "running", "pausing", "paused", "cancelling"]
+
+
 def receipt(db, batch):
-    row = db.execute("SELECT id,plan,state,version,scope FROM mcp_batches WHERE id=?", (batch,)).fetchone()
-    return dict(**dict(row), items=[dict(r) for r in db.execute(
-        "SELECT file,source,target,mode,size,state,message FROM mcp_actions WHERE batch=? ORDER BY rowid", (batch,))])
+    row = db.first("mcp_batches", {"id": batch})
+    result = {k: row[k] for k in ("id", "plan", "state", "version", "scope")}
+    result["items"] = db.find("mcp_actions", {"batch": batch}, order=[("cursor", 1)],
+                              fields=["file", "source", "target", "mode", "size", "state", "message"])
+    return result
 
 
 def pending():
     with store() as db:
-        return [dict(**receipt(db, r["id"]), owner=r["owner"]) for r in db.execute(
-            """SELECT id,owner FROM mcp_batches
-               ORDER BY (state IN ('waiting','approved','running','pausing','paused','cancelling')) DESC,
-                        rowid DESC LIMIT 20""")]
+        return [dict(receipt(db, r["id"]), owner=r["owner"])
+                for r in db.recent("mcp_batches", {}, OPEN_STATES, 20)]
 
 
 def decide(batch, action):
     with store(True) as db:
-        row = db.execute("SELECT * FROM mcp_batches WHERE id=?", (batch,)).fetchone()
+        row = db.first("mcp_batches", {"id": batch})
         states = {"approve_batch": ("waiting", "paused"), "pause_batch": ("running",),
                   "cancel_batch": ("waiting", "approved", "running", "paused")}
         if not row or row["state"] not in states[action]:
             raise Review("批次状态已变化，请刷新")
         if action == "approve_batch":
             access(db, {"key": row["owner"]}, row["plan"])
-            db.execute("UPDATE mcp_batches SET state='approved',approved=? WHERE id=?", (time.time(), batch))
+            db.change("mcp_batches", {"id": batch}, dict(state="approved", approved=time.time()))
         elif action == "pause_batch":
-            db.execute("UPDATE mcp_batches SET state='pausing' WHERE id=?", (batch,))
+            db.change("mcp_batches", {"id": batch}, {"state": "pausing"})
         else:
             state = "cancelling" if row["state"] == "running" else "cancelled"
-            db.execute("UPDATE mcp_batches SET state=? WHERE id=?", (state, batch))
-            db.execute("UPDATE mcp_actions SET state='cancelled' WHERE batch=? AND state='queued'", (batch,))
+            db.change("mcp_batches", {"id": batch}, {"state": state})
+            db.change("mcp_actions", {"batch": batch, "state": "queued"}, {"state": "cancelled"})
         return row["owner"]
 
 
 def sidecars(client, plan, fid):
     with store() as db:
         root = Path(access(db, client, plan)["path"])
-        main = db.execute("SELECT path FROM mcp_files WHERE plan=? AND id=? AND status='done'",
-                          (plan, fid)).fetchone()
+        main = db.first("mcp_files", {"plan": plan, "id": fid, "status": "done"})
         if not main:
             raise Review("主媒体尚未完成")
     path = checked(root / main["path"], root)
@@ -94,9 +96,10 @@ def attachment_paths(root, main, request, db, plan):
     if not name or Path(name).name != name or name.startswith(".") or Path(name).suffix.lower() not in SIDECARS:
         raise Review("只允许指定同目录的单个字幕、图片或资料文件名")
     if request.action == "restore":
-        old = db.execute("""SELECT a.* FROM mcp_actions a JOIN mcp_batches b ON b.id=a.batch
-            WHERE b.plan=? AND a.file=? AND a.mode='QUARANTINE' AND a.state='done' AND a.target=?""",
-            (plan, main["id"], str(root / ".mcp-quarantine" / name))).fetchone()
+        batches = db.find("mcp_batches", {"plan": plan}, fields=["id"])
+        old = db.first("mcp_actions", {"batch": {"$in": [r["id"] for r in batches]}, "file": main["id"],
+                                      "mode": "QUARANTINE", "state": "done",
+                                      "target": str(root / ".mcp-quarantine" / name)}, [("cursor", -1)])
         if not old:
             raise Review("未找到对应的隔离回执")
         source, target = Path(old["target"]), Path(old["source"])
@@ -137,7 +140,7 @@ def propose(client, plan, version, ids, nonce, attachment=None):
     digest = hashlib.sha256(json.dumps([plan, version, ids, attachment and attachment.model_dump()],
                                        sort_keys=True).encode()).hexdigest()
     with store(True) as db:
-        old = db.execute("SELECT * FROM mcp_batches WHERE owner=? AND nonce=?", (client["key"], nonce)).fetchone()
+        old = db.first("mcp_batches", {"owner": client["key"], "nonce": nonce})
         if old:
             if old["digest"] != digest:
                 raise Review("请求号已用于其他操作")
@@ -146,23 +149,21 @@ def propose(client, plan, version, ids, nonce, attachment=None):
         row = access(db, client, plan)
         if row["state"] not in ("scanned", "sealed") or row["version"] != version:
             raise Review("请核对清单版本")
-        if db.execute("SELECT 1 FROM mcp_files WHERE plan=? AND status='pending'", (plan,)).fetchone():
+        if db.first("mcp_files", {"plan": plan, "status": "pending"}):
             raise Review("尚未审核完整清单，无法排除跨页冲突")
-        if db.execute("""SELECT 1 FROM mcp_batches WHERE plan=? AND state IN ('waiting','approved','running','pausing','paused','cancelling')""",
-                      (plan,)).fetchone():
+        if db.first("mcp_batches", {"plan": plan, "state": {"$in": OPEN_STATES}}):
             raise Review("当前清单已有未结束的批次")
         root = Path(row["path"])
         batch = uuid4().hex
         total = 0
-        trial = not db.execute("SELECT 1 FROM mcp_batches WHERE plan=? AND scope=? AND state='done'",
-                               (plan, WRITE)).fetchone()
+        trial = not db.first("mcp_batches", {"plan": plan, "scope": WRITE, "state": "done"})
         count_limit, size_limit = (10, 50) if trial else (100, 200)
         if ids is None:
             # 在固定快照内按序取下一批，不展开剩余清单，不领取待确认项。
             ids = []
             pending_size = 0
-            for candidate in db.execute("""SELECT id,size FROM mcp_files WHERE plan=? AND status='ready'
-                                         ORDER BY seq LIMIT ?""", (plan, count_limit)):
+            for candidate in db.find("mcp_files", {"plan": plan, "status": "ready"},
+                                     order=[("seq", 1)], limit=count_limit, fields=["id", "size"]):
                 if ids and pending_size + candidate["size"] > size_limit * 1024**3:
                     break
                 ids.append(candidate["id"])
@@ -172,7 +173,7 @@ def propose(client, plan, version, ids, nonce, attachment=None):
         if len(ids) > (1 if attachment else count_limit):
             raise Review(f"本批最多 {count_limit} 个主媒体，附件须使用附件工具")
         for fid in ids:
-            f = db.execute("SELECT * FROM mcp_files WHERE plan=? AND id=?", (plan, fid)).fetchone()
+            f = db.first("mcp_files", {"plan": plan, "id": fid})
             if not f or f["status"] != ("done" if attachment else "ready"):
                 raise Review("主媒体状态不符合要求")
             if attachment:
@@ -187,14 +188,14 @@ def propose(client, plan, version, ids, nonce, attachment=None):
                 raise Review("来源或目标已变化")
             size = source.stat().st_size
             total += size
-            db.execute("""INSERT INTO mcp_actions(batch,file,source,target,mode,stamp,size,state)
-                          VALUES(?,?,?,?,?,?,?,'queued')""", (batch, fid, str(source), str(target), mode, stamp, size))
+            db.add("mcp_actions", batch=batch, file=fid, source=str(source), target=str(target), mode=mode,
+                   stamp=stamp, size=size, state="queued", message=None, after_stamp=None)
         if total > size_limit * 1024**3 and len(ids) > 1:
             raise Review(f"本批超过 {size_limit} GiB，大件请单独提交")
-        db.execute("UPDATE mcp_plans SET state='sealed' WHERE id=?", (plan,))
+        db.change("mcp_plans", {"id": plan}, {"state": "sealed"})
         # 令牌直接授权的批次不填批准时间，网页恢复的批次仍保留启动时限。
-        db.execute("""INSERT INTO mcp_batches(id,plan,version,owner,nonce,digest,scope,state)
-                      VALUES(?,?,?,?,?,?,?,'approved')""", (batch, plan, version, client["key"], nonce, digest, scope))
+        db.add("mcp_batches", id=batch, plan=plan, version=version, owner=client["key"], nonce=nonce,
+               digest=digest, scope=scope, state="approved", approved=None)
         return receipt(db, batch)
 
 
@@ -220,10 +221,9 @@ def operate(source, target, mode, size):
 
 
 def run_item(client, batch, action):
-    from app.db import close_db
     from app.utils.types import RmtMode
     source, target = Path(action["source"]), Path(action["target"])
-    params = (batch["id"], action["file"])
+    params = {"batch": batch["id"], "file": action["file"]}
     started = False
     deferred = False
     message = ""
@@ -233,7 +233,7 @@ def run_item(client, batch, action):
         permission(client, batch["scope"])
         with store(True) as db:
             row = access(db, client, batch["plan"])
-            file = db.execute("SELECT * FROM mcp_files WHERE id=?", (action["file"],)).fetchone()
+            file = db.first("mcp_files", {"id": action["file"]})
             root = Path(row["path"])
             checked(source, root)
             for path in (source, target):
@@ -253,21 +253,22 @@ def run_item(client, batch, action):
         permission(client, batch["scope"])
         with store(True) as db:
             access(db, client, batch["plan"])
-            state = db.execute("SELECT state FROM mcp_batches WHERE id=?", (batch["id"],)).fetchone()[0]
+            state = db.first("mcp_batches", {"id": batch["id"]})["state"]
             if state != "running":
                 deferred = True
                 return
             if fingerprint(checked(source, root)) != action["stamp"] or os.path.lexists(checked(target)):
                 raise Review("操作前路径已变化")
-            db.execute("UPDATE mcp_actions SET state='applying' WHERE batch=? AND file=?", params)
+            if not db.change("mcp_actions", dict(params, state="queued"), {"state": "applying"}):
+                raise Review("该文件已领取或已取消")
         started = True
         operate(source, target, action["mode"], action["size"])
         after = fingerprint(target)
         # 在写历史之前持久化文件回执，历史写入失败不能导致文件重做。
         with store(True) as db:
-            db.execute("UPDATE mcp_actions SET state='done',after_stamp=? WHERE batch=? AND file=?", (after, *params))
+            db.change("mcp_actions", params, dict(state="done", after_stamp=after))
             if batch["scope"] == WRITE:
-                db.execute("UPDATE mcp_files SET status='done' WHERE id=?", (action["file"],))
+                db.change("mcp_files", {"id": action["file"]}, {"status": "done"})
         status = "done"
         if batch["scope"] == WRITE:
             try:
@@ -279,15 +280,14 @@ def run_item(client, batch, action):
         status = "uncertain" if started else "failed"
         message = str(error) if isinstance(error, Review) else "操作未确认，请核对来源和目标"
     finally:
-        close_db()
         with store(True) as db:
-            db.execute("DELETE FROM reservations WHERE task=?", (batch["id"],))
+            db.delete("transfer_reservations", {"task": batch["id"]})
             if message and status == "done":
-                db.execute("UPDATE mcp_actions SET message=? WHERE batch=? AND file=?", (message, *params))
-            changed = not deferred and db.execute("""UPDATE mcp_actions SET state=?,message=?,after_stamp=? WHERE batch=? AND file=?
-                                 AND state IN ('queued','applying')""", (status, message, after, *params)).rowcount
+                db.change("mcp_actions", params, {"message": message})
+            changed = not deferred and db.change("mcp_actions", dict(params, state={"$in": ["queued", "applying"]}),
+                                                 dict(state=status, message=message, after_stamp=after))
             if changed and batch["scope"] == WRITE:
-                db.execute("UPDATE mcp_files SET status=? WHERE id=?", (status, action["file"]))
+                db.change("mcp_files", {"id": action["file"]}, {"status": status})
     return status
 
 
@@ -295,35 +295,39 @@ def work(client, batch):
     try:
         while True:
             with store() as db:
-                current = db.execute("SELECT * FROM mcp_batches WHERE id=?", (batch,)).fetchone()
+                current = db.first("mcp_batches", {"id": batch})
                 if current["state"] != "running":
                     return
-                action = db.execute("SELECT * FROM mcp_actions WHERE batch=? AND state='queued' ORDER BY rowid LIMIT 1",
-                                    (batch,)).fetchone()
+                action = db.first("mcp_actions", {"batch": batch, "state": "queued"}, [("cursor", 1)])
             if not action or run_item(client, current, action) != "done":
                 break
     finally:
         with store(True) as db:
-            remaining = db.execute("SELECT 1 FROM mcp_actions WHERE batch=? AND state!='done'", (batch,)).fetchone()
-            db.execute("""UPDATE mcp_batches SET state=CASE WHEN state='cancelling' THEN 'cancelled'
-                       WHEN NOT ? THEN 'done'
-                       WHEN EXISTS(SELECT 1 FROM mcp_actions WHERE batch=mcp_batches.id AND state IN ('failed','uncertain','applying'))
-                           THEN 'stopped'
-                       WHEN state='pausing' THEN 'paused' ELSE 'stopped' END
-                       WHERE id=? AND state IN ('running','pausing','cancelling')""", (bool(remaining), batch))
+            current = db.first("mcp_batches", {"id": batch})
+            states = {r["state"] for r in db.find("mcp_actions", {"batch": batch}, fields=["state"])}
+            if current["state"] == "cancelling":
+                state = "cancelled"
+            elif not states - {"done"}:
+                state = "done"
+            elif current["state"] == "pausing" and not states & {"failed", "uncertain", "applying"}:
+                state = "paused"
+            else:
+                state = "stopped"
+            db.change("mcp_batches", {"id": batch, "state": {"$in": ["running", "pausing", "cancelling"]}},
+                      {"state": state})
 
 
 def execute(client, batch, start):
     launch = False
     with store(True) as db:
-        row = db.execute("SELECT * FROM mcp_batches WHERE id=? AND owner=?", (batch, client["key"])).fetchone()
+        row = db.first("mcp_batches", {"id": batch, "owner": client["key"]})
         if not row or row["scope"] not in client["scopes"]:
             raise Review("无此批次权限")
         access(db, client, row["plan"])
         if start and row["state"] == "approved":
             if row["approved"] is not None and time.time() - row["approved"] > 3600:
                 raise Review("授权已超时，请取消后重新申请")
-            db.execute("UPDATE mcp_batches SET state='running' WHERE id=?", (batch,))
+            db.change("mcp_batches", {"id": batch}, {"state": "running"})
             launch = True
         result = receipt(db, batch)
     if launch:

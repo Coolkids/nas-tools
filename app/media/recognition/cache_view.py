@@ -2,8 +2,7 @@
 
 import time
 
-from sqlalchemy import select
-from app.db.models import RECOGNITIONTASK as TaskRow, RECOGNITIONTRACE as TraceRow
+from app.storage.recognition import TaskRow, TraceRow
 from app.media.recognition.cache_repository import LAYERS
 from app.media.recognition.query_service import HistoryQuery
 from app.media.recognition.refresh_worker import RefreshWorker
@@ -41,7 +40,8 @@ class CacheView:
         selected = rows[(page-1)*page_size:page*page_size]
         sources = {item["source_trace_id"] for item in selected if item.get("source_trace_id")}
         with self.repository.transaction(lock=False) as (session, _state):
-            retained = set(session.execute(select(TraceRow.REQUEST_ID).where(TraceRow.REQUEST_ID.in_(sources), *HistoryQuery.permission(actor))).scalars()) if sources else set()
+            retained = set(session.distinct(TraceRow, "request_id", {
+                "request_id": {"$in": list(sources)}, **HistoryQuery.permission(actor)})) if sources else set()
         for item in selected:
             source = item.get("source_trace_id")
             item["source_trace_available"] = source in retained
@@ -64,14 +64,13 @@ class CacheView:
 
     def jobs(self, actor, page=1, page_size=50):
         import json
-        from app.media.recognition.query_service import JSONField
-        conditions = [TaskRow.KIND == "recognition_async", JSONField(TaskRow.CONTROL, "operation").in_({"refresh", "invalidate"})]
+        query = {"kind": "recognition_async", "view.operation": {"$in": ["refresh", "invalidate"]}}
         if str(actor) != "0":
-            conditions.append(JSONField(TaskRow.CONTROL, "actor_id") == str(actor))
-        from sqlalchemy import func
+            query["view.actor_id"] = str(actor)
         with self.repository.transaction(lock=False) as (session, _state):
-            total = session.execute(select(func.count()).select_from(TaskRow).where(*conditions)).scalar_one()
-            rows = session.execute(select(TaskRow.TASK_ID, TaskRow.STATE, TaskRow.CONTROL, TaskRow.CREATED_AT).where(*conditions)
-                .order_by(TaskRow.CREATED_AT.desc(), TaskRow.TASK_ID.desc()).offset((page-1)*page_size).limit(page_size)).all()
-        return {"items": [{"job_id": row[0], "state": row[1], "control": json.loads(row[2]), "created_at": row[3]} for row in rows],
+            total = session.count(TaskRow, query)
+            rows = session.records(TaskRow, query, order=[("created_at", -1), ("task_id", -1)],
+                                   skip=(page-1)*page_size, limit=page_size)
+        return {"items": [{"job_id": row.TASK_ID, "state": row.STATE, "control": json.loads(row.CONTROL),
+                           "created_at": row.CREATED_AT} for row in rows],
                 "total": total, "page": page, "page_size": page_size, "retention": "short_lived_controls"}

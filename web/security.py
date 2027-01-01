@@ -1,32 +1,22 @@
 import datetime
-from functools import wraps
+import secrets
 
 import jwt
-from flask import request
 
 from app.utils import TokenCache
 from config import Config
 
 
+def check_api_key(header):
+    parts = header.split()
+    key = Config().get_config("security").get("api_key")
+    if not parts or not key or not secrets.compare_digest(parts[-1].encode(), key.encode()):
+        return {"code": 401, "success": False, "message": "安全认证未通过，请检查ApiKey"}
+
+
 def require_auth(func):
-    """
-    API安全认证
-    """
-
-    @wraps(func)
-    def wrapper(*args, **kwargs):
-        auth = request.headers.get("Authorization")
-        if auth:
-            auth = str(auth).split()[-1]
-            if auth == Config().get_config("security").get("api_key"):
-                return func(*args, **kwargs)
-        return {
-            "code": 401,
-            "success": False,
-            "message": "安全认证未通过，请检查ApiKey"
-        }
-
-    return wrapper
+    func.authorize = check_api_key
+    return func
 
 
 def generate_access_token(username: str, algorithm: str = 'HS256', exp: float = 2):
@@ -85,41 +75,22 @@ def identify(auth_header: str):
     return flag, ""
 
 
+def check_token(header):
+    denied = {"code": 403, "success": False, "message": "安全认证未通过，请检查Token"}
+    parts = header.split()
+    if len(parts) != 1 and not (len(parts) == 2 and parts[0].lower() == "bearer"):
+        return denied
+    token = parts[-1]
+    latest = TokenCache.get(token)
+    if not latest:
+        return denied
+    valid, username = identify(latest)
+    if not username:
+        return denied
+    if not valid:
+        TokenCache.set(token, generate_access_token(username))
+
+
 def login_required(func):
-    """
-    登录保护，验证用户是否登录
-    :param func:
-    :return:
-    """
-
-    @wraps(func)
-    def wrapper(*args, **kwargs):
-
-        def auth_failed():
-            return {
-                "code": 403,
-                "success": False,
-                "message": "安全认证未通过，请检查Token"
-            }
-
-        authorization = request.headers.get("Authorization", default=None)
-        if not authorization:
-            return auth_failed()
-        auth_parts = authorization.strip().split()
-        if len(auth_parts) == 1:
-            token = auth_parts[0]
-        elif len(auth_parts) == 2 and auth_parts[0].lower() == "bearer":
-            token = auth_parts[1]
-        else:
-            return auth_failed()
-        latest_token = TokenCache.get(token)
-        if not latest_token:
-            return auth_failed()
-        flag, username = identify(latest_token)
-        if not username:
-            return auth_failed()
-        if not flag and username:
-            TokenCache.set(token, generate_access_token(username))
-        return func(*args, **kwargs)
-
-    return wrapper
+    func.authorize = check_token
+    return func

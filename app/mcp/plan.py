@@ -4,58 +4,33 @@ import hashlib
 import json
 import os
 import re
-import sqlite3
+from pymongo.errors import DuplicateKeyError
 import stat
 import time
 import unicodedata
-from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
 from mcp_types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
-from app.db import close_db
 from app.mcp.access import authorize
 from app.mcp.keywords import Review, normalized
 from app.runtime.background import BackgroundBusy
 from app.runtime.lifecycle import BackgroundLane
-from app.transfer_tasks import database, reserve
+from app.transfer_tasks import reserve
+from app.storage.organizer import store
 from app.utils.path_utils import PathUtils
 from config import Config, RMT_MEDIAEXT
 
 _scanner = BackgroundLane("mcp-scan")
 
 
-@contextmanager
-def store(write=False):
-    with database(write) as db:
-        db.row_factory = sqlite3.Row
-        for ddl in (
-            """CREATE TABLE IF NOT EXISTS mcp_batches(id TEXT PRIMARY KEY,plan TEXT,version INTEGER,owner TEXT,
-                nonce TEXT,digest TEXT,scope TEXT,state TEXT,approved REAL,UNIQUE(owner,nonce))""",
-            """CREATE TABLE IF NOT EXISTS mcp_actions(batch TEXT,file TEXT,source TEXT,target TEXT,mode TEXT,
-                stamp TEXT,size INTEGER,state TEXT,message TEXT,after_stamp TEXT,PRIMARY KEY(batch,file))""",
-            "CREATE TABLE IF NOT EXISTS mcp_roots(id TEXT PRIMARY KEY,owner TEXT,label TEXT,path TEXT,identity TEXT,UNIQUE(owner,path))",
-            """CREATE TABLE IF NOT EXISTS mcp_plans(id TEXT PRIMARY KEY,root TEXT,folder TEXT,state TEXT,created INTEGER,
-                skipped INTEGER DEFAULT 0,other INTEGER DEFAULT 0,errors INTEGER DEFAULT 0,version INTEGER DEFAULT 0)""",
-            """CREATE TABLE IF NOT EXISTS mcp_files(seq INTEGER PRIMARY KEY,id TEXT UNIQUE,plan TEXT,path TEXT,stamp TEXT,
-                size INTEGER,status TEXT DEFAULT 'pending',target TEXT,evidence TEXT)""",
-            "CREATE INDEX IF NOT EXISTS mcp_batch_plan ON mcp_batches(plan,state)",
-            "CREATE INDEX IF NOT EXISTS mcp_action_state ON mcp_actions(state,batch)",
-            "CREATE INDEX IF NOT EXISTS mcp_entities ON mcp_files(plan,stamp)",
-            "CREATE INDEX IF NOT EXISTS mcp_pages ON mcp_files(plan,seq)", "CREATE INDEX IF NOT EXISTS mcp_targets ON mcp_files(plan,target)",
-            "CREATE INDEX IF NOT EXISTS mcp_states ON mcp_files(plan,status,seq)"):
-            db.execute(ddl)
-        yield db
-
-
 def recover():
     # 扫描由内置 MCP 进程独占，重启时不能把未扫描完的快照当成完整清单。
     with store(True) as db:
-        db.execute("UPDATE mcp_plans SET state='interrupted' WHERE state='scanning'")
-        actions = db.execute("""SELECT a.*,b.scope FROM mcp_actions a JOIN mcp_batches b ON b.id=a.batch
-                                WHERE a.state='applying'""").fetchall()
+        db.change("mcp_plans", {"state": "scanning"}, {"state": "interrupted"})
+        actions = db.find("mcp_actions", {"state": "applying"})
         for action in actions:
             source, target = Path(action["source"]), Path(action["target"])
             status, message, after = "uncertain", "中断后结果不明，禁止重做", None
@@ -70,17 +45,24 @@ def recover():
                     status, message, after = "done", "已核实系统移动，历史记录需核对", fingerprint(target)
             except (OSError, Review):
                 pass
-            db.execute("UPDATE mcp_actions SET state=?,message=?,after_stamp=? WHERE batch=? AND file=?",
-                       (status, message, after, action["batch"], action["file"]))
-            if action["scope"] == "organize:write" and status != "queued":
-                db.execute("UPDATE mcp_files SET status=? WHERE id=?", (status, action["file"]))
-        db.execute("DELETE FROM reservations WHERE task IN (SELECT id FROM mcp_batches)")
-        db.execute("""UPDATE mcp_batches SET state=CASE
-            WHEN state='cancelling' THEN 'cancelled'
-            WHEN EXISTS(SELECT 1 FROM mcp_actions WHERE batch=mcp_batches.id AND state IN ('failed','uncertain'))
-                THEN 'stopped'
-            WHEN EXISTS(SELECT 1 FROM mcp_actions WHERE batch=mcp_batches.id AND state='queued') THEN 'paused'
-            ELSE 'done' END WHERE state IN ('running','pausing','cancelling') OR (state='approved' AND approved IS NOT NULL)""")
+            db.change("mcp_actions", {"batch": action["batch"], "file": action["file"]},
+                      dict(state=status, message=message, after_stamp=after))
+            batch = db.first("mcp_batches", {"id": action["batch"]})
+            if batch and batch["scope"] == "organize:write" and status != "queued":
+                db.change("mcp_files", {"id": action["file"]}, {"status": status})
+        for batch in db.find("mcp_batches", {"$or": [
+                {"state": {"$in": ["running", "pausing", "cancelling"]}},
+                {"state": "approved", "approved": {"$ne": None}}]}):
+            key = batch["id"]
+            db.delete("transfer_reservations", {"task": key})
+            states = {a["state"] for a in db.find("mcp_actions", {"batch": key}, fields=["state"])}
+            if batch["state"] == "cancelling":
+                state = "cancelled"
+            elif states & {"failed", "uncertain"}:
+                state = "stopped"
+            else:
+                state = "paused" if "queued" in states else "done"
+            db.change("mcp_batches", {"id": key}, {"state": state})
 
 
 def libraries():
@@ -135,15 +117,14 @@ def grant_paths(owner, paths, writable):
                 identity = root_identity(folder)
                 if not os.access(folder, os.R_OK | os.X_OK | (os.W_OK if writable else 0)):
                     raise Review(f"程序对目录缺少所需的访问权限：{folder}")
-                db.execute("INSERT INTO mcp_roots VALUES(?,?,?,?,?)",
-                           (uuid4().hex, owner, str(folder), str(folder), identity))
-            except (OSError, sqlite3.IntegrityError):
+                db.add("mcp_roots", id=uuid4().hex, owner=owner, label=str(folder), path=str(folder), identity=identity)
+            except (OSError, DuplicateKeyError):
                 raise Review(f"目录不可访问或重复：{folder}")
 
 
 def check_writable(owner):
     with store() as db:
-        for row in db.execute("SELECT path,identity FROM mcp_roots WHERE owner=?", (owner,)):
+        for row in db.find("mcp_roots", {"owner": owner}):
             path = Path(row["path"])
             try:
                 if root_identity(path) == row["identity"] and os.access(path, os.R_OK | os.W_OK | os.X_OK):
@@ -156,21 +137,23 @@ def check_writable(owner):
 def copy_roots(owner, new_owner):
     # 保留原目录身份，避免轮换时授权被替换的目录。
     with store(True) as db:
-        db.execute("""INSERT INTO mcp_roots SELECT lower(hex(randomblob(16))),?,label,path,identity
-                      FROM mcp_roots WHERE owner=?""", (new_owner, owner))
+        for row in db.find("mcp_roots", {"owner": owner}):
+            db.add("mcp_roots", **dict(row, id=uuid4().hex, owner=new_owner))
 
 
 def roots(owner=None):
     with store() as db:
         if owner is None:
-            return [dict(r) for r in db.execute("SELECT id,label,path,owner FROM mcp_roots")]
-        return [dict(r) for r in db.execute("SELECT id,label FROM mcp_roots WHERE owner=?", (owner,))]
+            return db.find("mcp_roots", {}, fields=["id", "label", "path", "owner"])
+        return db.find("mcp_roots", {"owner": owner}, fields=["id", "label"])
 
 
 def access(db, client, plan):
-    row = db.execute("""SELECT p.*,r.path,r.identity FROM mcp_plans p JOIN mcp_roots r
-                      ON p.root=r.id WHERE p.id=? AND r.owner=?""", (plan, client["key"])).fetchone()
-    if not row or root_identity(Path(row["path"])) != row["identity"]:
+    row = db.first("mcp_plans", {"id": plan})
+    root = row and db.first("mcp_roots", {"id": row["root"], "owner": client["key"]})
+    if root:
+        row.update(path=root["path"], identity=root["identity"])
+    if not root or root_identity(Path(root["path"])) != root["identity"]:
         raise Review("目录授权失效或来源已变化")
     return row
 
@@ -201,13 +184,13 @@ def scan(client, plan):
             nonlocal skipped, other, errors
             permission(client)
             with store(True) as db:
-                access(db, client, plan)
-                db.executemany("INSERT INTO mcp_files(id,plan,path,stamp,size) VALUES(?,?,?,?,?)", batch)
-                db.execute("""UPDATE mcp_plans SET skipped=skipped+?,other=other+?,errors=errors+?
-                              WHERE id=?""", (skipped, other, errors, plan))
-                if final:
-                    db.execute("""UPDATE mcp_plans SET state=CASE WHEN errors>0 THEN 'incomplete'
-                                ELSE 'scanned' END WHERE id=?""", (plan,))
+                current = access(db, client, plan)
+                if current["state"] != "scanning":
+                    raise Review("扫描已中断")
+                db.add_files(batch)
+                state = "incomplete" if current["errors"] + errors else "scanned"
+                db.change("mcp_plans", {"id": plan}, {"state": state} if final else None,
+                          dict(skipped=skipped, other=other, errors=errors))
             batch.clear()
             skipped = other = errors = 0
 
@@ -253,9 +236,7 @@ def scan(client, plan):
         flush(True)
     except Exception:
         with store(True) as db:
-            db.execute("UPDATE mcp_plans SET state='interrupted' WHERE id=?", (plan,))
-    finally:
-        close_db()
+            db.change("mcp_plans", {"id": plan}, {"state": "interrupted"})
 
 
 def begin(client, root_id, folder):
@@ -263,29 +244,31 @@ def begin(client, root_id, folder):
         raise Review("请仅传根目录内的相对路径")
     plan = uuid4().hex
     with store(True) as db:
-        db.execute("INSERT INTO mcp_plans(id,root,folder,state,created) VALUES(?,?,?,'scanning',?)",
-                   (plan, root_id, folder, int(time.time())))
+        db.add("mcp_plans", id=plan, root=root_id, folder=folder, state="scanning", created=int(time.time()),
+               skipped=0, other=0, errors=0, version=0)
         row = access(db, client, plan)
         if not checked(Path(row["path"]) / folder, Path(row["path"])).is_dir():
             raise Review("目录不存在")
-        if db.execute("SELECT 1 FROM mcp_plans WHERE root=? AND id!=? AND state='scanning'",
-                      (root_id, plan)).fetchone():
+        if db.first("mcp_plans", {"root": root_id, "id": {"$ne": plan}, "state": "scanning"}):
             raise Review("此目录正在扫描")
     try:
         _scanner.submit(scan, client, plan)
     except BackgroundBusy as error:
         with store(True) as db:
-            db.execute("UPDATE mcp_plans SET state='interrupted' WHERE id=?", (plan,))
+            db.change("mcp_plans", {"id": plan}, {"state": "interrupted"})
         raise Review(str(error)) from error
     return dict(plan_id=plan, state="scanning")
 
 
 def plans(client, before):
     with store() as db:
-        rows = db.execute("""SELECT p.rowid AS cursor,p.id AS plan_id,p.state,p.version,p.created,r.label
-            FROM mcp_plans p JOIN mcp_roots r ON r.id=p.root
-            WHERE r.owner=? AND (?=0 OR p.rowid<?) ORDER BY p.rowid DESC LIMIT 51""",
-            (client["key"], before, before)).fetchall()
+        labels = {r["id"]: r["label"] for r in db.find("mcp_roots", {"owner": client["key"]})}
+        query = {"root": {"$in": list(labels)}}
+        if before:
+            query["cursor"] = {"$lt": before}
+        rows = [dict(cursor=r["cursor"], plan_id=r["id"], state=r["state"], version=r["version"],
+                     created=r["created"], label=labels[r["root"]])
+                for r in db.find("mcp_plans", query, order=[("cursor", -1)], limit=51)]
         return dict(plans=[dict(r) for r in rows[:50]], next_cursor=rows[49]["cursor"] if len(rows) > 50 else None)
 
 
@@ -295,15 +278,13 @@ def page(client, plan, after, limit):
     with store() as db:
         row = access(db, client, plan)
         result = {k: row[k] for k in ("state", "version", "skipped", "other", "errors")}
-        result["batches"] = [dict(b) for b in db.execute(
-            "SELECT id,state,scope FROM mcp_batches WHERE plan=? ORDER BY rowid DESC LIMIT 10", (plan,))
-            if b["scope"] in client["scopes"]]
+        result["batches"] = [b for b in db.find("mcp_batches", {"plan": plan}, order=[("cursor", -1)],
+                                                limit=10, fields=["id", "state", "scope"])
+                             if b["scope"] in client["scopes"]]
         if row["state"] == "scanning":
             return result
-        result["counts"] = dict(db.execute("SELECT status,count(*) FROM mcp_files WHERE plan=? GROUP BY status",
-                                           (plan,)))
-        rows = db.execute("SELECT * FROM mcp_files WHERE plan=? AND seq>? ORDER BY seq LIMIT ?",
-                          (plan, after, limit + 1)).fetchall()
+        result["counts"] = db.file_counts(plan)
+        rows = db.find("mcp_files", {"plan": plan, "seq": {"$gt": after}}, order=[("seq", 1)], limit=limit + 1)
         result["items"] = [dict(file_id=r["id"], name=Path(r["path"]).name,
                                 parents=Path(r["path"]).parts[:-1][-2:], size=r["size"],
                                 status=r["status"], review=json.loads(r["evidence"] or "null")) for r in rows[:limit]]
@@ -485,11 +466,10 @@ def review(client, plan, items, rule):
         permission(client)
         with store() as db:
             row = access(db, client, plan)
-            file = db.execute("SELECT * FROM mcp_files WHERE plan=? AND id=?", (plan, item.file_id)).fetchone()
+            file = db.first("mcp_files", {"plan": plan, "id": item.file_id})
             if not file or row["state"] != "scanned":
                 raise Review("文件无效或扫描尚未完整结束")
-            duplicate = db.execute("SELECT 1 FROM mcp_files WHERE plan=? AND stamp=? AND id!=? LIMIT 1",
-                                   (plan, file["stamp"], item.file_id)).fetchone()
+            duplicate = db.first("mcp_files", {"plan": plan, "stamp": file["stamp"], "id": {"$ne": item.file_id}})
         root = Path(row["path"])
         key = None
         try:
@@ -503,7 +483,7 @@ def review(client, plan, items, rule):
             with store(True) as db:
                 for path in (source, evidence["target"]):
                     reserve(db, plan, str(path), False)
-                db.execute("DELETE FROM reservations WHERE task=?", (plan,))
+                db.delete("transfer_reservations", {"task": plan})
         except ValueError as e:
             evidence = dict(reason=str(e) if isinstance(e, Review) else "路径占用或识别参数无效")
             key = None
@@ -515,19 +495,17 @@ def review(client, plan, items, rule):
             current = access(db, client, plan)
             if current["version"] != row["version"] or current["state"] != "scanned":
                 raise Review("清单版本已变化，请刷新")
-            db.execute("UPDATE mcp_files SET status=?,target=?,evidence=? WHERE id=?",
-                       ("ready" if key else "review", key, json.dumps(evidence), item.file_id))
+            db.change("mcp_files", {"id": item.file_id},
+                      dict(status="ready" if key else "review", target=key, evidence=json.dumps(evidence)))
             for target in {file["target"], key} - {None}:
-                count = db.execute("SELECT count(*) FROM mcp_files WHERE plan=? AND target=?",
-                                   (plan, target)).fetchone()[0]
-                db.execute("UPDATE mcp_files SET status=? WHERE plan=? AND target=?",
-                           ("conflict" if count > 1 else "ready", plan, target))
-            db.execute("UPDATE mcp_plans SET version=version+1 WHERE id=?", (plan,))
+                query = {"plan": plan, "target": target}
+                count = db.count("mcp_files", query)
+                db.change("mcp_files", query, {"status": "conflict" if count > 1 else "ready"})
+            db.change("mcp_plans", {"id": plan}, inc={"version": 1})
             results.append(item.file_id)
     with store() as db:
         return dict(items=[dict(file_id=f["id"], status=f["status"], review=json.loads(f["evidence"]))
-                           for f in db.execute("SELECT * FROM mcp_files WHERE plan=? AND id IN (%s)" %
-                                               ",".join("?" * len(results)), [plan, *results])])
+                           for f in db.find("mcp_files", {"plan": plan, "id": {"$in": results}})])
 
 
 def register(server, current):
@@ -540,8 +518,6 @@ def register(server, current):
             except (Review, OSError) as e:
                 client["result"] = "待核对"
                 return dict(status="review", message=str(e) if isinstance(e, Review) else "无法访问目录")
-            finally:
-                close_db()
         return await asyncio.to_thread(run)
 
     readonly = ToolAnnotations(read_only_hint=True, open_world_hint=False)

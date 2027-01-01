@@ -15,9 +15,18 @@ RUN git init /frontend \
     && npm run build
 
 # ============================================================
-# Stage 2: Final image
+# 提取 MongoDB 及对应的动态加载器，避免替换应用系统库。
 # ============================================================
+FROM mongo:9.0.9-resolute AS mongodb-engine
+# 将 MongoDB 自身的动态加载器与依赖隔离，避免混用 Ubuntu 和 Debian 的运行库。
+RUN set -eu; mkdir -p /opt/mongodb/lib; \
+    cp /usr/bin/mongod /opt/mongodb/; \
+    ldd /usr/bin/mongod > /tmp/mongodb-deps; \
+    awk '$2 == "=>" && $3 ~ /^\// {print $3}' /tmp/mongodb-deps | xargs -r cp -L -t /opt/mongodb/lib; \
+    cp -L "$(awk '$1 ~ /^.*\/ld-linux/ {print $1; exit}' /tmp/mongodb-deps)" /opt/mongodb/loader
+
 FROM debian:13-slim
+COPY --from=mongodb-engine /opt/mongodb /opt/mongodb
 
 LABEL maintainer="Coolkids"
 
@@ -98,6 +107,10 @@ RUN mkdir -p /etc/logrotate.d
 COPY docker/nastool /etc/logrotate.d/nastool
 
 ARG BACKEND_REF=main
+ARG FRONTEND_REF=main
+LABEL org.opencontainers.image.revision="${BACKEND_REF}" \
+      org.nastools.frontend.revision="${FRONTEND_REF}" \
+      org.nastools.mongodb.version="9.0.9"
 # 发布时取触发构建的提交，避免构建期间主分支更新导致版本不一致。
 RUN git init /app/nas-tools \
     && cd /app/nas-tools \
@@ -125,7 +138,7 @@ RUN echo 'fs.inotify.max_user_watches=524288' >> /etc/sysctl.conf \
 
 # 设置目录权限（nginx 非 root 运行需要预建临时目录）
 RUN mkdir -p \
-        /config/cache/valkey \
+        /config \
         /var/lib/nginx/body \
         /var/lib/nginx/proxy \
         /var/lib/nginx/fastcgi \

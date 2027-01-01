@@ -347,8 +347,6 @@ class MediaServer:
                         return True
                 except Exception:
                     log.warn("【MediaServer】同步租约续期异常")
-                finally:
-                    self.mediadb.close_session()
                 heartbeat_lost.set()
                 return False
 
@@ -374,10 +372,9 @@ class MediaServer:
             def log_sync_metrics():
                 metrics = lease.get("_sync_metrics", {})
                 log.info("【MediaServer】本次同步数据库指标：写入批次 %s，最长批次事务 %.3fs，"
-                         "批次维护锁等待 %.3fs，最终批大小上限 %s 行，代次清理 %.3fs" % (
+                         "最终批大小上限 %s 行，代次清理 %.3fs" % (
                              metrics.get("batch_count", 0),
                              metrics.get("longest_transaction_seconds", 0.0),
-                             metrics.get("maintenance_lock_wait_seconds", 0.0),
                              batch_sizer.max_rows,
                              cleanup_elapsed))
 
@@ -470,7 +467,6 @@ class MediaServer:
                      "条数 %s，单条 %.6fs" %
                      (fetch_elapsed, db_elapsed, total_elapsed, total_count, avg_elapsed))
             log_sync_metrics()
-            self.mediadb.close_session()
 
     def check_item_exists(self, title, year=None, tmdbid=None):
         """

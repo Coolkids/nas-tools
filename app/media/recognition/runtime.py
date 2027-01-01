@@ -176,10 +176,6 @@ def _worker(connection, cancelled, parent_pid):
                 result = ("result", task_id, value, None)
             except Exception as error:
                 result = ("result", task_id, None, type(error).__name__)
-            finally:
-                manager = sys.modules.get("app.db.manager")
-                if manager is not None:
-                    manager.DATABASE.close_session()
             connection.send(result)
     except (EOFError, BrokenPipeError, OSError):
         pass

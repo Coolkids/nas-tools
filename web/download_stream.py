@@ -4,7 +4,7 @@ import json
 import time
 from threading import Lock
 
-from flask import Blueprint, request
+from web.http import Router, request
 
 import log
 from app.downloader import Downloader
@@ -13,7 +13,7 @@ from app.services.streams import SnapshotFeed
 from web.asgi import stream_response
 from web.browser_security import BrowserAPIError, session_route
 
-routes = Blueprint("download_stream", __name__)
+routes = Router()
 _lock = Lock()
 _tasks = None
 _expires = 0
@@ -54,7 +54,7 @@ def _collect(views):
 _feed = SnapshotFeed(_collect, interval=2)
 
 
-@routes.route("/stream")
+@routes.bind("/stream")
 @session_route()
 def stream():
     summary = request.args.get("summary") == "1"

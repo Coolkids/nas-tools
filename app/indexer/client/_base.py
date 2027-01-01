@@ -80,10 +80,9 @@ class _IIndexClient(metaclass=ABCMeta):
                                               start_time=start_time, stopped=stopped)
 
     @staticmethod
-    def parse_and_cache(cache_key, xmls, stopped=None):
+    def parse_results(xmls, stopped=None):
         if stopped is not None and stopped.is_set():
             return []
-        from app.utils import TorznabCache
         torrents = []
         try:
             # 解析XML
@@ -165,7 +164,6 @@ class _IIndexClient(metaclass=ABCMeta):
 
         if stopped is not None and stopped.is_set():
             return []
-        TorznabCache.set(cache_key, torrents)
         return torrents
 
     def filter_search_results(self, result_array: list,
