@@ -59,6 +59,7 @@ class Resources:
         from app.storage.documents import prepare_business_database
         from app.storage.settings import StorageSettings
         from app.storage.ready import record_version
+        from app.storage.switch import apply_pending
 
         cfg = Config()
         directory = Path(cfg.get_config_path())
@@ -72,11 +73,16 @@ class Resources:
                                "并指定支持事务的副本集。容器部署请检查启动入口和配置卷。")
         self.storage = StorageClients(settings, directory)
         version = await self.storage.open()
+        instance = await prepare_business_database(self.storage.database, directory, config)
+        switched = await apply_pending(self.storage, directory)
+        if switched:
+            old = self.storage
+            self.storage, settings, version = switched
+            await old.close()
         await self.blocking(record_version, directory, settings.mongodb.mode, version)
         from app.db.maintenance import initialize_maintenance
         self.storage.mode = settings.mongodb.mode
         self.storage.version = version
-        instance = await prepare_business_database(self.storage.database, directory, cfg.get_config())
         self.storage.instance = await initialize_maintenance(self.storage.database, directory, instance)
         from app.storage.bootstrap import private_file
         await self.blocking(private_file, directory / "db" / "cache-generation", self.storage.instance)

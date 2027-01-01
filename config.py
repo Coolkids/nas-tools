@@ -190,11 +190,11 @@ class Config(object):
                     providers[name] = sanitized
         return config
 
-    def save_config(self, new_cfg):
+    def save_config(self, new_cfg, *, private=False):
         with CONFIG_LOCK:
-            return self._save_config(new_cfg)
+            return self._save_config(new_cfg, private=private)
 
-    def _save_config(self, new_cfg):
+    def _save_config(self, new_cfg, *, private=False):
         config_dir = os.path.dirname(os.path.abspath(self._config_path))
         os.makedirs(config_dir, exist_ok=True)
         old_mode = None
@@ -211,7 +211,7 @@ class Config(object):
                 yaml.dump(new_cfg, sf)
                 sf.flush()
                 os.fsync(sf.fileno())
-            if old_mode is not None:
+            if old_mode is not None and not private:
                 os.chmod(temporary_path, old_mode)
             os.replace(temporary_path, self._config_path)
             try:

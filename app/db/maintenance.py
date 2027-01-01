@@ -18,6 +18,7 @@ STATS = "database_statistics"
 BACKUP = "database_backup"
 CHECK = "database_backup_check"
 RESTORE = "database_restore"
+SWITCH = "storage_switch"
 logger = logging.getLogger(__name__)
 _restart = None
 
@@ -30,7 +31,8 @@ def set_restart_callback(callback):
 async def _request_restart(db, identity):
     if not _restart:
         return False
-    if not await db.maintenance_jobs.find_one({"_id": identity, "status": "RESTART_PENDING", "kind": RESTORE}):
+    if not await db.maintenance_jobs.find_one({"_id": identity, "status": "RESTART_PENDING",
+                                               "kind": {"$in": [RESTORE, SWITCH]}}):
         return False
     async def restart_if_pending():
         if await db.maintenance_jobs.find_one({"_id": identity, "status": "RESTART_PENDING"}):
@@ -200,10 +202,10 @@ def cancel_database_job(job_id):
         return False
     async def cancel(db):
         result = await db.maintenance_jobs.update_one(
-            {"_id": job_id, "status": {"$in": ["RESTART_PENDING", "READY"]}},
+            {"_id": job_id, "kind": {"$ne": SWITCH}, "status": {"$in": ["RESTART_PENDING", "READY"]}},
             {"$set": dict(busy=False, status="CANCELLED", stage="CANCELLED", message="已取消", updated_at=time.time())})
         if not result.matched_count:
-            result = await db.maintenance_jobs.update_one({"_id": job_id, "busy": True, "kind": {"$ne": RESTORE}},
+            result = await db.maintenance_jobs.update_one({"_id": job_id, "busy": True, "kind": {"$nin": [RESTORE, SWITCH]}},
                                                           {"$set": {"cancel_requested": True}})
         return bool(result.matched_count)
     return _call(cancel)
@@ -240,7 +242,6 @@ async def _info(resources):
     sizes = await db.command("dbStats")
     active = dict(type="mongodb", name=db.name, mode=store.mode,
                   nodes=sorted(f"{host}:{port}" for host, port in store.mongo.nodes))
-    migration = await db.migration_control.find_one({"_id": "manifest", "phase": "activated"}, {"report": 1})
     tables = result.get("tables", {})
     latest_restore = await db.maintenance_jobs.find_one({"kind": RESTORE, "status": "SUCCEEDED"},
                                                        sort=[("created_at", -1)])
@@ -248,7 +249,6 @@ async def _info(resources):
                                                       sort=[("created_at", -1)])
     status = dict(active=active, connected=True, server_version=store.version,
                   latest_restore=_public(latest_restore), latest_backup=_public(latest_backup),
-                  migration=(migration or {}).get("report"),
                   schema_revision=SCHEMA_VERSION, expected_schema_revision=SCHEMA_VERSION,
                   tables=tables, table_count_mode="exact" if last else "pending", table_count_reasons={},
                   logical_domains={"MongoDB": tables}, exact_statistics_at=result.get("statistics_at"),

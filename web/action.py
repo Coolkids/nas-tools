@@ -94,6 +94,7 @@ class WebAction:
         "get_database_info", "start_database_backup",
         "start_database_statistics_refresh",
         "check_database_backup", "start_database_restore",
+        "get_storage_connection", "save_storage_connection",
         "restory_backup",
     })
     _storage_admin_actions = _cache_admin_actions | _database_admin_actions
@@ -269,6 +270,8 @@ class WebAction:
             "start_database_backup": self.__start_database_backup,
             "check_database_backup": self.__check_database_backup,
             "start_database_restore": self.__start_database_restore,
+            "get_storage_connection": self.__get_storage_connection,
+            "save_storage_connection": self.__save_storage_connection,
             "get_recognition_records": self.__get_recognition_records,
             "get_recognition_record_detail": self.__get_recognition_record_detail,
             "version": self.__version
@@ -4923,6 +4926,24 @@ class WebAction:
         from app.db.maintenance import start_database_restore
 
         return start_database_restore(data or {})
+
+    @staticmethod
+    def __get_storage_connection(data=None):
+        from app.storage.switch import SwitchError, connection_info
+
+        try:
+            return connection_info(data)
+        except SwitchError as error:
+            return {"code": 1, "msg": str(error)}
+
+    @staticmethod
+    def __save_storage_connection(data=None):
+        from app.storage.switch import SwitchError, save_connection
+
+        try:
+            return save_connection(data)
+        except SwitchError as error:
+            return {"code": 1, "msg": str(error)}
 
     @staticmethod
     def __clear_system_cache(data=None):
