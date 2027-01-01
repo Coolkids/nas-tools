@@ -5,7 +5,7 @@ NAS-Tools 管理影视订阅、下载和媒体库整理。前端使用 Vue 和 Q
 - [Docker 镜像](https://hub.docker.com/r/coolkid903/nas-tools)
 - [发行版本](https://github.com/Coolkids/nas-tools/releases)
 - [前端仓库](https://github.com/Coolkids/nas-tools-web) · [许可证](LICENSE.md)
-- [部署说明](docker/readme.md) · [数据库迁移、备份和回退](docs/database-storage.md)
+- [部署说明](docker/readme.md) · [硬件要求](docs/hardware-requirements.md) · [数据库迁移、备份和回退](docs/database-storage.md)
 
 ## 版本对应与 v3 归档
 
@@ -27,6 +27,9 @@ Docker 镜像内已有匹配的前端。单独部署前端时，优先使用后�
 - 提供 MCP 接口，按令牌权限查询媒体、管理订阅和预览整理计划。
 
 ## 安装与升级
+
+> [!IMPORTANT]
+> v4 默认内置 MongoDB 9.0.9：x86_64 必须支持 **AVX** 并满足 MongoDB 微架构要求，ARM64 必须达到 **ARMv8.2-A**。旧 CPU 或未透传指令集的虚拟机可能无法启动，即使能够运行 Docker。日常内置数据库部署建议 4 核、8 GiB 内存、SSD。安装或升级前请先查看 [部署硬件要求和检查方法](docs/hardware-requirements.md)。
 
 ### Docker
 
