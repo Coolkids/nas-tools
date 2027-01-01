@@ -1,6 +1,6 @@
 services:
   nas-tools:
-    image: coolkid903/nas-tools:latest
+    image: coolkid903/nas-tools:v4
     ports:
       # 网页、API 和 MCP 共用此端口。仅供本机反代时可改为 127.0.0.1:3010:3010。
       - "3010:3010"

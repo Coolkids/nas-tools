@@ -57,7 +57,9 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 # 安装 uv（Rust 编写的 Python 包管理器，加速构建）
-RUN curl -LsSf https://astral.sh/uv/install.sh | sh
+RUN curl -fsSL https://astral.sh/uv/install.sh -o /tmp/install-uv.sh \
+    && sh /tmp/install-uv.sh \
+    && rm /tmp/install-uv.sh
 ENV PATH="/root/.local/bin:${PATH}" \
     UV_PYTHON_INSTALL_DIR="/opt/python" \
     UV_LINK_MODE=copy
@@ -80,8 +82,14 @@ RUN SITE_PACKAGES=$(python3 -c "import site; print(site.getsitepackages()[0])") 
     && echo '/app/nas-tools' > "$SITE_PACKAGES/nas-tools.pth"
 
 # 安装 rclone、RustFS CLI
-RUN curl -fsSL https://rclone.org/install.sh | bash \
-    && if [ "$TARGETPLATFORM" = "linux/amd64" ]; then ARCH=amd64; elif [ "$TARGETPLATFORM" = "linux/arm64" ]; then ARCH=arm64; else ARCH=amd64; fi \
+RUN case "$TARGETPLATFORM" in \
+        linux/amd64) ARCH=amd64 ;; \
+        linux/arm64) ARCH=arm64 ;; \
+        *) echo "不支持的平台 $TARGETPLATFORM" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL https://rclone.org/install.sh -o /tmp/install-rclone.sh \
+    && bash /tmp/install-rclone.sh \
+    && rm /tmp/install-rclone.sh \
     && curl -fsSL "https://github.com/rustfs/cli/releases/download/v${RUSTFS_CLI_VERSION}/rustfs-cli-linux-${ARCH}-v${RUSTFS_CLI_VERSION}.tar.gz" -o /tmp/rc.tar.gz \
     && tar -xzf /tmp/rc.tar.gz -C /usr/bin rc \
     && chmod +x /usr/bin/rc \
@@ -94,17 +102,17 @@ COPY --from=frontend-builder /frontend/dist /app/web/dist
 RUN groupadd -r nastool && useradd -r -g nastool -d /app -s /usr/sbin/nologin nastool
 
 # nginx 配置
-COPY docker/nginx.conf /etc/nginx/conf.d/default.conf
+COPY --chmod=0644 docker/nginx.conf /etc/nginx/conf.d/default.conf
 RUN rm -f /etc/nginx/sites-enabled/default \
     && sed -i 's/^user /# user /; s|pid /run/nginx.pid|pid /tmp/nginx.pid|' /etc/nginx/nginx.conf
 
 # supervisor 配置
 RUN mkdir -p /var/run/supervisor
-COPY docker/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
+COPY --chmod=0644 docker/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 
 # logrotate 配置
 RUN mkdir -p /etc/logrotate.d
-COPY docker/nastool /etc/logrotate.d/nastool
+COPY --chmod=0644 docker/nastool /etc/logrotate.d/nastool
 
 ARG BACKEND_REF=main
 ARG FRONTEND_REF=main

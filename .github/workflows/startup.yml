@@ -3,6 +3,11 @@ name: 后端启动校验
 on:
   pull_request:
     paths:
+      - app/**
+      - web/**
+      - run.py
+      - config.py
+      - config/config.example.yaml
       - pyproject.toml
       - uv.lock
       - third_party/anitopy
@@ -23,7 +28,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@v7
         with:
-          python-version: "3.14"
+          python-version: "3.15"
       - name: 安装锁定的生产依赖
         run: uv sync --locked --no-dev
       - name: 准备启动校验使用的独立存储

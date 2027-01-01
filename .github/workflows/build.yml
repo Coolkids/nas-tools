@@ -1,63 +1,99 @@
-name: Build NAStool Image
+name: 构建与发布 NAS-Tools
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - main
-    paths:
-      - version.py
-      - config/config.example.yaml
-      - .dockerignore
-      - docker/Dockerfile
-      - docker/nginx.conf
-      - docker/supervisord.conf
-      - docker/entrypoint.sh
-      - .github/workflows/build.yml
-      - pyproject.toml
-      - uv.lock
-      - docker/valkey.conf
-      - app/storage/**
-      - migration/**
+    inputs:
+      publish:
+        description: 推送 Docker 镜像并创建 GitHub Release
+        type: boolean
+        default: false
+      frontend_ref:
+        description: 远端前端分支、标签或提交
+        type: string
+        default: refs/heads/main
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: nastools-release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
-    name: Build Docker Image
-    outputs:
-      frontend: ${{ steps.frontend.outputs.sha }}
-      digest: ${{ steps.image.outputs.digest }}
+    name: 构建 Docker 镜像
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.versions.outputs.version }}
+      frontend: ${{ steps.versions.outputs.frontend }}
+      digest: ${{ steps.image.outputs.digest }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Get version
+      - name: 核对后端版本与前端提交
+        id: versions
+        env:
+          FRONTEND_REF: ${{ inputs.frontend_ref }}
+          PUBLISH: ${{ inputs.publish }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          app_version=$(cat version.py |sed -ne "s/APP_VERSION\s=\s'v\(.*\)'/\1/gp")
-          echo "app_version=$app_version" >> $GITHUB_ENV
+          version=$(python3 .github/scripts/release-version.py --tag)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$PUBLISH" == true ]]; then
+            if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+              echo "::error::仅允许从 main 发布 v4 镜像"
+              exit 1
+            fi
+            if git show-ref --verify --quiet "refs/tags/$version"; then
+              if [[ "$(git rev-parse "refs/tags/$version^{commit}")" != "$GITHUB_SHA" ]]; then
+                echo "::error::版本标签已指向其他提交"
+                exit 1
+              fi
+            fi
+            if gh release view "$version" >/dev/null 2>&1; then
+              echo "::error::此版本已发布，请更新版本号"
+              exit 1
+            fi
+          fi
 
-      - name: Resolve frontend revision
-        id: frontend
-        run: |
-          revision=$(git ls-remote --exit-code https://github.com/Coolkids/nas-tools-web.git refs/heads/main)
-          echo "sha=${revision%%[[:space:]]*}" >> "$GITHUB_OUTPUT"
+          frontend_dir=$(mktemp -d)
+          git init -q "$frontend_dir"
+          git -C "$frontend_dir" fetch --depth=1 -- https://github.com/Coolkids/nas-tools-web.git "$FRONTEND_REF"
+          frontend=$(git -C "$frontend_dir" rev-parse 'FETCH_HEAD^{commit}')
+          git -C "$frontend_dir" show "$frontend:package.json" |
+            jq -e --arg version "${version#v}" '.version == $version' >/dev/null
+          git -C "$frontend_dir" show "$frontend:package-lock.json" |
+            jq -e --arg version "${version#v}" '.version == $version and .packages[""].version == $version' >/dev/null
+          echo "frontend=$frontend" >> "$GITHUB_OUTPUT"
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
 
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Login DockerHub
+      - name: 登录 Docker Hub
+        if: inputs.publish
         uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
-      - name: Build & Push
+      - name: 生成镜像标签
+        if: inputs.publish
+        id: tags
+        env:
+          VERSION: ${{ steps.versions.outputs.version }}
+          USERNAME: ${{ secrets.DOCKER_USERNAME }}
+        run: |
+          image="$USERNAME/nas-tools"
+          {
+            echo 'tags<<TAGS'
+            printf '%s\n' "$image:latest" "$image:v4" "$image:$VERSION" "$image:${VERSION#v}"
+            echo 'TAGS'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 构建 amd64 和 arm64 镜像
         id: image
         uses: docker/build-push-action@v7
         with:
@@ -66,80 +102,54 @@ jobs:
           build-args: |
             REPO_URL=${{ github.server_url }}/${{ github.repository }}.git
             BACKEND_REF=${{ github.sha }}
-            FRONTEND_REF=${{ steps.frontend.outputs.sha }}
-          platforms: |
-            linux/amd64
-            linux/arm64
-          push: true
-          tags: |
-            ${{ secrets.DOCKER_USERNAME }}/nas-tools:latest
-            ${{ secrets.DOCKER_USERNAME }}/nas-tools:v3
-            ${{ secrets.DOCKER_USERNAME }}/nas-tools:${{ env.app_version }}
+            FRONTEND_REF=${{ steps.versions.outputs.frontend }}
+          labels: org.opencontainers.image.version=${{ steps.versions.outputs.version }}
+          platforms: linux/amd64,linux/arm64
+          push: ${{ inputs.publish }}
+          tags: ${{ steps.tags.outputs.tags }}
 
   release:
+    if: inputs.publish
     needs: build
-    name: Create Tag and Release
+    name: 创建 GitHub Release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Get version
-        id: version
-        run: |
-          VERSION=$(python3 -c "exec(open('version.py').read()); print(APP_VERSION)")
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-
-      - name: Generate release notes
+      - name: 生成发行说明和附件
         env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          # 首次发布没有上一个版本，使用全部提交历史。
-          PRE_TAG=$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD^ 2>/dev/null || true)
-          git log --reverse --format='- %s (%H)%n%w(0,2,2)%b' "${PRE_TAG:+$PRE_TAG..}HEAD" > "$RUNNER_TEMP/commits.md"
-
-          # 按字符截断提交内容，保留末尾的完整变更链接。
-          python3 - "$RUNNER_TEMP/commits.md" > "$RUNNER_TEMP/release.md" <<'PYTHON'
-          import sys
-
-          with open(sys.argv[1], encoding="utf-8") as commits:
-              text = commits.read(30001)
-          print("## 更新日志\n")
-          print(text[:30000])
-          if len(text) > 30000:
-              print("\n其余提交内容已省略。")
-          PYTHON
-          if [ -n "$PRE_TAG" ]; then
-            printf '\n[查看完整变更](%s/%s/compare/%s...%s)\n' \
-              "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$PRE_TAG" "$VERSION" >> "$RUNNER_TEMP/release.md"
-          else
-            printf '\n[查看全部提交](%s/%s/commits/%s)\n' \
-              "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$VERSION" >> "$RUNNER_TEMP/release.md"
-          fi
-
-      - name: 生成发行清单
-        env:
+          VERSION: ${{ needs.build.outputs.version }}
           FRONTEND: ${{ needs.build.outputs.frontend }}
           IMAGE_DIGEST: ${{ needs.build.outputs.digest }}
         run: |
-          jq -n --arg backend "$GITHUB_SHA" --arg frontend "$FRONTEND" \
+          # 从父提交查找基线，重试时也不会把当前版本当成上一版。
+          previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD^ 2>/dev/null || true)
+          git log --reverse --format='- %s (%h)' "${previous:+$previous..}HEAD" > "$RUNNER_TEMP/commits.md"
+          {
+            printf '## 更新日志\n\n'
+            python3 -c 'import sys; print(sys.stdin.read(30001)[:30000])' < "$RUNNER_TEMP/commits.md"
+            if [[ -n "$previous" ]]; then
+              printf '\n[查看完整变更](%s/%s/compare/%s...%s)\n' \
+                "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$previous" "$VERSION"
+            fi
+          } > "$RUNNER_TEMP/release.md"
+
+          jq -n --arg version "$VERSION" --arg backend "$GITHUB_SHA" --arg frontend "$FRONTEND" \
             --arg image "$IMAGE_DIGEST" --arg lock "$(sha256sum uv.lock | cut -d ' ' -f1)" \
-            '{backend:$backend,frontend:$frontend,image_digest:$image,uv_lock_sha256:$lock,
+            '{version:$version,backend:$backend,frontend:$frontend,image_digest:$image,uv_lock_sha256:$lock,
               mongodb:"9.0.9",cache:"valkey",migration_sources:["sqlite","mysql","mariadb","postgresql"]}' \
             > "$RUNNER_TEMP/nastools-release.json"
           git archive -o "$RUNNER_TEMP/nastools-migration.zip" HEAD migration/legacy docs/database-storage.md config/config.example.yaml ARCHITECTURE_MIGRATION.md
 
-      - name: Create tag and release
+      - name: 发布版本
         env:
+          VERSION: ${{ needs.build.outputs.version }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
-          if git rev-parse "$VERSION" >/dev/null 2>&1; then
-            echo "Tag $VERSION already exists, skipping"
-            exit 0
-          fi
-          git tag "$VERSION"
-          git push origin "$VERSION"
-          gh release create "$VERSION" "$RUNNER_TEMP/nastools-release.json" "$RUNNER_TEMP/nastools-migration.zip" --notes-file "$RUNNER_TEMP/release.md"
+          gh release create "$VERSION" "$RUNNER_TEMP/nastools-release.json" "$RUNNER_TEMP/nastools-migration.zip" \
+            --target "$GITHUB_SHA" --latest --title "$VERSION" --notes-file "$RUNNER_TEMP/release.md"

@@ -27,7 +27,7 @@ docker run -d \
     -v /srv/media:/data \
     --user 1000:1000 \
     -e UMASK=000 \
-    coolkid903/nas-tools
+    coolkid903/nas-tools:v4
 ```
 
 **docker-compose**
@@ -35,7 +35,7 @@ docker run -d \
 ```yaml
 services:
   nas-tools:
-    image: coolkid903/nas-tools:latest
+    image: coolkid903/nas-tools:v4
     ports:
       - "3010:3010"
     user: "1000:1000"
@@ -77,11 +77,12 @@ location / {
 
 ## 后续如何更新
 
-- 使用 `docker compose pull && docker compose up -d --force-recreate` 更新。
+- 同一大版本可以使用 `docker compose pull && docker compose up -d --force-recreate` 更新。
+- 从 v3 升级前按[迁移说明](../docs/database-storage.md)停写并备份。继续使用旧版本时固定到 `v3` 或具体 v3 数字标签。
 
 ## 自行构建
 
-在后端仓库根目录运行以下命令。Dockerfile 从远端获取两个仓库的代码，默认使用各自的 `main`。本地未推送的提交和工作区源码不会被打包。用已推送的提交编号构建，可以避免复用旧的分支缓存。
+在后端仓库根目录运行以下命令。Dockerfile 从远端获取两个仓库的代码，默认使用各自的 `main`。本地未推送的提交和工作区源码不会被打包。构建已发布的版本时，请使用 Release 清单中的前后端提交。发布前检查见[发行说明](../docs/release.md)。
 
 ```sh
 docker build -f docker/Dockerfile \
