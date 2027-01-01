@@ -119,6 +119,8 @@ RUN git init /app/nas-tools \
     && git checkout --detach FETCH_HEAD \
     && git submodule update --init --recursive \
     && uv sync --locked --no-dev --inexact \
+    && uv venv /opt/nastools-export --python /app/.venv/bin/python3 \
+    && uv pip install --python /opt/nastools-export/bin/python -r migration/legacy/requirements.txt \
     && rm -rf /tmp/* /root/.cache
 
 # 环境变量

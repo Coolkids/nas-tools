@@ -167,9 +167,9 @@ def extract(conn, output, auxiliary=None):
     return result
 
 
-def export(config, output):
+def export(config, output, *, legacy_sqlite=False):
     cfg = YAML(typ="safe").load(config.read_text())
-    if not isinstance(cfg, dict) or "mongodb" in cfg and "database" not in cfg:
+    if not isinstance(cfg, dict) or ("mongodb" in cfg and "database" not in cfg and not legacy_sqlite):
         raise SourceError("请提供原版配置文件")
     source = cfg.get("database")
     if source is None:
@@ -177,6 +177,8 @@ def export(config, output):
     if not isinstance(source, dict):
         raise SourceError("旧版数据库配置无效")
     kind = str(source.get("type") or "sqlite").strip().lower()
+    if legacy_sqlite and kind != "sqlite":
+        raise SourceError("按 SQLite 迁移时不能指定其他旧数据库")
     root = config.parent
     output.mkdir(mode=0o700, parents=False, exist_ok=False)
     snapshot = (sqlite_snapshot(root / "db/nastools.db", output) if kind == "sqlite"
@@ -207,10 +209,11 @@ if __name__ == "__main__":
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--offline", action="store_true", required=True, help="确认所有旧业务实例已停写")
+    parser.add_argument("--legacy-sqlite", action="store_true", help="使用原配置目录下的 SQLite 文件")
     args = parser.parse_args()
     os.umask(0o077)
     try:
-        export(args.config, args.output)
+        export(args.config, args.output, legacy_sqlite=args.legacy_sqlite)
     except SourceError as exc:
         parser.exit(1, f"{exc}\n")
     except Exception as exc:

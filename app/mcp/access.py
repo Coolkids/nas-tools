@@ -6,6 +6,7 @@ import secrets
 import time
 import uuid
 from app.storage.unit import transaction
+from app.storage.documents import next_id
 
 SCOPES = {"organize:write": "执行媒体整理", "organize:attachments": "处理同名附件",
           "organize:preview": "扫描授权目录和审核整理清单", "status:read": "查看服务状态", "subscriptions:read": "查询作品及订阅、预览搜索词",
@@ -32,14 +33,23 @@ TOOL_SCOPES = {
 
 
 def audit(session, action, result, token_id=None, request_id=None):
-    session.insert("mcp_audit", request_id=request_id or uuid.uuid4().hex, action=action,
-                   token_id=token_id, result=result, created=int(time.time()))
-    if secrets.randbelow(64) == 0:
-        async def prune(db, tx):
-            boundary = await db.mcp_audit.find({}, {"_id": 1}, session=tx).sort("_id", -1).skip(1999).limit(1).to_list()
-            if boundary:
-                await db.mcp_audit.delete_many({"_id": {"$lt": boundary[0]["_id"]}}, session=tx)
-        session.call(prune)
+    record = audit_record(action, result, token_id, request_id)
+    prune = secrets.randbelow(64) == 0
+    session.call(lambda db, tx: insert_audit(db, tx, record, prune))
+
+
+def audit_record(action, result, token_id, request_id):
+    return dict(request_id=request_id or uuid.uuid4().hex, action=action,
+                token_id=token_id, result=result, created=int(time.time()))
+
+
+async def insert_audit(db, tx, record, prune):
+    identity = await next_id(db, "mcp_audit", session=tx)
+    await db.mcp_audit.insert_one({"_id": identity, "id": identity, **record}, session=tx)
+    if prune:
+        boundary = await db.mcp_audit.find({}, {"_id": 1}, session=tx).sort("_id", -1).skip(1999).limit(1).to_list()
+        if boundary:
+            await db.mcp_audit.delete_many({"_id": {"$lt": boundary[0]["_id"]}}, session=tx)
 
 
 def active(token):

@@ -10,6 +10,10 @@
 
 ## 从旧版升级
 
+Docker 普通启动会检查旧配置。缺少 `mongodb` 或 `valkey` 时使用对应的内置服务，已有连接设置继续使用。更新前请先停掉旧容器和其他写入者，并备份整个配置卷及数据库。容器依次导出、暂存、转换、验收，完成后才切换配置并启动应用。迁移包保存在 `db/upgrade-v1/export`，原数据库与原配置备份可用于回退。导出包含业务数据与凭据，请与配置卷使用相同的访问控制。
+
+迁移中断后可保留现有目录和目标库，并重启容器继续。若校验失败，请根据日志排查源库、原主密钥及目标连接。以下步骤适用于手动迁移、只读验收和预先准备外部目标库。
+
 1. 先在旧版完成旧库结构升级，排空识别暂存、文件任务及维护任务，停止所有写入者。完整复制配置目录，包含隐藏文件和辅助 SQLite 数据库。远程数据库另做原生备份。
 2. 使用独立的[旧库导出器](../migration/legacy/README.md)导出 SQLite、MySQL、MariaDB 或 PostgreSQL。将导出包只读挂载为 `/backup/export-001`。敏感材料按原库权限保护。
 3. 保留原 `/config/config.yaml`，在相同目录复制出 `config.next.yaml`。保留业务设置，删除旧 `database` 节，旧 `cache` 节只保留 `ttl_seconds`。明确配置 `mongodb` 和 `valkey` 两节。建议使用分行 YAML，包含 `::/0` 的 IPv6 值请加引号。使用空目标数据库，保留原 `.recognition-master.key` 或传入原 `NASTOOL_RECOGNITION_MASTER_KEY`。

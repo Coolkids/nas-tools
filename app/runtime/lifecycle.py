@@ -198,7 +198,12 @@ class Runtime:
             future.cancel()
             raise
 
-    async def from_other_loop(self, factory):
+    async def run_async(self, factory):
+        # MCP 与业务服务可以共用应用循环。同一循环直接执行，其他循环才提交。
+        if asyncio.get_running_loop() is self._loop:
+            if self._resources.stopping.is_set():
+                raise RuntimeError("异步运行时正在关闭")
+            return await self._execute(factory)
         return await asyncio.wrap_future(self.submit(factory))
 
     async def _drain(self):

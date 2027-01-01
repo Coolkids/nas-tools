@@ -12,9 +12,9 @@
 
 宿主机先准备好可写的配置目录和媒体目录，按实际情况替换示例中的路径与 UID/GID。假设下载目录为 `/srv/media/downloads`、媒体库为 `/srv/media/library`，将 `/srv/media` 整体映射至 `/data`。在 NAS-Tools 中分别填写 `/data/downloads` 和 `/data/library`。已有部署请沿用原容器路径，避免使历史记录、目录授权和下载器路径失效。
 
-持久挂载整个 `/config`。内置 MongoDB 数据位于 `db/mongodb`，内置 Valkey 数据位于 `cache/valkey`。已有部署需先按[数据库迁移和备份恢复](../docs/database-storage.md)进行离线迁移。
+持久挂载整个 `/config`。内置 MongoDB 数据位于 `db/mongodb`，内置 Valkey 数据位于 `cache/valkey`。旧版升级前先停止旧容器并备份配置卷和数据库。新版容器首次启动时会校验并迁移旧数据，配置缺少 MongoDB 或 Valkey 时启用相应的内置服务。手动迁移和回退见[数据库迁移和备份恢复](../docs/database-storage.md)。
 
-首次启动时，若挂载目录中没有 `config.yaml`，NAS-Tools 会从镜像内的 `config/config.example.yaml` 创建 `/config/config.yaml`。重启和升级不会覆盖已有配置。请勿将模板直接挂载为运行配置。
+首次启动时，若挂载目录中没有 `config.yaml`，NAS-Tools 会从镜像内的 `config/config.example.yaml` 创建 `/config/config.yaml`。常规重启保留已有配置。升级会备份原配置，保留业务设置和显式配置的外部服务。请勿将模板直接挂载为运行配置。
 
 **docker cli**
 
