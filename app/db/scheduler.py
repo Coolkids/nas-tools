@@ -141,10 +141,11 @@ class PersistentBackgroundScheduler(BackgroundScheduler):
                          next_run_time=undefined, **interval):
         trigger = IntervalTrigger(timezone=self.timezone, **interval)
         return self.add_persistent_job(reference, trigger, id=id, args=args, kwargs=kwargs,
-                                       next_run_time=next_run_time)
+                                       next_run_time=next_run_time,
+                                       _implicit_start=interval.get("start_date") is None)
 
     def add_persistent_job(self, reference, trigger, *, id, args=(), kwargs=None,
-                           next_run_time=undefined, reschedule_on_change=False):
+                           next_run_time=undefined, reschedule_on_change=False, _implicit_start=False):
         if self.state == STATE_STOPPED:
             raise RuntimeError("请先以暂停状态启动调度器")
         arguments = (reference, tuple(args), dict(kwargs or {}))
@@ -152,9 +153,22 @@ class PersistentBackgroundScheduler(BackgroundScheduler):
             existing = self.get_job(id)
             saved = self.store.saved.get(id)
             if existing:
-                previous = str(existing.trigger)
-                next_run_time = existing.next_run_time
-            elif saved:
+                # 间隔触发器默认从当前时间起算，周期性同步时忽略自动生成的起点。
+                current = existing.trigger.__getstate__()
+                desired = trigger.__getstate__()
+                if _implicit_start and isinstance(existing.trigger, IntervalTrigger):
+                    current.pop("start_date", None)
+                    desired.pop("start_date", None)
+                changed = type(existing.trigger) is not type(trigger) or current != desired
+                if not changed and existing.func is run_persistent_job and existing.args == arguments:
+                    return existing
+                changes = dict(func=run_persistent_job, args=arguments, kwargs={})
+                if changed:
+                    changes["trigger"] = trigger
+                    if reschedule_on_change and existing.next_run_time is not None:
+                        changes["next_run_time"] = trigger.get_next_fire_time(None, datetime.now(self.timezone))
+                return self.modify_job(id, **changes)
+            if saved:
                 previous = saved.get("trigger")
                 stamp = saved["next_run_time"]
                 next_run_time = datetime.fromtimestamp(stamp, self.timezone) if stamp is not None else None
@@ -163,7 +177,7 @@ class PersistentBackgroundScheduler(BackgroundScheduler):
             if reschedule_on_change and previous and previous != str(trigger) and next_run_time is not None:
                 next_run_time = trigger.get_next_fire_time(None, datetime.now(self.timezone))
             return self.add_job(run_persistent_job, trigger, id=id, name=id, args=arguments,
-                                next_run_time=next_run_time, replace_existing=True)
+                                next_run_time=next_run_time)
 
     def reconcile_jobs(self):
         with self._jobstores_lock:

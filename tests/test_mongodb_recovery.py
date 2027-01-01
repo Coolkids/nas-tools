@@ -104,3 +104,74 @@ def test_resume_and_verify(storage, tmp_path):
             await stage_table(db, tmp_path, "probe", entry, control, "test")
 
     runtime.service(exercise).result(15)
+
+
+def test_scheduler_registration_is_idempotent(storage):
+    from apscheduler.events import EVENT_JOB_ADDED, EVENT_JOB_MODIFIED
+    from app.db.scheduler import PersistentBackgroundScheduler
+
+    scheduler = PersistentBackgroundScheduler("main")
+    scheduler.start(paused=True)
+    events = []
+    scheduler.add_listener(lambda event: events.append(event.code), EVENT_JOB_ADDED | EVENT_JOB_MODIFIED)
+    try:
+        def register(seconds=300, args=()):
+            return scheduler.add_interval_job("app.db:init_db", id="refresh", seconds=seconds, args=args)
+
+        job = register()
+        scheduler.reconcile_jobs()
+        trigger, scheduled = job.trigger, job.next_run_time
+        with ThreadPoolExecutor(4) as pool:
+            assert all(result is job for result in pool.map(lambda _: register(), range(12)))
+        assert events == [EVENT_JOB_ADDED]
+        assert not scheduler.store.pending
+        assert job.trigger is trigger and job.next_run_time == scheduled
+
+        register(args=("updated",))
+        assert job.trigger is trigger and job.args[1] == ("updated",)
+        register(seconds=60)
+        assert job.trigger.interval.total_seconds() == 60
+        assert job.next_run_time == scheduled
+        assert events == [EVENT_JOB_ADDED, EVENT_JOB_MODIFIED, EVENT_JOB_MODIFIED]
+
+        scheduler.pause_job(job.id)
+        register(seconds=60)
+        assert job.next_run_time is None
+        scheduler.remove_job(job.id)
+        assert register() is not job
+        assert events.count(EVENT_JOB_ADDED) == 2
+    finally:
+        scheduler.shutdown()
+
+
+def test_hot_refresh_control_does_not_reregister(storage):
+    from unittest.mock import patch
+    from apscheduler.events import EVENT_JOB_ADDED, EVENT_JOB_MODIFIED
+    from app.db.scheduler import PersistentBackgroundScheduler
+    from app.media.recognition import refresh_worker
+
+    scheduler = PersistentBackgroundScheduler("main")
+    scheduler.start(paused=True)
+    events = []
+    scheduler.add_listener(lambda event: events.append((event.code, event.job_id)),
+                           EVENT_JOB_ADDED | EVENT_JOB_MODIFIED)
+    try:
+        with patch.object(refresh_worker, "gate", return_value=False), \
+                patch.object(refresh_worker, "RefreshWorker") as factory:
+            policy = {"refresh_scan_interval_seconds": 300}
+            worker = factory.return_value
+            worker.config.return_value = {"recognition": {"cache_v3": policy}}
+            worker.capabilities.return_value = dict(requested_enabled=True, cache_enabled=True,
+                                                    effective_enabled=True)
+            refresh_worker.sync_schedule(scheduler)
+            scheduler.reconcile_jobs()
+            for _ in range(3):
+                refresh_worker.sync_schedule(scheduler)
+            assert not scheduler.store.pending
+            assert events == [(EVENT_JOB_ADDED, "recognition_hot_refresh"),
+                              (EVENT_JOB_ADDED, "recognition_hot_refresh_control")]
+            policy["refresh_scan_interval_seconds"] = 120
+            refresh_worker.sync_schedule(scheduler)
+            assert events[2:] == [(EVENT_JOB_MODIFIED, "recognition_hot_refresh")]
+    finally:
+        scheduler.shutdown()
