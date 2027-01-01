@@ -8,6 +8,10 @@
 - 以非 root 用户执行任务，降低程序权限和潜在风险；
 - 可以设置文件掩码权限 umask。
 
+## 部署硬件要求
+
+**先确认 CPU 指令集：** 内置 MongoDB 9.0.9 要求 x86_64 支持 AVX 且满足微架构要求，ARM64 至少 ARMv8.2-A。虚拟机需检查实际暴露的指令集。建议使用 4 核、8 GiB 内存和 SSD 运行内置数据库及缓存。小型部署和外部数据库方案、内核兼容性、启动前检查见[完整硬件要求](../docs/hardware-requirements.md)。
+
 ## 创建
 
 宿主机先准备好可写的配置目录和媒体目录，按实际情况替换示例中的路径与 UID/GID。假设下载目录为 `/srv/media/downloads`、媒体库为 `/srv/media/library`，将 `/srv/media` 整体映射至 `/data`。在 NAS-Tools 中分别填写 `/data/downloads` 和 `/data/library`。已有部署请沿用原容器路径，避免使历史记录、目录授权和下载器路径失效。
