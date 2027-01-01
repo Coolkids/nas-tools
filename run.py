@@ -211,6 +211,21 @@ def initialize_services():
 
 @asynccontextmanager
 async def lifespan(app):
+    # Uvicorn 将启动异常转为退出码，保留原始异常供主进程报告。
+    app.state.startup_error = None
+    started = False
+    try:
+        async with application_lifespan(app):
+            started = True
+            yield
+    except Exception as error:
+        if not started:
+            app.state.startup_error = error
+        raise
+
+
+@asynccontextmanager
+async def application_lifespan(app):
     import hmac
     from app.mcp.server import lifespan as mcp_lifespan
     async with async_runtime.lifespan() as resources:

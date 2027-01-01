@@ -61,8 +61,15 @@ class Resources:
         from app.storage.ready import record_version
 
         cfg = Config()
-        settings = StorageSettings.model_validate(cfg.get_config())
         directory = Path(cfg.get_config_path())
+        config = cfg.get_config()
+        if not config.get("mongodb") and ("database" in config or (directory / "db/nastools.db").exists()):
+            raise RuntimeError("检测到旧版数据库配置，请先按 docs/database-storage.md 迁移到 MongoDB，"
+                               "保留原配置和原库。直接运行 run.py 需配置外部 MongoDB 副本集和 Valkey。")
+        settings = StorageSettings.model_validate(config)
+        if settings.mongodb.mode == "internal" and not (directory / ".mongodb-password").is_file():
+            raise RuntimeError("缺少内置 MongoDB 凭据。直接运行 run.py 请配置 mongodb.mode 为 external "
+                               "并指定支持事务的副本集。容器部署请检查启动入口和配置卷。")
         self.storage = StorageClients(settings, directory)
         version = await self.storage.open()
         await self.blocking(record_version, directory, settings.mongodb.mode, version)

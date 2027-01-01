@@ -89,6 +89,9 @@ async def serve(app, options, stopping):
         else:
             await server.serve()
     except SystemExit as error:
-        raise RuntimeError("ASGI 服务启动失败") from error
+        cause = getattr(app.state, "startup_error", None)
+        if cause is not None:
+            raise cause from None
+        raise RuntimeError(f"ASGI 服务启动失败，请检查监听地址 {options['host']} 和端口 {options['port']}") from error
     if not server.started:
         raise RuntimeError("FastAPI 生命周期启动失败")
