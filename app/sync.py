@@ -1,21 +1,105 @@
 import os
+import re
+import stat
 import threading
 import traceback
+from xml.etree import ElementTree
 
 import log
+from pymongo.errors import PyMongoError
 from app.conf import ModuleConf
 from app.runtime.lifecycle import runtime
 from app.runtime.background import BackgroundBusy
 from app.services.monitor import DirectoryMonitor
 from app.services.transfers import monitor_async
+from app.transfer_tasks import PathConflict, canonical, occupy
 from app.helper import DbHelper
 from config import RMT_MEDIAEXT, Config
 from app.filetransfer import FileTransfer
 from app.utils.commons import singleton
 from app.utils import PathUtils, ExceptionUtils
-from app.utils.types import SyncType, OsType
+from app.utils.types import SyncType, OsType, RmtMode
 
 lock = threading.Lock()
+_DIRECTORY_METADATA = {".ds_store", "thumbs.db", "desktop.ini", "movie.nfo", "tvshow.nfo", "season.nfo"}
+_DIRECTORY_ART = {
+    "folder", "poster", "fanart", "banner", "clearart", "clearlogo", "logo", "landscape",
+    "disc", "background", "show", "thumb", "backdrop",
+}
+_ART_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".tbn"}
+_SEASON_ART = re.compile(r"season[0-9]{1,3}-(?:poster|banner|landscape|thumb)")
+_EPISODE_NAME = re.compile(r"(?<![a-z0-9])s[0-9]{1,3}[ ._-]*e[0-9]{1,4}(?![0-9])")
+
+
+def _removable_metadata(path, info):
+    name = os.path.basename(path)
+    name = name.casefold()
+    stem, extension = os.path.splitext(name)
+    if name in _DIRECTORY_METADATA:
+        return True
+    if extension in _ART_EXTENSIONS:
+        return stem in _DIRECTORY_ART or _SEASON_ART.fullmatch(stem) is not None
+    if extension != ".nfo":
+        return False
+    if name == "episode.nfo" or _EPISODE_NAME.search(stem):
+        return True
+    # 无季集标记的文件也可能是剧集 NFO，只读取有限的文件头确认根元素。
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            current = os.fstat(stream.fileno())
+            if not stat.S_ISREG(current.st_mode) or not os.path.samestat(current, info):
+                return False
+            header = stream.read(16 * 1024)
+        parser = ElementTree.XMLPullParser(events=("start",))
+        parser.feed(header)
+        return next((element.tag == "episodedetails" for _, element in parser.read_events()), False)
+    except (OSError, ElementTree.ParseError, UnicodeError, LookupError):
+        return False
+
+
+def _remove_metadata_directory(path, blocked):
+    """先核对整个目录树，再逐个删除确认过的目录级元数据和空目录。"""
+    folders, files = [], []
+    remaining = [path]
+    while remaining:
+        current = remaining.pop()
+        if blocked(current) or PathUtils.is_invalid_path(current) or os.path.ismount(current):
+            return False
+        folder_stat = os.lstat(current)
+        if not stat.S_ISDIR(folder_stat.st_mode) or canonical(current) != current:
+            return False
+        folders.append((current, folder_stat))
+        with os.scandir(current) as entries:
+            for entry in entries:
+                entry_path = os.path.normcase(entry.path)
+                if entry.is_dir(follow_symlinks=False):
+                    remaining.append(entry_path)
+                elif entry.is_file(follow_symlinks=False):
+                    info = entry.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(info.st_mode) or not _removable_metadata(entry_path, info):
+                        return False
+                    files.append((entry_path, info))
+                else:
+                    return False
+
+    def unchanged(location, expected):
+        current = os.lstat(location)
+        return canonical(location) == location and os.path.samestat(current, expected)
+
+    if not all(unchanged(folder, info) for folder, info in folders):
+        return False
+    for file, info in files:
+        current = os.lstat(file)
+        if (canonical(file) != file or current.st_mode != info.st_mode or not os.path.samestat(current, info)
+                or current.st_mtime_ns != info.st_mtime_ns or current.st_size != info.st_size):
+            return False
+        os.unlink(file)
+    for folder, info in reversed(folders):
+        if not unchanged(folder, info):
+            return False
+        os.rmdir(folder)
+    return True
 
 
 @singleton
@@ -112,6 +196,38 @@ class Sync(object):
             return []
         return [os.path.normpath(key) for key in self.sync_dir_config.keys()]
 
+    def _cleanup_moved_directory(self, folder, monitor):
+        if not folder or not monitor:
+            return
+        root = canonical(monitor)
+        current = os.path.normcase(os.path.abspath(folder))
+        directories = self.sync_dir_config
+        watched = {canonical(path) for path in directories}
+        if root not in watched:
+            return
+        protected = {
+            canonical(path) for item in directories.values()
+            for path in (item.get("target"), item.get("unknown")) if path
+        }
+
+        def blocked(path):
+            return (any(PathUtils.is_path_in_path(path, watch) for watch in watched)
+                    or any(PathUtils.is_path_in_path(path, target) or PathUtils.is_path_in_path(target, path)
+                           for target in protected)
+                    or self.filetransfer.is_target_dir_path(path))
+
+        while (current != root and PathUtils.is_path_in_path(root, current)
+               and canonical(current) == current and not blocked(current)):
+            try:
+                with occupy(current):
+                    if not _remove_metadata_directory(current, blocked):
+                        break
+                log.info("【Sync】已清理移动后的源目录：%s" % current)
+            except (OSError, PathConflict, PyMongoError, RuntimeError):
+                # 新文件到达、目录被占用或权限不足时保留目录。
+                break
+            current = os.path.dirname(current)
+
     def file_change_handler(self, text, event_path):
         """接收监听进程发来的文件事件。"""
         try:
@@ -172,7 +288,8 @@ class Sync(object):
                 if not is_root_path:
                     with lock:
                         info = self._need_sync_paths.setdefault(from_dir, {
-                            'target': target_path, 'unknown': unknown_path, 'syncmod': sync_mode, 'files': []})
+                            'target': target_path, 'unknown': unknown_path, 'syncmod': sync_mode,
+                            'monitor': monitor_dir, 'files': []})
                         if event_path not in info['files']:
                             info['files'].append(event_path)
                     return
@@ -213,11 +330,15 @@ class Sync(object):
                             # 文件已写入，只补写历史，不能再次转移。
                             with lock:
                                 self._history_pending.add((path, monitor, target))
+                        if mode == RmtMode.MOVE:
+                            self._cleanup_moved_directory(os.path.dirname(path), monitor)
                 else:
                     ret, msg = self.filetransfer.transfer_media(in_from=SyncType.MON, in_path=path,
                         target_dir=target, unknown_dir=unknown, rmt_mode=mode)
                     if not ret:
                         log.warn("【Sync】%s 转移失败：%s" % (path, msg))
+                    elif mode == RmtMode.MOVE:
+                        self._cleanup_moved_directory(os.path.dirname(path), monitor)
             except Exception as error:
                 ExceptionUtils.exception_traceback(error)
 
@@ -259,6 +380,8 @@ class Sync(object):
                     unknown_dir=info['unknown'], rmt_mode=info['syncmod'], root_path=root)
                 if not ret:
                     log.warn("【Sync】%s 转移失败：%s" % (path, msg))
+                elif info['syncmod'] == RmtMode.MOVE:
+                    self._cleanup_moved_directory(src, info.get('monitor'))
             except Exception:
                 # 保留失败批次，并合并转移期间新到的文件。
                 with lock:
@@ -316,6 +439,10 @@ class Sync(object):
                         log.info("【Sync】%s 同步完成" % link_file)
                 if pending_history:
                     self.dbhelper.insert_sync_history_many(pending_history)
+                    if sync_mode == RmtMode.MOVE:
+                        moved_dirs = {os.path.dirname(path) for path, _, _ in pending_history}
+                        for folder in sorted(moved_dirs, key=lambda path: -path.count(os.path.sep)):
+                            self._cleanup_moved_directory(folder, monpath)
             else:
                 for path in PathUtils.get_dir_level1_medias(monpath, RMT_MEDIAEXT):
                     if PathUtils.is_invalid_path(path):
@@ -327,6 +454,9 @@ class Sync(object):
                                                                     rmt_mode=sync_mode)
                     if not ret:
                         log.error("【Sync】%s 处理失败：%s" % (monpath, ret_msg))
+                    elif sync_mode == RmtMode.MOVE:
+                        folder = path if os.path.isdir(path) else os.path.dirname(path)
+                        self._cleanup_moved_directory(folder, monpath)
 
 
 def run_monitor():

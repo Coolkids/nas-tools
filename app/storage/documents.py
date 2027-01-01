@@ -93,6 +93,7 @@ async def prepare_business_database(database, directory, config):
     from app.storage.bootstrap import private_file
 
     root = directory / "db"
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
     binding = root / "business-instance"
     expected = binding.read_text().strip() if binding.exists() else None
     collections = set(await database.list_collection_names())

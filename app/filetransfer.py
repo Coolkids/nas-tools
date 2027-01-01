@@ -1063,7 +1063,7 @@ class FileTransfer:
         log.info("【Rmt】%s 处理完成，总数：%s，失败：%s" % (in_path, total_count, failed_count))
         if alert_count > 0:
             self.message.send_transfer_fail_message(in_path, alert_count, "、".join(alert_messages))
-        # 整理只处理选中的文件，不清理源目录和剩余元数据。
+        # 通用转移只处理选中的文件，移动后的源目录由目录同步单独处理。
         if failed_count:
             return __finish_transfer(False, error_message or f"有 {failed_count} 项跳过或失败，请核对目标")
         return __finish_transfer(success_flag, error_message)
