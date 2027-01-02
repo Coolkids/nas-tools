@@ -72,11 +72,20 @@ def test_scrape(storage, tmp_path):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
 
+    from io import BytesIO
+    from PIL import Image
+
+    images = {}
+    for n in range(7):
+        buffer = BytesIO()
+        Image.new("RGB", (2, 2), (n * 30, 0, 0)).save(buffer, format="JPEG")
+        images[f"/{n}"] = buffer.getvalue()
+
     class ImageHandler(BaseHTTPRequestHandler):
         def do_GET(self):
             self.send_response(200)
             self.end_headers()
-            self.wfile.write(self.path.encode())
+            self.wfile.write(images[self.path])
 
     with ThreadingHTTPServer(("127.0.0.1", 0), ImageHandler) as server:
         thread = Thread(target=server.serve_forever)
@@ -85,7 +94,7 @@ def test_scrape(storage, tmp_path):
             files = {tmp_path / f"{n}.jpg": f"http://127.0.0.1:{server.server_port}/{n}" for n in range(7)}
             (tmp_path / "0.jpg").write_bytes(b"keep")
             scraper._Scraper__download_images(files)
-            assert [f.read_bytes() for f in files] == [b"keep"] + [f"/{n}".encode() for n in range(1, 7)]
+            assert [f.read_bytes() for f in files] == [b"keep"] + [images[f"/{n}"] for n in range(1, 7)]
         finally:
             server.shutdown()
             thread.join()
