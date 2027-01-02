@@ -251,3 +251,60 @@ def test_download_waits_for_title(service, monkeypatch, placeholder):
 def test_magnet_display_name(suffix, expected):
     from app.utils.torrent import Torrent
     assert Torrent.get_magnet_title(MAGNET + suffix) == expected
+
+
+@pytest.mark.parametrize("movie", [True, False])
+def test_interrupted_subscription_search(service, movie):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from app.runtime.lifecycle import runtime
+    from app.subscribe import recover_subscription_searches
+
+    helper = service.dbhelper
+    load = helper.get_rss_movies if movie else helper.get_rss_tvs
+    for index, state in enumerate(("S", "D", "R"), 1):
+        media = Mock(title=f"恢复订阅{index}", year=2025, tmdb_id=index)
+        media.get_message_image.return_value = ""
+        media.get_season_string.return_value = "S01"
+        if movie:
+            assert helper.insert_rss_movie(media, state=state) == 0
+        else:
+            assert helper.insert_rss_tv(media, total=10, state=state) == 0
+    rid = load(state="S")[0].ID
+    queued = load(state="D")[0].ID
+    runtime.service(recover_subscription_searches).result(10)
+    assert load(rssid=rid)[0].STATE == "R"
+    assert load(rssid=queued)[0].STATE == "D"
+    assert len(load(state="R")) == 2
+
+    async def exercise(resources):
+        started = asyncio.Event()
+
+        async def wait_for_cancel(*args, **kwargs):
+            started.set()
+            await asyncio.Event().wait()
+
+        prepare = Mock(return_value={"media_info": media})
+        if movie:
+            service._prepare_movie = prepare
+        else:
+            service._prepare_tv = prepare
+        service.searcher.search_one_async = AsyncMock(side_effect=wait_for_cancel)
+        search = asyncio.create_task(service.search_async(resources, movie=movie, rssid=rid))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            assert (await resources.database(load, None, rid))[0].STATE == "S"
+            await service.search_async(resources, movie=movie, rssid=rid)
+            service.searcher.search_one_async.assert_awaited_once()
+        finally:
+            search.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await search
+        assert (await resources.database(load, None, rid))[0].STATE == "R"
+        # 取消后应能再次手动刷新，搜索报错也应恢复状态。
+        service.searcher.search_one_async.side_effect = RuntimeError("模拟搜索失败")
+        await service.search_async(resources, movie=movie, rssid=rid)
+        assert service.searcher.search_one_async.await_count == 2
+
+    runtime.service(exercise).result(15)
+    assert load(rssid=rid)[0].STATE == "R"

@@ -31,6 +31,19 @@ class SubscriptionRepository:
         async with self.db.client.start_session() as session:
             return await session.with_transaction(callback)
 
+    async def begin_search(self, kind, rssid):
+        result = await self.db[COLLECTIONS[kind]].update_one(
+            {"_id": int(rssid)}, {"$set": {"state": "S"}})
+        return bool(result.matched_count)
+
+    async def reset_searching(self, kind, rssid=None):
+        """启动时恢复全部中断的搜索，运行中只清理指定订阅。"""
+        query = {"state": "S"}
+        if rssid is not None:
+            query["_id"] = int(rssid)
+        result = await self.db[COLLECTIONS[kind]].update_many(query, {"$set": {"state": "R"}})
+        return result.modified_count
+
     async def find_id(self, kind, title, year=None, season=None, tmdbid=None):
         if not title:
             return ""

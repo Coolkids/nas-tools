@@ -22,6 +22,7 @@ class Resources:
         self.maintenance_slots = asyncio.Semaphore(2)
         self.scheduled_locks = defaultdict(asyncio.Lock)
         self.subscription_lock = asyncio.Lock()
+        self.active_subscription_searches = set()
         self.subscription_slots = {True: asyncio.Semaphore(2), False: asyncio.Semaphore(5)}
         # 批量识别与热刷新共用工作池，给其他数据库操作保留名额。
         self.recognition_slots = asyncio.Semaphore(4)

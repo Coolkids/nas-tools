@@ -17,6 +17,17 @@ from app.utils.types import MediaType, SearchType
 from web.backend.web_utils import WebUtils
 
 
+async def recover_subscription_searches(resources):
+    # 定时任务和手动搜索尚未启动，此时的搜索中状态均由上次运行遗留。
+    for kind, label in (("MOV", "电影"), ("TV", "电视剧")):
+        try:
+            count = await resources.storage.subscriptions.reset_searching(kind)
+            if count:
+                log.info(f"【Subscribe】已恢复 {count} 条搜索中断的{label}订阅")
+        except Exception as error:
+            log.error(f"【Subscribe】恢复{label}订阅搜索状态失败：{error}")
+
+
 class Subscribe:
     dbhelper = None
     metahelper = None
@@ -501,19 +512,14 @@ class Subscribe:
         load = self.get_subscribe_movies if movie else self.get_subscribe_tvs
         return load(rid=rssid) if rssid else load(state=state)
 
-    def _rollback_search(self, movie, rssid, error):
-        log.error(f"【Subscribe】订阅 {rssid} 检索失败：{type(error).__name__}")
-        try:
-            update = self.dbhelper.update_rss_movie_state if movie else self.dbhelper.update_rss_tv_state
-            update(rssid=rssid, state="R")
-        except Exception as exc:
-            log.error(f"【Subscribe】订阅 {rssid} 状态回退失败：{type(exc).__name__}")
-
     async def _search_batch(self, resources, movie, state, rssid=None):
         records = await resources.database(self._records, movie, state, rssid)
         if not records:
             return
         pending = iter(records.values())
+        kind = "MOV" if movie else "TV"
+        active = resources.active_subscription_searches
+        subscriptions = resources.storage.subscriptions
         prepare = self._prepare_movie if movie else self._prepare_tv
         finish = self._finish_movie if movie else self._finish_tv
 
@@ -521,14 +527,31 @@ class Subscribe:
             for info in pending:
                 if resources.stopping.is_set():
                     return
+                if info.get("fuzzy_match"):
+                    continue
+                rssid = int(info["id"])
+                key = (kind, rssid)
                 async with resources.subscription_slots[movie]:
+                    # 手动和定时搜索共用标记，避免一个任务清理另一个任务的搜索状态。
+                    if key in active:
+                        continue
+                    active.add(key)
                     try:
+                        if not await subscriptions.begin_search(kind, rssid):
+                            continue
                         args = await resources.database(prepare, info)
                         if args:
                             result = await self.searcher.search_one_async(resources, **args)
                             await resources.database(finish, info, args["media_info"], result)
                     except Exception as error:
-                        await resources.database(self._rollback_search, movie, info.get("id"), error)
+                        log.error(f"【Subscribe】{kind} 订阅 {rssid} 检索失败：{type(error).__name__}")
+                    finally:
+                        try:
+                            await subscriptions.reset_searching(kind, rssid)
+                        except Exception as error:
+                            log.error(f"【Subscribe】{kind} 订阅 {rssid} 状态回退失败：{error}")
+                        finally:
+                            active.discard(key)
 
         async with asyncio.TaskGroup() as group:
             for _ in range(min(len(records), 2 if movie else 5)):
@@ -541,9 +564,6 @@ class Subscribe:
         self.enqueue_search(state, False, rssid).result()
 
     def _prepare_movie(self, rss_info):
-        # 跳过模糊匹配的
-        if rss_info.get("fuzzy_match"):
-            return
         # 搜索站点范围
         rssid = rss_info.get("id")
         name = rss_info.get("name")
@@ -552,13 +572,10 @@ class Subscribe:
         over_edition = rss_info.get("over_edition")
         keyword = rss_info.get("keyword")
 
-        # 开始搜索
-        self.dbhelper.update_rss_movie_state(rssid=rssid, state='S')
         # 识别
         media_info = self.__get_media_info(tmdbid, name, year, MediaType.MOVIE)
         # 未识别到媒体信息
         if not media_info or not media_info.tmdb_info:
-            self.dbhelper.update_rss_movie_state(rssid=rssid, state='R')
             return
         media_info.set_download_info(download_setting=rss_info.get("download_setting"),
                                      save_path=rss_info.get("save_path"))
@@ -608,33 +625,24 @@ class Subscribe:
                                                    media=search_result)
             else:
                 self.finish_rss_subscribe(rssid=rssid, media=media_info)
-        else:
-            self.dbhelper.update_rss_movie_state(rssid=rssid, state='R')
 
     def _prepare_tv(self, rss_info):
         rss_no_exists = {}
-        # 跳过模糊匹配的
-        if rss_info.get("fuzzy_match"):
-            return
         rssid = rss_info.get("id")
         name = rss_info.get("name")
         year = rss_info.get("year") or ""
         tmdbid = rss_info.get("tmdbid")
         over_edition = rss_info.get("over_edition")
         keyword = rss_info.get("keyword")
-        # 开始搜索
-        self.dbhelper.update_rss_tv_state(rssid=rssid, state='S')
         # 识别
         media_info = self.__get_media_info(tmdbid, name, year, MediaType.TV, cache=False)
         # 未识别到媒体信息
         if not media_info or not media_info.tmdb_info:
-            self.dbhelper.update_rss_tv_state(rssid=rssid, state='R')
             return
         # 先同步本季总数和缺集，再使用本轮详情检查媒体库。
         total_ep = self.__refresh_tv_episodes(rss_info, media_info)
         if not total_ep:
             log.warn(f"【Subscribe】无法确认 {name} 的订阅集数，本轮跳过检索")
-            self.dbhelper.update_rss_tv_state(rssid=rssid, state='R')
             return
         # 取下载设置
         media_info.set_download_info(download_setting=rss_info.get("download_setting"),

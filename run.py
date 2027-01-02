@@ -228,6 +228,7 @@ async def lifespan(app):
 async def application_lifespan(app):
     import hmac
     from app.mcp.server import lifespan as mcp_lifespan
+    from app.subscribe import recover_subscription_searches
     async with async_runtime.lifespan() as resources:
         app.state.resources = resources
         app.state.streams = set()
@@ -236,6 +237,7 @@ async def application_lifespan(app):
                                            "sha256").hex()
         observer = None
         try:
+            await recover_subscription_searches(resources)
             observer = await asyncio.to_thread(initialize_services)
             async with mcp_lifespan():
                 yield
