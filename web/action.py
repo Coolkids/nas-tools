@@ -23,7 +23,6 @@ from werkzeug.security import generate_password_hash
 
 import log
 from app.conf import SystemConfig, ModuleConf
-from app.doubansync import DoubanSync
 from app.downloader import Downloader
 from app.downloader.task_metadata import download_snapshot
 from app.downloader.client import Qbittorrent, Transmission
@@ -40,7 +39,8 @@ from app.mediaserver import MediaServer
 from app.message import Message, MessageCenter
 from app.network import NetworkTest
 from app.rsschecker import RssChecker
-from app.scheduler import Scheduler, restart_scheduler, subscription_cron
+from app.cron import linux_cron
+from app.scheduler import Scheduler, restart_scheduler
 from app.subscribe import Subscribe
 from app.sync import Sync
 from app.torrentremover import TorrentRemover
@@ -243,8 +243,6 @@ class WebAction:
             "delete_torrent_remove_task": self.__delete_torrent_remove_task,
             "get_remove_torrents": self.__get_remove_torrents,
             "auto_remove_torrents": self.__auto_remove_torrents,
-            "get_douban_history": self.get_douban_history,
-            "delete_douban_history": self.__delete_douban_history,
             "set_system_config": self.__set_system_config,
             "send_custom_message": self.send_custom_message,
             "media_detail": self.media_detail,
@@ -333,7 +331,6 @@ class WebAction:
             "/ptr": ("autoremovetorrents", "删种"),
             "/ptt": ("pttransfer", "下载文件转移"),
             "/rst": ("sync", "目录同步"),
-            "/db": ("douban", "豆瓣同步"),
             "/ssa": ("subscribe_search_all", "订阅搜索"),
             "/tbl": ("truncate_blacklist", "清理转移缓存"),
             "/trh": ("truncate_rsshistory", "清理RSS缓存"),
@@ -360,9 +357,6 @@ class WebAction:
         if name == "subscribe_search_all":
             service = await resources.database(Subscribe)
             await service.search_async(resources, state="R")
-        elif name == "douban":
-            service = await run_sync(resources, DoubanSync)
-            await service.sync_async(resources, lambda func, *args: run_sync(resources, func, *args))
         elif name == "pttransfer":
             await scheduled_async(resources, lambda: Downloader()._transfer_files())
         elif name == "sync":
@@ -406,11 +400,6 @@ class WebAction:
                                              cfg_value, "http": "%s" % cfg_value}
             else:
                 cfg['app']['proxies'] = {"https": None, "http": None}
-            return cfg
-        # 豆瓣用户列表
-        if cfg_key == "douban.users":
-            vals = cfg_value.split(",")
-            cfg['douban']['users'] = vals
             return cfg
         # 索引器
         if cfg_key == "jackett.indexers":
@@ -505,7 +494,7 @@ class WebAction:
         启动定时服务
         """
         sch_item = data.get("item")
-        if sch_item not in ("autoremovetorrents", "pttransfer", "sync", "douban", "subscribe_search_all",
+        if sch_item not in ("autoremovetorrents", "pttransfer", "sync", "subscribe_search_all",
                             "database_statistics", "recognition_record_cleanup", "transfer_history_cleanup",
                             "subscription_history_cleanup", "download_history_cleanup"):
             return {"code": -1, "retmsg": "未知服务", "item": sch_item}
@@ -1176,6 +1165,7 @@ class WebAction:
         ]
         recognition_cleanup_path = "recognition.records.cleanup"
         cleanup_paths = [recognition_cleanup_path] + history_cleanup_paths
+        cron_fields = {f"{path}.cron" for path in cleanup_paths} | {"scheduler.database_statistics.cron"}
         numeric_fields = {
             "cache.port": int, "cache.db": int,
             "cache.connect_timeout": float, "cache.retry_interval": float,
@@ -1216,12 +1206,21 @@ class WebAction:
                         return {"code": 1, "msg": "订阅搜索周期必须为 0 或介于 6 小时和 365 天之间"}
                 elif value:
                     try:
-                        subscription_cron(value)
+                        linux_cron(value)
                     except ValueError as error:
                         return {"code": 1, "msg": str(error)}
             elif key == "media.mediasync_interval" and (
                     value is None or isinstance(value, str) and not value.strip()):
                 value = ""
+            elif key in cron_fields:
+                if not isinstance(value, str):
+                    return {"code": 1, "msg": "Cron 必须为文本"}
+                value = " ".join(value.split())
+                if value:
+                    try:
+                        linux_cron(value)
+                    except ValueError as error:
+                        return {"code": 1, "msg": str(error)}
             elif key in numeric_fields:
                 try:
                     value = numeric_fields[key](value)
@@ -1310,6 +1309,7 @@ class WebAction:
                     "media.mediasync_interval",
                     "recognition.records.cleanup.enabled",
                     "recognition.records.cleanup.interval_hours",
+                    "recognition.records.cleanup.cron",
                     "recognition.records.cleanup.retention_days",
                     "recognition.records.cleanup.retention_value",
                     "recognition.records.cleanup.retention_unit",
@@ -4749,20 +4749,6 @@ class WebAction:
         """
         tid = data.get("tid")
         TorrentRemover().auto_remove_torrents(taskids=tid)
-        return {"code": 0}
-
-    def get_douban_history(self, data=None):
-        """
-        查询豆瓣同步历史
-        """
-        results = self.dbhelper.get_douban_history()
-        return {"code": 0, "result": [item.as_dict() for item in results]}
-
-    def __delete_douban_history(self, data):
-        """
-        删除豆瓣同步历史
-        """
-        self.dbhelper.delete_douban_history(data.get("id"))
         return {"code": 0}
 
     @staticmethod

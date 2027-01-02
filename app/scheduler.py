@@ -1,13 +1,11 @@
 import datetime
 import logging
 import traceback
-import re
 
-from apscheduler.triggers.combining import OrTrigger
-from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 import log
+from app.cron import linux_cron
 from app.db.scheduler import PersistentBackgroundScheduler
 from app.db.statistics import database_statistics_schedule
 from app.helper import DbHelper
@@ -31,41 +29,6 @@ def _filter_hot_refresh_control_log(record):
                                                     "sync_transfer", "pttransfer", "metadata_save", "rss_search"]
         and (record.msg.startswith('Running job "') or record.msg.endswith(" executed successfully"))
     )
-
-
-def subscription_cron(expression, timezone=None):
-    """将 Linux 五字段数字表达式转换成调度器触发器。"""
-    fields = expression.split()
-    if len(fields) != 5:
-        raise ValueError("订阅搜索 Cron 需要五项：分 时 日 月 星期")
-    values = []
-    for index, (field, low, high, label) in enumerate(zip(
-            fields, (0, 0, 1, 1, 0), (59, 23, 31, 12, 7), "分时日月周")):
-        numbers = set()
-        for part in field.split(","):
-            match = re.fullmatch(r"(?:[*]|([0-9]{1,2})(?:-([0-9]{1,2}))?)(?:/([0-9]{1,2}))?", part)
-            error = f"订阅搜索 Cron 的{label}字段无效，请使用 {low}–{high} 范围内的数字、*、列表、范围或步长"
-            if not match:
-                raise ValueError(error)
-            first, last, step = match.groups()
-            start = int(first) if first else low
-            end = int(last) if last else start if first else high
-            if not low <= start <= end <= high or (first and not last and step):
-                raise ValueError(error)
-            stride = int(step or 1)
-            if stride < 1:
-                raise ValueError(error)
-            numbers.update(range(start, end + 1, stride))
-        if index == 4:
-            # Linux 从周日开始，APScheduler 从周一开始。
-            numbers = {(day - 1) % 7 for day in numbers}
-        values.append("*" if field == "*" else ",".join(map(str, sorted(numbers))))
-    minute, hour, day, month, weekday = values
-    common = dict(minute=minute, hour=hour, month=month, timezone=timezone)
-    # 日和星期均指定具体范围时，Linux 在任一字段匹配时执行。
-    if not fields[2].startswith("*") and not fields[4].startswith("*"):
-        return OrTrigger([CronTrigger(day=day, **common), CronTrigger(day_of_week=weekday, **common)])
-    return CronTrigger(day=day, day_of_week=weekday, **common)
 
 
 def _cleanup_options(config, default_retention=30, legacy_retention_key=None, default_max_records=200):
@@ -95,7 +58,6 @@ def _retention_label(value, unit):
 class Scheduler:
     SCHEDULER = None
     _pt = None
-    _douban = None
     _media = None
     _recognition = None
     _history = None
@@ -106,7 +68,6 @@ class Scheduler:
     def init_config(self):
         self._pt = Config().get_config('pt')
         self._media = Config().get_config('media')
-        self._douban = Config().get_config('douban')
         self._recognition = Config().get_config('recognition')
         self._history = Config().get_config('history')
 
@@ -145,7 +106,7 @@ class Scheduler:
                 zone = self.SCHEDULER.timezone
                 try:
                     if isinstance(schedule, str) and len(schedule.split()) > 1:
-                        trigger = subscription_cron(schedule, zone)
+                        trigger = linux_cron(schedule, zone)
                     else:
                         hours = round(float(schedule))
                         trigger = IntervalTrigger(hours=max(6, hours), timezone=zone) if hours else None
@@ -158,24 +119,6 @@ class Scheduler:
                                                           reschedule_on_change=True)
                         log.info("订阅定时搜索服务启动")
 
-        # 豆瓣电影同步
-        if self._douban:
-            douban_interval = self._douban.get('interval')
-            if douban_interval:
-                if isinstance(douban_interval, str):
-                    if douban_interval.isdigit():
-                        douban_interval = int(douban_interval)
-                    else:
-                        try:
-                            douban_interval = float(douban_interval)
-                        except Exception as e:
-                            log.info("豆瓣同步服务启动失败：%s" % str(e))
-                            douban_interval = 0
-                if douban_interval:
-                    self.SCHEDULER.add_interval_job('app.doubansync:DoubanSync.sync',
-                                                    id='douban', hours=douban_interval)
-                    log.info("豆瓣同步服务启动")
-
         # 媒体库同步
         if self._media:
             mediasync_interval = self._media.get("mediasync_interval")
@@ -187,7 +130,7 @@ class Scheduler:
                         try:
                             mediasync_interval = round(float(mediasync_interval))
                         except Exception as e:
-                            log.info("豆瓣同步服务启动失败：%s" % str(e))
+                            log.info("媒体库同步服务启动失败：%s" % str(e))
                             mediasync_interval = 0
                 if mediasync_interval:
                     self.SCHEDULER.add_interval_job('app.mediaserver:MediaServer.sync_mediaserver',
@@ -229,13 +172,8 @@ class Scheduler:
             cleanup_options = _cleanup_options(
                 record_cleanup, default_retention=30, legacy_retention_key='retention_days')
             if cleanup_options:
-                interval_hours, retention_value, retention_unit, max_records = cleanup_options
-                self.SCHEDULER.add_interval_job(
-                    'app.scheduler:Scheduler.cleanup_expired_recognition_records', hours=interval_hours,
-                    id='recognition_record_cleanup',
-                    next_run_time=datetime.datetime.now())
-                log.info("媒体识别记录过期清理服务启动，每 %s 小时执行，保留 %s，记录上限 %s 条" % (
-                    interval_hours, _retention_label(retention_value, retention_unit), max_records))
+                self._schedule_cleanup('recognition_record_cleanup', 'cleanup_expired_recognition_records',
+                                       '媒体识别记录', record_cleanup, cleanup_options)
 
         history_config = (self._history or {}).get('cleanup') or {}
         history_jobs = (
@@ -254,13 +192,7 @@ class Scheduler:
             if not cleanup_options:
                 log.error("%s过期清理配置无效，任务未启动" % label)
                 continue
-            interval_hours, retention_value, retention_unit, max_records = cleanup_options
-            self.SCHEDULER.add_interval_job(
-                f'app.scheduler:Scheduler.{cleanup_func.__name__}', hours=interval_hours,
-                id=job_id,
-                next_run_time=datetime.datetime.now())
-            log.info("%s过期清理服务启动，每 %s 小时执行，保留 %s，记录上限 %s 条" % (
-                label, interval_hours, _retention_label(retention_value, retention_unit), max_records))
+            self._schedule_cleanup(job_id, cleanup_func.__name__, label, cleanup_config, cleanup_options)
 
         self.SCHEDULER.reconcile_jobs()
         self.SCHEDULER.print_jobs()
@@ -279,6 +211,27 @@ class Scheduler:
         except Exception as e:
             ExceptionUtils.exception_traceback(e)
 
+    def _schedule_cleanup(self, job_id, method, label, config, options):
+        hours, retention, unit, limit = options
+        cron = config.get('cron', '')
+        reference = f'app.scheduler:Scheduler.{method}'
+        try:
+            self._schedule_maintenance(job_id, reference, cron, hours, datetime.datetime.now())
+        except ValueError as error:
+            log.error(f"{label}清理任务未启动：{error}")
+            return
+        schedule = f"Cron {cron}" if cron else f"每 {hours} 小时"
+        log.info(f"{label}过期清理服务启动，{schedule}，保留 {_retention_label(retention, unit)}，上限 {limit} 条")
+
+    def _schedule_maintenance(self, job_id, reference, cron, hours, next_run):
+        """周期模式沿用首次执行策略，Cron 模式只在表达式匹配时运行。"""
+        if cron != '':
+            trigger = linux_cron(cron, self.SCHEDULER.timezone)
+            self.SCHEDULER.add_persistent_job(reference, trigger, id=job_id, reschedule_on_change=True)
+        else:
+            self.SCHEDULER.add_interval_job(reference, id=job_id, hours=hours, next_run_time=next_run,
+                                            reschedule_on_change=True)
+
     def _schedule_database_statistics(self):
         """重载后沿用最近统计时间，避免配置保存频繁触发全表统计。"""
         scheduler_config = Config().get_config('scheduler') or {}
@@ -291,15 +244,14 @@ class Scheduler:
             return
         now = datetime.datetime.now(datetime.timezone.utc)
         next_run = now
-        latest = latest_maintenance_job('database_statistics')
+        latest = None if options['cron'] else latest_maintenance_job('database_statistics')
         if latest and latest.get('created_at'):
             last_started = datetime.datetime.fromtimestamp(float(latest['created_at']), datetime.timezone.utc)
             next_run = max(now, last_started + datetime.timedelta(hours=options['interval_hours']))
-        self.SCHEDULER.add_interval_job(
-            'app.scheduler:Scheduler.refresh_database_statistics', hours=options['interval_hours'],
-            id='database_statistics', next_run_time=next_run)
-        log.info("数据库精确统计定时任务启动，每 %s %s执行" % (
-            options['interval_value'], '小时' if options['interval_unit'] == 'hour' else '天'))
+        self._schedule_maintenance('database_statistics', 'app.scheduler:Scheduler.refresh_database_statistics',
+                                   options['cron'], options['interval_hours'], next_run)
+        schedule = f"Cron {options['cron']}" if options['cron'] else f"每 {options['interval_hours']} 小时"
+        log.info(f"数据库精确统计定时任务启动，{schedule}")
 
     @staticmethod
     def refresh_database_statistics():

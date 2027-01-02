@@ -132,33 +132,6 @@ class DouBan:
                 douban_info["actors"] = celebrities.get("actors")
             return douban_info
 
-    def get_douban_wish(self, dtype, userid, start, wait=False):
-        """
-        获取豆瓣想看列表数据
-        """
-        if wait:
-            time = round(random.uniform(1, 5), 1)
-            log.info("【Douban】随机休眠：%s 秒" % time)
-            sleep(time)
-        if dtype == "do":
-            web_infos = self.doubanweb.do(cookie=self.cookie, userid=userid, start=start)
-        elif dtype == "collect":
-            web_infos = self.doubanweb.collect(cookie=self.cookie, userid=userid, start=start)
-        else:
-            web_infos = self.doubanweb.wish(cookie=self.cookie, userid=userid, start=start)
-        if not web_infos:
-            return []
-        for web_info in web_infos:
-            web_info["id"] = web_info.get("url").split("/")[-2]
-        return web_infos
-
-    def get_user_info(self, userid, wait=False):
-        if wait:
-            time = round(random.uniform(1, 5), 1)
-            log.info("【Douban】随机休眠：%s 秒" % time)
-            sleep(time)
-        return self.doubanweb.user(cookie=self.cookie, userid=userid)
-
     def search_douban_medias(self, keyword, mtype: MediaType = None, season=None, episode=None, page=1):
         """
         根据关键字搜索豆瓣，返回可能的标题和年份信息

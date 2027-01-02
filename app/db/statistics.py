@@ -1,5 +1,7 @@
 """数据库精确统计定时任务配置，与数据库连接设置分开保存。"""
 
+from app.cron import linux_cron
+
 
 def database_statistics_schedule(settings=None):
     """仅校验定时配置，默认启用每 12 小时统计；手动刷新不调用此校验。"""
@@ -26,5 +28,8 @@ def database_statistics_schedule(settings=None):
     hours = value * (24 if unit == "day" else 1)
     if hours < 12:
         raise ValueError("数据库精确统计间隔不能低于 12 小时")
-    return {"enabled": enabled, "interval_value": value, "interval_unit": unit,
+    cron = settings.get("cron", "")
+    if cron != "":
+        linux_cron(cron)
+    return {"enabled": enabled, "cron": cron, "interval_value": value, "interval_unit": unit,
             "interval_hours": hours}

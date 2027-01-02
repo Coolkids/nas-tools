@@ -138,10 +138,10 @@ class PersistentBackgroundScheduler(BackgroundScheduler):
         return delay
 
     def add_interval_job(self, reference, *, id, args=(), kwargs=None,
-                         next_run_time=undefined, **interval):
+                         next_run_time=undefined, reschedule_on_change=False, **interval):
         trigger = IntervalTrigger(timezone=self.timezone, **interval)
         return self.add_persistent_job(reference, trigger, id=id, args=args, kwargs=kwargs,
-                                       next_run_time=next_run_time,
+                                       next_run_time=next_run_time, reschedule_on_change=reschedule_on_change,
                                        _implicit_start=interval.get("start_date") is None)
 
     def add_persistent_job(self, reference, trigger, *, id, args=(), kwargs=None,
@@ -174,7 +174,8 @@ class PersistentBackgroundScheduler(BackgroundScheduler):
                 next_run_time = datetime.fromtimestamp(stamp, self.timezone) if stamp is not None else None
             else:
                 previous = None
-            if reschedule_on_change and previous and previous != str(trigger) and next_run_time is not None:
+            if (reschedule_on_change and saved and next_run_time is not None
+                    and (previous != str(trigger) or saved.get("timezone") != str(self.timezone))):
                 next_run_time = trigger.get_next_fire_time(None, datetime.now(self.timezone))
             return self.add_job(run_persistent_job, trigger, id=id, name=id, args=arguments,
                                 next_run_time=next_run_time)

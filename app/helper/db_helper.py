@@ -322,29 +322,6 @@ class DbHelper:
         self._search(lambda repo: repo.db.rss_torrents.delete_many(where), write=True)
         return True
 
-    def is_douban_media_exists(self, media):
-        return not media or self._configuration(lambda repo: repo.exists("douban_medias", {"name": media.get_name()}))
-
-    def insert_douban_media_state(self, media, state):
-        if not media or not state:
-            return False
-        fields = dict(name=media.get_name(), year=self._identifier_string(media.year), type=media.type.value,
-                      rating=self._identifier_string(media.vote_average), image=media.get_poster_image(),
-                      state=state, add_time=time.strftime("%Y-%m-%d %H:%M:%S"))
-        return self._search(lambda repo: repo.add_douban(fields), write=True)
-
-    def update_douban_media_state(self, media, state):
-        where = {"name": media.get_name(), "year": self._identifier_string(media.year)}
-        self._search(lambda repo: repo.db.douban_medias.update_many(where, {"$set": {"state": state}}), write=True)
-        return True
-
-    def get_douban_search_state(self, title, year=None):
-        where = {"name": str(title)}
-        if year:
-            where["year"] = str(year)
-        row = self._search(lambda repo: repo.db.douban_medias.find_one(where, {"state": 1}))
-        return (row["state"],) if row else None
-
     def is_transfer_history_exists(self, source_path, source_filename, dest_path, dest_filename):
         """
         查询识别转移记录
@@ -1123,9 +1100,3 @@ class DbHelper:
                       samedata=int(samedata), onlynastool=int(onlynastool), downloader=downloader,
                       config=json.dumps(config), note=note)
         return self._config_save("torrent_remove_task", fields, tid)
-
-    def delete_douban_history(self, hid):
-        return self._config_remove("douban_medias", hid)
-
-    def get_douban_history(self):
-        return self._config_rows("douban_medias", order=[("add_time", -1), ("_id", -1)])

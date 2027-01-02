@@ -24,18 +24,10 @@ class DoubanWeb(object):
         "nowplaying": f"{_movie_base}/cinema/nowplaying",
         # 即将上映
         "later": f"{_movie_base}/cinema/later",
-        # 看过
-        "collect": f"{_movie_base}/people/%s/collect?start=%s&sort=time&rating=all&filter=all&mode=grid",
-        # 想看
-        "wish": f"{_movie_base}/people/%s/wish?start=%s&sort=time&rating=all&filter=all&mode=grid",
-        # 在看
-        "do": f"{_movie_base}/people/%s/do?start=%s&sort=time&rating=all&filter=all&mode=grid",
         # 搜索
         "search": f"{_search_base}/movie/subject_search?search_text=%s",
         # TOP 250
         "top250": f"{_movie_base}/top250",
-        # 用户名称
-        "user": f"{_movie_base}/people/%s/",
     }
 
     _webparsers = {
@@ -77,32 +69,6 @@ class DoubanWeb(object):
                 "url": "./div[@class='item']/div[@class='pic']/a/@href"
             }
         },
-        "collect": {
-            "list": "//div[@class='grid-view']/div[@class='item']",
-            "dates": "//div[@class='info']//span[@class='date']/text()",
-            "item": {
-                "title": "./div[@class='info']/ul/li[@class='title']/a/em/text()",
-                "cover": "./div[@class='pic']/a/img/@src",
-                "url": "./div[@class='info']/ul/li[@class='title']/a/@href"
-            }
-        },
-        "wish": {
-            "list": "//div[@class='grid-view']/div[@class='item']",
-            "item": {
-                "title": "./div[@class='info']/ul/li[@class='title']/a/em/text()",
-                "cover": "./div[@class='pic']/a/img/@src",
-                "url": "./div[@class='info']/ul/li[@class='title']/a/@href",
-                "date": "./div[@class='info']//span[@class='date']/text()"
-            }
-        },
-        "do": {
-            "list": "//div[@class='grid-view']/div[@class='item']",
-            "item": {
-                "title": "./div[@class='info']/ul/li[@class='title']/a/em/text()",
-                "cover": "./div[@class='pic']/a/img/@src",
-                "url": "./div[@class='info']/ul/li[@class='title']/a/@href"
-            }
-        },
         "search": {
             "list": "//div[@class='item-root']",
             "item": {
@@ -114,9 +80,6 @@ class DoubanWeb(object):
                 "actor": "./div[@class='detail']/div[@class='meta abstract_2']/text()"
             }
         },
-        "user": {
-            "name": "//div[@class='side-info']/div[@class='side-info-txt']/h3/text()"
-        }
     }
 
     _jsonurls = {
@@ -207,14 +170,6 @@ class DoubanWeb(object):
         """
         return cls.__get_obj("detail", cls.__invoke_web("detail", cookie, doubanid))
 
-    @classmethod
-    @persistent_memoize('douban_user')
-    def user(cls, cookie, userid):
-        """
-        查询用户信息
-        """
-        return cls.__get_obj("user", cls.__invoke_web("user", cookie, userid))
-
     def nowplaying(self, cookie):
         """
         正在热映
@@ -226,24 +181,6 @@ class DoubanWeb(object):
         即将上映
         """
         return self.__get_list("later", self.__invoke_web("later", cookie))
-
-    def collect(self, cookie, userid, start=0):
-        """
-        看过
-        """
-        return self.__get_list("collect", self.__invoke_web("collect", cookie, userid, start))
-
-    def wish(self, cookie, userid, start=0):
-        """
-        想看
-        """
-        return self.__get_list("wish", self.__invoke_web("wish", cookie, userid, start))
-
-    def do(self, cookie, userid, start=0):
-        """
-        在看
-        """
-        return self.__get_list("do", self.__invoke_web("do", cookie, userid, start))
 
     def search(self, cookie, keyword):
         """

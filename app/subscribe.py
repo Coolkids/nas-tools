@@ -5,7 +5,7 @@ import log
 from app.downloader import Downloader
 from app.filter import Filter
 from app.helper import DbHelper, MetaHelper
-from app.media import Media, DouBan
+from app.media import Media
 from app.media.meta import MetaInfo
 from app.media.recognition.overrides import normalize_numeric_override
 from app.message import Message
@@ -24,7 +24,6 @@ class Subscribe:
     message = None
     media = None
     downloader = None
-    douban = None
     filter = None
 
     def __init__(self):
@@ -34,7 +33,6 @@ class Subscribe:
         self.message = Message()
         self.media = Media()
         self.downloader = Downloader()
-        self.douban = DouBan()
         self.indexer = Indexer()
         self.filter = Filter()
 

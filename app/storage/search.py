@@ -99,9 +99,3 @@ class SearchRepository:
             requests.append(UpdateOne(where, {"$set": values, "$setOnInsert": {"_id": uid, "id": uid}}, upsert=True))
         await self.db.rss_torrents.bulk_write(requests)
         return len(rows)
-
-    async def add_douban(self, fields):
-        uid = await next_id(self.db, "douban_medias")
-        await self.db.douban_medias.update_one({"name": fields["name"]},
-            {"$setOnInsert": dict(fields, _id=uid, id=uid)}, upsert=True)
-        return True

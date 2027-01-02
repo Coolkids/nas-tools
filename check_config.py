@@ -162,15 +162,6 @@ def check_config():
     else:
         print("配置文件格式错误，找不到pt配置项！")
 
-    # 检查Douban配置
-    if not Config().get_config('douban'):
-        print("豆瓣未配置")
-    else:
-        if not Config().get_config('douban').get('users') \
-                or not Config().get_config('douban').get('types') \
-                or not Config().get_config('douban').get('days'):
-            print("豆瓣配置不完整")
-
 
 def update_config():
     """

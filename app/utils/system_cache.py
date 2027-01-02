@@ -18,7 +18,7 @@ LABELS = {
     "TmdbUpcomingMoviesCache": "TMDB 即将上映", "TmdbTrendingCache": "TMDB 趋势",
     "TmdbSeasonDetailCache": "TMDB 季详情",
     "bangumi": "Bangumi 番剧", "douban_api": "豆瓣 API",
-    "douban_detail": "豆瓣详情", "douban_user": "豆瓣用户信息",
+    "douban_detail": "豆瓣详情",
     "fanart": "Fanart 图片", "web_request": "图片与网页请求",
     "wallpaper": "登录壁纸", "tmdb_request": "TMDB API 请求",
 }

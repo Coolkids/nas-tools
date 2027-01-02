@@ -9,8 +9,10 @@ import hashlib
 import json
 import math
 import re
-from app.media.recognition.billing import RATE_NAMES
 from urllib.parse import urlsplit
+
+from app.cron import linux_cron
+from app.media.recognition.billing import RATE_NAMES
 
 from app.media.recognition.settings import (
     migrate_legacy_ai_provider, migrate_legacy_parse_ttl, recognition_record_mode,
@@ -86,7 +88,7 @@ def recognition_v3_defaults():
             },
             "records": {
                 "mode": "failed", "cleanup": {
-                    "enabled": True, "interval_hours": 24,
+                    "enabled": True, "interval_hours": 24, "cron": "",
                     "retention_value": 30, "retention_unit": "day", "max_records": 200,
                 },
             },
@@ -244,6 +246,11 @@ def validate_recognition_v3(config):
     _integer(policy.get("refresh_concurrency"), "recognition.cache_v3.refresh_concurrency", maximum=32)
     _choice(rec["records"].get("mode"), "recognition.records.mode", ("all", "failed", "none"))
     cleanup = _object(rec["records"].get("cleanup"), "recognition.records.cleanup")
+    if cleanup.get("cron", "") != "":
+        try:
+            linux_cron(cleanup["cron"])
+        except ValueError as error:
+            raise RecognitionConfigurationError("recognition.records.cleanup.cron", str(error)) from error
     _boolean(cleanup.get("enabled"), "recognition.records.cleanup.enabled")
     _integer(cleanup.get("interval_hours"), "recognition.records.cleanup.interval_hours", maximum=8760)
     _choice(cleanup.get("retention_unit"), "recognition.records.cleanup.retention_unit", ("day", "month"))

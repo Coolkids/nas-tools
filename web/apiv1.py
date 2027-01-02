@@ -180,7 +180,7 @@ def service_network_test_post():
 @api.post('/service/run', tags=['service'])
 @login_required
 def service_run_post(
-    field_item: str = Form(..., alias='item', description='服务名称（autoremovetorrents、pttransfer、sync、douban、subscribe_search_all）'),
+    field_item: str = Form(..., alias='item', description='服务名称（autoremovetorrents、pttransfer、sync、subscribe_search_all）'),
 ):
     """
     运行服务
@@ -2081,36 +2081,3 @@ def torrent_remover_task_update_post(
         "tr_error_key": field_tr_error_key,
     }
     return WebAction().api_action(cmd='update_torrent_remove_task', data=fields)
-
-
-@api.post('/douban/history/list', tags=['douban'])
-@login_required
-def douban_history_list_post():
-    """
-    查询豆瓣同步历史记录
-    """
-    return WebAction().api_action(cmd='get_douban_history')
-
-
-@api.post('/douban/history/delete', tags=['douban'])
-@login_required
-def douban_history_delete_post(
-    field_id: int = Form(..., alias='id', description='ID'),
-):
-    """
-    删除豆瓣同步历史记录
-    """
-    fields = {
-        "id": field_id,
-    }
-    return WebAction().api_action(cmd='delete_douban_history', data=fields)
-
-
-@api.post('/douban/run', tags=['douban'])
-@login_required
-def douban_run_post():
-    """
-    立即同步豆瓣数据
-    """
-    # 返回站点信息
-    return WebAction().api_action(cmd='sch', data={"item": "douban"})

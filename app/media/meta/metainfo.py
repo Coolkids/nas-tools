@@ -116,7 +116,6 @@ def _infer_recognition_source(module_name=None):
         ("app.downloader", "downloader"),
         ("app.subscribe", "subscribe"),
         ("app.media.douban", "douban"),
-        ("app.doubansync", "douban_sync"),
         ("app.filetransfer", "file_transfer"),
         ("web", "web"),
         ("app.media.media", "media_internal"),

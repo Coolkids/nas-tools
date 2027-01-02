@@ -45,13 +45,6 @@ async def _monitor(resources, worker):
     await monitor_async(resources, lambda: Sync().transfer_mon_files())
 
 
-async def _douban(resources, worker):
-    from app.doubansync import DoubanSync
-
-    service = await worker(DoubanSync)
-    await service.sync_async(resources, worker)
-
-
 async def _metadata(resources, worker):
     from app.subscribe import Subscribe
 
@@ -102,7 +95,6 @@ _HANDLERS = {
     **{ref: partial(_maintenance, ref) for ref in _MAINTENANCE},
     **{ref: partial(_serial, ref) for ref in _SERIAL},
     "app.sync:Sync.transfer_mon_files": _monitor,
-    "app.doubansync:DoubanSync.sync": _douban,
     "app.subscribe:Subscribe.refresh_rss_metainfo": _metadata,
     "app.mediaserver:MediaServer.sync_mediaserver": _media_sync,
     "app.media.recognition.refresh_worker:run_hot_refresh": _hot_refresh,
