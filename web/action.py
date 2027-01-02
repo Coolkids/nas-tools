@@ -1564,10 +1564,15 @@ class WebAction:
         }
 
     @classmethod
-    def _validate_rss_import_values(cls, values):
+    def _validate_rss_import_values(cls, values, archive=False):
         """校验 Excel 选择项，同时将“ID | 名称”转换为后端需要的 ID。"""
         values = deepcopy(values)
         options = cls._rss_import_options()
+        if archive:
+            from app.storage.templates import builtin_filter_groups
+            options['filter_rules'].update({str(group['id']): group['name'] for group in builtin_filter_groups()})
+            if values.get('filter_rule') == '0':
+                values['filter_rule'] = ''
         for field, label in (('search_sites', '索引器'),):
             allowed = set(options[field])
             invalid = [site for site in values.get(field, []) if site not in allowed]
@@ -1583,8 +1588,10 @@ class WebAction:
         if pix and pix not in ('8k', '4k', '1080p', '720p'):
             return None, '分辨率不合法，请从下拉选项中选择'
         season = values.get('season')
-        if season and (not season.isdigit() or not 1 <= int(season) <= 50):
-            return None, '季号必须为 01 到 50'
+        # 订阅文件也可能来自详情页，允许保留特别篇和超出下拉列表的季号。
+        low, high = (0, 1000) if archive else (1, 50)
+        if season and (not season.isdigit() or not low <= int(season) <= high):
+            return None, '季号必须为 0 到 1000' if archive else '季号必须为 01 到 50'
         for field, option_key, empty_labels, label in (
             ('filter_rule', 'filter_rules', ('默认规则',), '过滤规则'),
             ('download_setting', 'download_settings', ('默认',), '下载设置')
@@ -1748,8 +1755,9 @@ class WebAction:
             values = deepcopy(row['values'])
             input_error = row.get('input_error', '')
             rss_type = job['type']
+            archive = job.get('archive', False)
         try:
-            values, validation_message = cls._validate_rss_import_values(values)
+            values, validation_message = cls._validate_rss_import_values(values, archive=archive)
             if input_error:
                 success = False
                 reason = input_error
@@ -1798,11 +1806,16 @@ class WebAction:
                     os.unlink(path)
             except OSError:
                 pass
+        return self.start_rss_import_job(rss_type, rows)
+
+    def start_rss_import_job(self, rss_type, rows, *, archive=False):
         job_id = uuid.uuid4().hex
         job = {
             'id': job_id, 'type': rss_type, 'total': len(rows), 'processed': 0,
             'succeeded': 0, 'failed': 0, 'current_row': None, 'state': 'running', 'rows': rows
         }
+        if archive:
+            job['archive'] = True
         with self._rss_import_jobs_lock:
             # 持锁接单，提交失败时不留下无人执行的任务。
             self._schedule_rss_import(job_id, [row['row'] for row in rows])

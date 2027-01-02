@@ -40,6 +40,7 @@ from app.utils import DomUtils, SystemUtils, ExceptionUtils, StringUtils
 from app.utils.types import *
 from config import PT_TRANSFER_INTERVAL, Config
 from web.action import WebAction
+from web import rss_archive
 from web.apiv1 import api
 from web.backend.WXBizMsgCrypt3 import WXBizMsgCrypt
 from web.backend.user import User
@@ -787,6 +788,34 @@ def upload():
             except OSError:
                 pass
         return {"code": 1, "msg": str(e), "filepath": ""}
+
+
+@routes.bind('/rss_archive', methods=['POST'], max_body_size=15 * 1024**2)
+@login_required
+def rss_archive_transfer():
+    if not _is_same_origin_request():
+        return {'code': 1, 'msg': '请从本站订阅页面操作'}, 403
+    rss_type = request.form.get('type')
+    password = request.form.get('password', '')
+    operation = request.form.get('operation')
+    if rss_type not in ('MOV', 'TV') or operation not in ('export', 'import'):
+        return {'code': 1, 'msg': '订阅类型或操作无效'}
+    if not password.strip():
+        return {'code': 1, 'msg': '请输入文件密码'}
+    try:
+        if operation == 'export':
+            service = Subscribe()
+            items = service.get_subscribe_tvs() if rss_type == 'TV' else service.get_subscribe_movies()
+            content = rss_archive.export_archive(rss_type, items.values(), password)
+            return attachment(io.BytesIO(content), download_name=f'{rss_type}.ntrss',
+                              mimetype='application/octet-stream')
+        file = request.files.get('file')
+        if not file:
+            return {'code': 1, 'msg': '请选择订阅文件'}
+        rows = rss_archive.import_archive(rss_type, file.read(rss_archive.MAX_SIZE + 1), password)
+    except ValueError as error:
+        return {'code': 1, 'msg': str(error)}
+    return WebAction().start_rss_import_job(rss_type, rows, archive=True)
 
 
 @routes.bind('/rss_import_upload', methods=['POST'], max_body_size=15 * 1024**2)
