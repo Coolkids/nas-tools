@@ -1,28 +1,18 @@
 """仅打包订阅表单字段，导入时重新按新增订阅处理。"""
 import hashlib
 import json
-import os
-import struct
+import zlib
 
-from Crypto.Cipher import AES
-
-MAGIC = b'NTRSS\x01'
-# 版本标识后依次存放随机盐、随机数、认证标签和密文。
-HEADER = struct.Struct('16s12s16s')
+# 新版文件由版本标识、压缩后的表单数据和 SHA-256 校验值组成。
+MAGIC = b'NTRSS\x02'
+CHECKSUM_SIZE = hashlib.sha256().digest_size
 MAX_SIZE = 14 * 1024**2
 FIELDS = ('name', 'year', 'keyword', 'fuzzy_match', 'over_edition', 'search_sites',
           'filter_restype', 'filter_pix', 'filter_team', 'filter_rule', 'download_setting', 'save_path')
 TV_FIELDS = ('season', 'total_ep', 'current_ep')
 
 
-def _cipher(password, salt, nonce):
-    key = hashlib.pbkdf2_hmac('sha256', password.encode(), salt, 600000, dklen=32)
-    cipher = AES.new(key, AES.MODE_GCM, nonce=nonce)
-    cipher.update(MAGIC)
-    return cipher
-
-
-def export_archive(rss_type, items, password):
+def export_archive(rss_type, items):
     fields = FIELDS + TV_FIELDS if rss_type == 'TV' else FIELDS
     rows = []
     for item in items:
@@ -36,26 +26,42 @@ def export_archive(rss_type, items, password):
     if len(rows) > 5000:
         raise ValueError('单次最多导出 5000 条订阅')
     data = json.dumps({'type': rss_type, 'rows': rows}, ensure_ascii=False).encode()
-    salt, nonce = os.urandom(16), os.urandom(12)
-    ciphertext, tag = _cipher(password, salt, nonce).encrypt_and_digest(data)
-    archive = MAGIC + HEADER.pack(salt, nonce, tag) + ciphertext
+    if len(data) > MAX_SIZE:
+        raise ValueError('订阅数据超过 14 MB，无法导出')
+    payload = MAGIC + zlib.compress(data)
+    archive = payload + hashlib.sha256(payload).digest()
     if len(archive) > MAX_SIZE:
         raise ValueError('订阅文件超过 14 MB，无法导出')
     return archive
 
 
-def import_archive(rss_type, archive, password):
+def _read_archive(archive):
+    if not archive.startswith(MAGIC) or len(archive) <= len(MAGIC) + CHECKSUM_SIZE:
+        raise ValueError('订阅文件格式或版本不受支持')
+    payload, checksum = archive[:-CHECKSUM_SIZE], archive[-CHECKSUM_SIZE:]
+    if hashlib.sha256(payload).digest() != checksum:
+        raise ValueError('订阅文件校验失败，文件可能已损坏或被修改')
+    # 文件可由外部生成，校验通过后仍需限制解压大小并拒绝额外数据。
+    decoder = zlib.decompressobj()
+    try:
+        data = decoder.decompress(payload[len(MAGIC):], MAX_SIZE + 1)
+    except zlib.error:
+        raise ValueError('订阅文件解压失败') from None
+    if len(data) > MAX_SIZE:
+        raise ValueError('订阅数据解压后不能超过 14 MB')
+    if not decoder.eof or decoder.unused_data:
+        raise ValueError('订阅文件压缩数据异常')
+    return data
+
+
+def import_archive(rss_type, archive):
     if len(archive) > MAX_SIZE:
         raise ValueError('订阅文件不能超过 14 MB')
-    if not archive.startswith(MAGIC) or len(archive) <= len(MAGIC) + HEADER.size:
-        raise ValueError('订阅文件格式或版本不受支持')
-    salt, nonce, tag = HEADER.unpack_from(archive, len(MAGIC))
-    ciphertext = archive[len(MAGIC) + HEADER.size:]
+    raw = _read_archive(archive)
     try:
-        cipher = _cipher(password, salt, nonce)
-        data = json.loads(cipher.decrypt_and_verify(ciphertext, tag))
+        data = json.loads(raw)
     except (ValueError, RecursionError):
-        raise ValueError('密码错误，或订阅文件已损坏或被修改') from None
+        raise ValueError('订阅文件内容无效') from None
     if not isinstance(data, dict) or data.get('type') != rss_type:
         raise ValueError('文件与当前订阅类型不匹配，请检查电影或电视剧分类')
     rows = data.get('rows')
