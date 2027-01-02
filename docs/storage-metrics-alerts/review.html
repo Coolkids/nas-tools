@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NAStool · 桌面与移动端设计图</title>
+<style>
+*{box-sizing:border-box}
+body{background:#edf0f4;color:#202735;margin:0;font:14px/1.55 "Segoe UI","Noto Sans SC","Microsoft YaHei",sans-serif}
+main{max-width:1840px;margin:auto;padding:26px clamp(16px,3vw,60px) 52px}
+header,nav,.switch,figcaption,.control{display:flex;align-items:center;gap:10px}
+header,nav,figcaption{justify-content:space-between}
+header,nav{flex-wrap:wrap}
+h1{margin:0;font-size:22px;font-weight:650}
+h1 span{font-size:18px;color:#315bd6;margin-right:16px}
+a{color:#315bd6;text-decoration:none}
+#open{background:#315bd6;color:white;border-radius:8px;padding:9px 17px}
+nav{margin:22px 0 19px;border-block:1px solid #cfd6df;padding-block:15px}
+button,select{font:inherit;color:inherit;cursor:pointer;border:0;border-radius:7px;padding:8px 14px;background:white}
+button:hover{color:#315bd6}
+button[aria-pressed=true]{background:#e8efff;color:#274fbf;font-weight:600}
+select{min-width:235px}
+.switch{background:white;border-radius:9px;gap:2px;padding:3px}
+.switch button{padding-block:6px}
+#count,figcaption,small{color:#526375;font-size:13px}
+#grid{display:grid;gap:24px;grid-template-columns: minmax(0,1fr) minmax(274px,23%);align-items:start}
+figure{margin:0;min-width:0}
+img{display:block;width:100%;border-radius:10px;box-shadow:0 3px 15px #20385c0d;border:1px solid #d6dde5}
+figcaption{margin-bottom:10px}
+#note{margin:0 0 20px;font-size:15px;font-weight:500}
+#grid.desktop,#grid.mobile{display:block}
+#grid.desktop figure:last-child,#grid.mobile figure:first-child{display:none}
+#grid.mobile figure{max-width:390px;margin:auto}
+#grid.desktop figure{max-width:1440px;margin:auto}
+small{display:block;margin-top:22px}
+@media(max-width:960px){
+  #grid{display:flex;flex-direction:column;align-items:center}
+  #grid figure{width:100%}
+  #grid figure:last-child{max-width:390px}
+  .control{gap:6px}
+  select{min-width:0;flex:1}
+  h1{font-size:18px}
+  h1 span{display:block;font-size:14px}
+  #count{display:none}
+  main{padding-top:18px}
+}
+@media(max-width:540px){
+  nav{margin:16px 0}
+  .control{width:100%}
+  .switch{width:100%}
+  .switch button{flex:1}
+  #open{font-size:13px;padding:8px 10px}
+  #note{font-size:14px}
+  button,select{padding:8px}
+}
+</style>
+</head>
+<body>
+<main>
+<header><h1><span>NAStool</span>存储性能与告警中心</h1><a id="open" href="index.html" target="_blank" rel="noopener">打开交互原型 ↗</a></header>
+<nav>
+  <div class="control"><button id="prev" aria-label="上一张">←</button>
+    <select id="scene" aria-label="设计场景"></select>
+    <button id="next" aria-label="下一张">→</button><span id="count"></span>
+  </div>
+  <div class="switch"><button data-mode="both">双端对照</button><button data-mode="desktop">桌面端</button><button data-mode="mobile">移动端</button></div>
+</nav>
+<p id="note" aria-live="polite"></p>
+<div id="grid">
+  <figure><figcaption>桌面端 · 1440 px<a target="_blank" rel="noopener">查看原图 ↗</a></figcaption><img alt="桌面端"></figure>
+  <figure><figcaption>移动端 · 390 px<a target="_blank" rel="noopener">查看原图 ↗</a></figcaption><img alt="移动端"></figure>
+</div>
+<small>设计评审稿 · 全部数据为示例。长页面已展开，交互原型可体验实际滚动和筛选。</small>
+</main>
+<script>
+const scenes=[
+  ['valkey','Valkey 性能指标','分别查看应用缓存估算与实例内存，再通过命令吞吐量观察负载变化。'],
+  ['mongodb','MongoDB 性能指标','上方显示应用读写速率，下方结合命令耗时与整库空间分布排查瓶颈。'],
+  ['cache','缓存管理与内存分布','从总量定位占用最高的分组，展开后查看每项缓存的内存估算和有效期。'],
+  ['alerts','告警中心','顶部三角图标紧挨实时日志，角标按活动告警数计。桌面并排显示详情，手机点按一条告警进入详情。'],
+  ['artwork','刮削图片下载失败','从季海报定位图片服务 HTTP 503，只有同一资源成功补写后才自动清除。','alerts/art'],
+  ['scrape','媒体元数据写入失败','视频转移成功后，NFO 写入失败仍会生成独立的错误。','alerts/nfo'],
+  ['tmdb','TMDB 请求受限','区分限流、鉴权、网络与数据错误。同一接口的重试合并，展示服务端建议等待时间。','alerts/tmdb/http'],
+  ['http','外部 HTTP 通信','开启“仅外部 HTTP”，同时查看各模块的出站请求故障，包括收到响应前的 TLS 失败。','alerts/tls/http'],
+  ['system','系统内部错误','目录同步发生文件读取异常时，标注受影响的任务和失败阶段，供管理员核对。','alerts/worker'],
+  ['manual','下载任务失败','下载任务错误需要人工核对。清除操作只影响这一条告警。','alerts/job','alerts'],
+  ['confirm','手动清除确认','确认后移到历史，下载任务保持原状。','alerts/job/confirm'],
+  ['timeout','搜索超时与恢复条件','同一站点的四次超时合并成一条。下次真实搜索返回有效响应后自动清除。','alerts/search'],
+  ['history','历史记录','查看系统自动恢复与管理员手动清除的记录。右侧时间为结束时间。'],
+  ['recovered','数据库恢复详情','按时间线复核失败、重复发生和恢复情况。','history/mongo','history'],
+  ['offline','Valkey 连接中断','停止更新实时值，保留中断前的趋势并提供告警详情入口。'],
+  ['limited','MongoDB 统计权限受限','无法读取空间统计时，保留连接延迟、读写速率和命令耗时。'],
+  ['partial','缓存内存统计不完整','已统计部分仍可见。缺少样本的项显示原因，隐藏不完整的占比分布。']
+]
+const $=s=>document.querySelector(s)
+const menu=$('#scene'), grid=$('#grid')
+scenes.forEach(([key,title],i)=>menu.add(new Option(String(i+1).padStart(2,'0')+'　'+title,key)))
+function show(){
+  const i=Math.max(0,scenes.findIndex(s=>s[0]===location.hash.slice(1)))
+  const [key,title,note,route=key,desktop=key]=scenes[i]
+  menu.selectedIndex=i
+  $('#note').textContent=note
+  $('#count').textContent=(i+1)+' / '+scenes.length
+  $('#open').href='index.html#'+route
+  document.querySelectorAll('figure').forEach((f,j)=>{
+    const path='screens/'+(j?key+'-mobile':desktop+'-desktop')+'.png'
+    f.querySelector('a').href=path
+    const img=f.querySelector('img')
+    img.src=path
+    img.alt=title+(j?' · 移动端':' · 桌面端')
+  })
+  window.scrollTo(0,0)
+}
+function mode(m){
+  grid.className=m
+  document.querySelectorAll('[data-mode]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.mode===m))
+}
+function step(n){location.hash=scenes[(menu.selectedIndex+n+scenes.length)%scenes.length][0]}
+menu.onchange=()=>location.hash=menu.value
+$('#prev').onclick=()=>step(-1)
+$('#next').onclick=()=>step(1)
+document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>mode(b.dataset.mode))
+window.addEventListener('hashchange',show)
+mode(innerWidth<760?'mobile':'both')
+show()
+</script>
+</body>
+</html>

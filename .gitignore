@@ -41,6 +41,7 @@ todo.md
 docs/
 !/docs/
 /docs/*
+!/docs/storage-metrics-alerts/
 !/docs/database-storage.md
 !/docs/release.md
 /config/config.next.yaml
