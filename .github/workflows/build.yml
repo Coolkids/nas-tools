@@ -144,7 +144,7 @@ jobs:
             '{version:$version,backend:$backend,frontend:$frontend,image_digest:$image,uv_lock_sha256:$lock,
               mongodb:"9.0.9",cache:"valkey",migration_sources:["sqlite","mysql","mariadb","postgresql"]}' \
             > "$RUNNER_TEMP/nastools-release.json"
-          git archive -o "$RUNNER_TEMP/nastools-migration.zip" HEAD migration/legacy docs/database-storage.md config/config.example.yaml ARCHITECTURE_MIGRATION.md
+          git archive -o "$RUNNER_TEMP/nastools-migration.zip" HEAD migration/legacy docs/database-storage.md config/config.example.yaml
 
       - name: 发布版本
         env:
