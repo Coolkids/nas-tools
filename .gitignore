@@ -41,7 +41,6 @@ todo.md
 docs/
 !/docs/
 /docs/*
-!/docs/storage-metrics-alerts/
 !/docs/database-storage.md
 !/docs/release.md
 /config/config.next.yaml
@@ -50,3 +49,4 @@ docs/
 /config/.mongodb-password
 /config/cache/valkey/
 /config/.valkey-signing-key
+/config/.alerts.json
