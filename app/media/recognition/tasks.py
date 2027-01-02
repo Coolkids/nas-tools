@@ -184,6 +184,9 @@ class TaskControls:
                 "CANCELLED" if outcome.status == RecognitionStatus.CANCELLED else
                 "FAILED" if outcome.status in {RecognitionStatus.FAILED, RecognitionStatus.TIMEOUT, RecognitionStatus.REVIEW_REQUIRED} else "SUCCEEDED")
             control = json.loads(row.CONTROL)
+            if outcome.status in (RecognitionStatus.FAILED, RecognitionStatus.TIMEOUT):
+                from app.alerts import alerts, digest
+                alerts.fail("system", digest(task_id), "RECOGNITION", "媒体识别任务失败", target="识别任务 · " + digest(task_id)[:8])
             control.update(updated_at=utc_now(), finished_at=utc_now())
             if outcome.failure_code:
                 import re

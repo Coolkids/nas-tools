@@ -88,6 +88,9 @@ class _IIndexClient(metaclass=ABCMeta):
             # 解析XML
             dom_tree = xml.dom.minidom.parseString(xmls)
             root_node = dom_tree.documentElement
+            if (root_node.tagName != "rss" or not root_node.getElementsByTagName("channel")
+                    or root_node.getElementsByTagName("error")):
+                return None
             items = root_node.getElementsByTagName("item")
             for item in items:
                 if stopped is not None and stopped.is_set():
@@ -158,9 +161,11 @@ class _IIndexClient(metaclass=ABCMeta):
                 except Exception as e:
                     ExceptionUtils.exception_traceback(e)
                     continue
+            if items and not torrents:
+                return None
         except Exception as e2:
             ExceptionUtils.exception_traceback(e2)
-            pass
+            return None
 
         if stopped is not None and stopped.is_set():
             return []

@@ -50,6 +50,7 @@ dependencies = [
     "fastapi>=0.170.8,<1",
     "pydantic>=2.14,<3",
     "starlette>=1.11.2,<2",
+    "pillow>=12,<14",
 ]
 
 [dependency-groups]

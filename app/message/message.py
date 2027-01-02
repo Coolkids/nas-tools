@@ -95,12 +95,13 @@ class Message(object):
         if not config or not ctype:
             return False
         # 测试状态不启动监听服务
-        state, ret_msg = self.__build_class(ctype=ctype,
-                                            conf=config).send_msg(title="测试",
-                                                                  text="这是一条测试消息",
-                                                                  url="https://github.com/jxxghp/nas-tools")
+        from app.alerts import HttpOutcome
+        with HttpOutcome("integration", "", "消息测试") as probe:
+            probe.ignore = True
+            state, ret_msg = self.__build_class(ctype=ctype, conf=config).send_msg(
+                title="测试", text="这是一条测试消息", url="https://github.com/jxxghp/nas-tools")
         if not state:
-            log.error(f"【Message】{ctype} 发送测试消息失败：%s" % ret_msg)
+            log.error(f"【Message】{ctype} 发送测试消息失败：%s" % ret_msg, handled=True)
         return state
 
     def get_webhook_ignore(self):
@@ -132,13 +133,16 @@ class Message(object):
                 url = self._domain
         else:
             url = ""
-        state, ret_msg = client.get('client').send_msg(title=title,
-                                                       text=text,
-                                                       image=image,
-                                                       url=url,
-                                                       user_id=user_id)
+        from app.alerts import HttpOutcome, digest
+        with HttpOutcome("integration", digest("message", cname, client.get("id")), "消息投递", "POST", 0) as outcome:
+            state, ret_msg = client.get('client').send_msg(title=title,
+                                                           text=text,
+                                                           image=image,
+                                                           url=url,
+                                                           user_id=user_id)
+            outcome.valid = bool(state)
         if not state:
-            log.error(f"【Message】{cname} 消息发送失败：%s" % ret_msg)
+            log.error(f"【Message】{cname} 消息发送失败：%s" % ret_msg, handled=True)
         return state
 
     def send_channel_msg(self, channel, title, text="", image="", url="", user_id=""):
@@ -174,12 +178,15 @@ class Message(object):
             return None
         cname = client.get('name')
         log.info(f"【Message】发送消息 {cname}：title={title}")
-        state, ret_msg = client.get('client').send_list_msg(medias=medias,
-                                                            user_id=user_id,
-                                                            title=title,
-                                                            url=self._domain)
+        from app.alerts import HttpOutcome, digest
+        with HttpOutcome("integration", digest("message", cname, client.get("id")), "消息投递", "POST", 0) as outcome:
+            state, ret_msg = client.get('client').send_list_msg(medias=medias,
+                                                                user_id=user_id,
+                                                                title=title,
+                                                                url=self._domain)
+            outcome.valid = bool(state)
         if not state:
-            log.error(f"【Message】{cname} 发送消息失败：%s" % ret_msg)
+            log.error(f"【Message】{cname} 发送消息失败：%s" % ret_msg, handled=True)
         return state
 
     def send_channel_list_msg(self, channel, title, medias: list, user_id=""):

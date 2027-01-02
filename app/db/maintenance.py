@@ -119,7 +119,10 @@ async def _worker(db, directory, job):
     except InterruptedError:
         await _update(db, identity, "CANCELLED", "任务已取消", done=True)
     except Exception as error:
-        logger.error("MongoDB 维护任务 %s 失败，异常类型 %s", identity, type(error).__name__)
+        from app.alerts import alerts, digest
+        alerts.fail("system", digest(identity), "MAINTENANCE", "数据库维护任务失败",
+                    target="数据库维护 · " + digest(identity)[:8], advice="检查备份格式、主密钥、磁盘空间和连接。")
+        logger.error("MongoDB 维护任务 %s 失败，异常类型 %s", identity, type(error).__name__, extra={"alert_handled": True})
         await _update(db, identity, "FAILED", "任务失败，请检查备份格式、主密钥、空间或数据库连接",
                       done=True, error=type(error).__name__)
 

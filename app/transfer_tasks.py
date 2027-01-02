@@ -173,13 +173,17 @@ def run_once(task, execute, stopping):
     except (ValueError, OSError) as error:
         message = str(error)
     except Exception:
-        logging.getLogger(__name__).exception("整理任务执行失败：%s", task)
+        logging.getLogger(__name__).exception("整理任务执行失败：%s", task, extra={"alert_handled": True})
     finally:
         try:
             if state == "failed" and execution.writes:
                 state = "partial"
             elif execution.stopped:
                 state = "interrupted"
+            if state in ("failed", "partial") and not execution.stopped:
+                from app.alerts import alerts, digest
+                alerts.fail("system", digest(task), "TRANSFER", "整理部分完成" if state == "partial" else "整理任务失败",
+                            target="整理任务 · " + digest(task)[:8], advice="核对来源目录、目标文件及已完成的操作。")
             failed_path = execution.current_file if state != "succeeded" else None
             source = params["inpath"]
             source_removed = state == "succeeded" and not os.path.exists(source)

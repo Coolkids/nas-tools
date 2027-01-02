@@ -5,6 +5,7 @@ import requests
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 
 from config import Config
+from app.alerts import observed_request, http_response, exhausted
 
 
 logger = logging.getLogger(__name__)
@@ -88,6 +89,7 @@ class RequestUtils:
             proxies=self._proxies, cookies=self._cookies, timeout=min(self._timeout, remaining),
             allow_redirects=False, stream=True, hooks={"response": close_redirect}
         ) as response:
+            http_response(response)
             if response.is_redirect:
                 return response.headers["Location"], None
             if response.status_code == 404:
@@ -105,6 +107,7 @@ class RequestUtils:
                 data.extend(chunk)
             return None, bytes(data)
 
+    @observed_request
     @retry(
         stop=stop_after_attempt(1),
         wait=wait_exponential(multiplier=1, min=2, max=10),
@@ -113,7 +116,7 @@ class RequestUtils:
              requests.exceptions.ConnectionError,
              requests.exceptions.ConnectTimeout)
         ),
-        retry_error_callback=lambda retry_state: None  # 直接返回None
+        retry_error_callback=exhausted
     )
     def post(self, url, params=None, json=None):
         if json is None:
@@ -131,6 +134,7 @@ class RequestUtils:
                 response = requests.post(url, data=params, verify=True,
                                          headers=self._headers, proxies=self._proxies,
                                          timeout=self._timeout, json=json)
+            http_response(response)
             if response.status_code >= 500:
                 response.raise_for_status()
             return response
@@ -138,6 +142,7 @@ class RequestUtils:
             logger.warning(f"post请求失败: {e}")
             raise
 
+    @observed_request
     @retry(
         stop=stop_after_attempt(1),
         wait=wait_exponential(multiplier=1, min=2, max=10),
@@ -146,7 +151,7 @@ class RequestUtils:
              requests.exceptions.ConnectionError,
              requests.exceptions.ConnectTimeout)
         ),
-        retry_error_callback=lambda retry_state: None  # 直接返回None
+        retry_error_callback=exhausted
     )
     def get(self, url, params=None):
         try:
@@ -161,6 +166,7 @@ class RequestUtils:
                 r = requests.get(url, verify=True, headers=self._headers,
                                  proxies=self._proxies, timeout=self._timeout,
                                  params=params)
+            http_response(r)
             if r.status_code >= 500:
                 r.raise_for_status()
             return str(r.content, 'utf-8')
@@ -168,6 +174,7 @@ class RequestUtils:
             logger.warning(f"get请求失败: {e}")
             raise
 
+    @observed_request
     @retry(
         stop=stop_after_attempt(1),
         wait=wait_exponential(multiplier=1, min=2, max=10),
@@ -176,7 +183,7 @@ class RequestUtils:
              requests.exceptions.ConnectionError,
              requests.exceptions.ConnectTimeout)
         ),
-        retry_error_callback=lambda retry_state: None  # 直接返回None
+        retry_error_callback=exhausted
     )
     def get_res(self, url, params=None, allow_redirects=True):
         try:
@@ -189,6 +196,7 @@ class RequestUtils:
                 cookies=self._cookies,
                 timeout=self._timeout,
                 allow_redirects=allow_redirects)
+            http_response(response)
             if response.status_code >= 500:
                 response.raise_for_status()
             return response
@@ -196,6 +204,7 @@ class RequestUtils:
             logger.warning(f"get_res请求失败: {e}")
             raise
 
+    @observed_request
     @retry(
         stop=stop_after_attempt(1),
         wait=wait_exponential(multiplier=1, min=2, max=10),
@@ -204,7 +213,7 @@ class RequestUtils:
              requests.exceptions.ConnectionError,
              requests.exceptions.ConnectTimeout)
         ),
-        retry_error_callback=lambda retry_state: None  # 直接返回None
+        retry_error_callback=exhausted
     )
     def post_res(self, url, params=None, allow_redirects=True, files=None, json=None):
         try:
@@ -230,6 +239,7 @@ class RequestUtils:
                                      allow_redirects=allow_redirects,
                                      files=files,
                                      json=json)
+            http_response(response)
             if response.status_code >= 500:
                 response.raise_for_status()
             return response

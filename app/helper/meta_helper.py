@@ -44,6 +44,9 @@ class MetaHelper:
             if include_recognition:
                 self._recognition_cache().clear()
 
+    def cache_metadata(self):
+        return {"ttl_seconds": self._ttl_seconds()}
+
     def cache_info(self, include_memory=False):
         with lock:
             info = cache_memory_info(self._cache) if include_memory else {"entries": len(self._cache)}

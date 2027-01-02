@@ -7,6 +7,7 @@ from urllib import parse
 from packaging.version import parse as v
 
 import log
+from app import download_alerts
 import qbittorrentapi
 from app.downloader.client._base import _IDownloadClient
 from app.utils import ExceptionUtils, StringUtils
@@ -34,6 +35,7 @@ class Qbittorrent(_IDownloadClient):
         else:
             self._client_config = Config().get_config('qbittorrent')
         self.init_config()
+        download_alerts.register(self, config)
         self.connect()
 
     def init_config(self):
@@ -53,6 +55,7 @@ class Qbittorrent(_IDownloadClient):
 
     def connect(self):
         if self.host and self.port:
+            self._login_sequence = time.monotonic_ns()
             self.qbc = self.__login_qbittorrent()
 
     def __login_qbittorrent(self):
@@ -73,22 +76,28 @@ class Qbittorrent(_IDownloadClient):
             try:
                 qbt.auth_log_in()
                 self.ver = qbt.app_version()
+                download_alerts.result(self, self._login_sequence)
             except qbittorrentapi.LoginFailed as e:
-                print(str(e))
+                download_alerts.result(self, self._login_sequence, e)
             return qbt
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
-            log.error(f"【{self.client_type}】qBittorrent连接出错：{str(err)}")
+            download_alerts.result(self, self._login_sequence, err)
+            log.warn(f"【{self.client_type}】连接出错：{type(err).__name__}")
             return None
 
     def get_status(self):
         if not self.qbc:
             return False
+        sequence = time.monotonic_ns()
         try:
-            return True if self.qbc.transfer_info() else False
+            result = self.qbc.transfer_info()
         except Exception as err:
-            ExceptionUtils.exception_traceback(err)
+            download_alerts.result(self, sequence, err)
             return False
+        if result:
+            download_alerts.result(self, sequence)
+        return bool(result)
 
     def get_torrents(self, ids=None, status=None, tag=None):
         """
@@ -97,12 +106,16 @@ class Qbittorrent(_IDownloadClient):
         """
         if not self.qbc:
             return [], True
+        sequence = time.monotonic_ns()
         try:
             torrents = self.qbc.torrents_info(torrent_hashes=ids, status_filter=status, tag=tag)
+            download_alerts.result(self, sequence)
+            download_alerts.tasks(self, torrents)
             if self.is_ver_less_4_4():
                 torrents = self.filter_torrent_by_tag(torrents, tag=tag)
             return torrents or [], False
         except Exception as err:
+            download_alerts.result(self, sequence, err)
             ExceptionUtils.exception_traceback(err)
             return [], True
 
@@ -378,7 +391,7 @@ class Qbittorrent(_IDownloadClient):
                     if qbc_ret.get("pending_count") or qbc_ret.get("added_torrent_ids"):
                         return None
                     return False
-            log.error(f"【qBittorrent】无法识别添加任务的响应（{type(qbc_ret).__name__}），请核对下载器中的任务")
+            log.warn(f"【qBittorrent】无法识别添加任务的响应（{type(qbc_ret).__name__}），请核对下载器中的任务")
             return None
         except Exception as err:
             ExceptionUtils.exception_traceback(err)

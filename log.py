@@ -99,6 +99,7 @@ def __append_log_queue(level, text):
             "source": source,
             "text": text})
         LOG_INDEX += 1
+        return {"id": LOG_SEQUENCE, "stream_id": LOG_STREAM_ID}
 
 
 def debug(text, module=None):
@@ -110,9 +111,14 @@ def info(text, module=None):
     return Logger.get_instance(module).logger.info(text)
 
 
-def error(text, module=None):
-    __append_log_queue("ERROR", text)
-    return Logger.get_instance(module).logger.error(text)
+def error(text, module=None, *, handled=False):
+    import sys
+    from app.alerts import internal
+    ref = __append_log_queue("ERROR", text)
+    if not handled:
+        caller = sys._getframe(1)
+        internal(caller.f_globals.get("__name__"), caller.f_lineno, sys.exception(), ref)
+    return Logger.get_instance(module).logger.error(text, extra={"alert_handled": True})
 
 
 def warn(text, module=None):

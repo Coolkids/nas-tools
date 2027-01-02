@@ -8,6 +8,19 @@ from app.services.reads import read_many
 
 
 def _get_media_sync_page(url, client_name, request_utils, attempts=3):
+    from app.alerts import HttpOutcome, digest
+    with HttpOutcome("integration", digest(url), "媒体服务器分页") as outcome:
+        response = _load_page(url, client_name, request_utils, attempts)
+        outcome.valid = False
+        if response.status_code == 200:
+            try:
+                outcome.valid = isinstance(response.json(), (dict, list))
+            except ValueError:
+                pass
+        return response
+
+
+def _load_page(url, client_name, request_utils, attempts):
     """对媒体全量同步的瞬时网络错误和服务端拥塞作有限重试。"""
     last_error = None
     attempts = max(1, int(attempts))
@@ -143,6 +156,20 @@ class _IMediaClient(metaclass=ABCMeta):
 
 class _HttpMediaClient(_IMediaClient):
     """Emby 和 Jellyfin 的独立统计请求可并行读取。"""
+
+    def _read_json(self, url):
+        from app.alerts import HttpOutcome, digest
+        with HttpOutcome("integration", digest(self.schema, url), self.server_type) as outcome:
+            outcome.ignore = self._candidate
+            result = read_many([url], with_errors=True)[0]
+            if isinstance(result, BaseException):
+                outcome.ignore |= bool(getattr(result, "alert_local", False))
+                outcome.error = result
+                return None
+            if result is not None:
+                outcome.status = result.status_code
+                outcome.valid = result.status_code == 200 and isinstance(result.json(), (dict, list))
+            return result
 
     def _stats_url(self, path):
         return f"{self._host}{path}?api_key={self._apikey}"

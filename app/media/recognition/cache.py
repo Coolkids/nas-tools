@@ -213,6 +213,12 @@ def clear(namespace=None):
         _PARSE_CACHE.clear(_cache_settings())
 
 
+def parse_metadata():
+    effective = _PARSE_CACHE._effective_settings(_cache_settings())
+    effective["ttl_seconds"] = cache_ttl("recognition_parse", effective["ttl_seconds"])
+    return effective
+
+
 def info(namespace="parse", include_memory=False):
     """返回缓存占用概要，便于受保护的运维入口展示与检查。"""
     if namespace == "parse":

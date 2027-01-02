@@ -125,7 +125,17 @@ class RequestRoute(APIRoute):
                     if denied:
                         return to_response(denied)
                 await data.read(req)
-                response = await dispatch(req)
+                try:
+                    response = await dispatch(req)
+                except HTTPException:
+                    raise
+                except Exception as error:
+                    from app.alerts import internal
+                    internal(self.endpoint.__module__, self.endpoint.__name__, error)
+                    raise
+                if response.status_code >= 500:
+                    from app.alerts import internal
+                    internal(self.endpoint.__module__, self.endpoint.__name__)
                 if data.session != original:
                     if data.session:
                         age = max(0, data.session["exp"] - int(time.time())) if data.session["remember"] else None

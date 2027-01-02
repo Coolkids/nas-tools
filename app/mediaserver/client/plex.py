@@ -24,6 +24,7 @@ class Plex(_IMediaClient):
     _libraries = []
 
     def __init__(self, config=None):
+        self._candidate = bool(config)
         if config:
             self._client_config = config
         else:
@@ -42,20 +43,30 @@ class Plex(_IMediaClient):
             self._username = self._client_config.get('username')
             self._password = self._client_config.get('password')
             self._servername = self._client_config.get('servername')
+            from app.alerts import alerts, digest, network
+            sequence = time.monotonic_ns()
+            scope = digest("plex", self._host, self._username, self._token, self._servername)
             if self._host and self._token:
                 try:
                     self._plex = PlexServer(self._host, self._token)
                 except Exception as e:
                     ExceptionUtils.exception_traceback(e)
                     self._plex = None
-                    log.error(f"【{self.server_type}】Plex服务器连接失败：{str(e)}")
+                    if not self._candidate:
+                        network("integration", scope, sequence, e, target="Plex")
+                    log.error(f"【{self.server_type}】Plex服务器连接失败：{str(e)}", handled=True)
             elif self._username and self._password and self._servername:
                 try:
                     self._plex = MyPlexAccount(self._username, self._password).resource(self._servername).connect()
                 except Exception as e:
                     ExceptionUtils.exception_traceback(e)
                     self._plex = None
-                    log.error(f"【{self.server_type}】Plex服务器连接失败：{str(e)}")
+                    if not self._candidate:
+                        network("integration", scope, sequence, e, target="Plex")
+                    log.error(f"【{self.server_type}】Plex服务器连接失败：{str(e)}", handled=True)
+
+            if self._plex is not None and not self._candidate:
+                alerts.success("integration", scope, sequence)
 
     @classmethod
     def match(cls, ctype):

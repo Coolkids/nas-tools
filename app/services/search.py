@@ -2,12 +2,14 @@
 
 import asyncio
 import datetime
+import time
 from enum import Enum
 from threading import Event
 
 import httpx
 
 import log
+from app.alerts import alerts, digest, network
 from app.utils import TorznabCache
 
 
@@ -30,21 +32,39 @@ async def _search_one(resources, client, indexer, keyword, filters, media, ua, m
     cache_key = f"torznab:metadata:v1:{url}"
     results = await resources.storage.read_cache(TorznabCache, cache_key)
     if results is None:
+        scope = digest(type(client).__name__, getattr(indexer, "id", None), indexer.domain,
+                       getattr(client, "api_key", None))
+        site_id = str(getattr(indexer, "id", ""))
+        provider = {"Prowlarr": "Prowlarr", "Jackett": "Jackett"}.get(type(client).__name__, "索引器")
+        target = provider + " · 站点 " + (site_id if site_id.isdecimal() and len(site_id) <= 12 else scope[:8])
+        sequence = time.monotonic_ns()
         try:
             xml = await resources.http.get_text(
                 url, site=indexer.domain, timeout=mode.value,
                 headers={"User-Agent": ua, "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"},
             )
-        except (TimeoutError, httpx.TimeoutException):
+        except (TimeoutError, httpx.TimeoutException) as error:
+            if not stopped.is_set():
+                network("indexer", scope, sequence, error, target=target, reason="timeout",
+                        advice="等待同一站点下一次真实搜索成功，缓存命中不计入恢复。")
             stopped.set()
             raise IndexerResponseTimeout(
                 f"{indexer.name} 响应超时（上限 {mode.value} 秒），放弃本次检索结果"
             ) from None
-        if not xml:
-            return []
-        results = await resources.blocking(client.parse_results, xml, stopped)
+        except (httpx.HTTPError, ValueError) as error:
+            if not stopped.is_set():
+                network("indexer", scope, sequence, error, target=target)
+            raise
         if stopped.is_set():
             return []
+        results = await resources.blocking(client.parse_results, xml, stopped) if xml else None
+        if results is None:
+            if not stopped.is_set():
+                network("indexer", scope, sequence, target=target, reason="invalid", stage="xml")
+            return []
+        if stopped.is_set():
+            return []
+        alerts.success("indexer", scope, sequence)
         await resources.storage.write_cache(TorznabCache, cache_key, results)
     return await resources.database(client.finish_search, results, 100 - int(indexer.pri),
                                     indexer, filters, media, started, stopped)
@@ -73,7 +93,7 @@ async def search_sites(resources, client, indexers, concurrency, keyword, filter
                 raise
             except Exception as exc:
                 # 异常消息可能包含带密钥的完整 URL。
-                await resources.blocking(log.error, f"【Indexer】{indexer.name} 检索失败：{type(exc).__name__}")
+                await resources.blocking(log.warn if getattr(exc, "_nastool_reported", False) else log.error, f"【Indexer】{indexer.name} 检索失败：{type(exc).__name__}")
             completed += 1
             progress.update(ptype="search", value=round(100 * completed / len(indexers)))
 

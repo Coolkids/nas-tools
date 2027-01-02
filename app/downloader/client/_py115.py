@@ -88,16 +88,18 @@ class Py115:
                 postdata = "page={}&uid={}&sign={}&time={}".format(page, self.uid, self.sign,
                                                                    str(round(time.time() * 1000)))
                 p = self.req.post_res(url=url, params=postdata.encode('utf-8'))
-                if p:
-                    rootobject = p.json()
-                    if not rootobject.get("state"):
-                        self.err = "获取任务列表错误：{}".format(rootobject["error"])
-                        return False, tasks
-                    if rootobject.get("count") == 0:
-                        break
-                    tasks += rootobject.get("tasks") or []
-                    if page >= rootobject.get("page_count"):
-                        break
+                if not p:
+                    return False, tasks
+                rootobject = p.json()
+                if not rootobject.get("state"):
+                    self.err = "获取任务列表错误：{}".format(rootobject["error"])
+                    return False, tasks
+                if rootobject.get("count") == 0:
+                    break
+                tasks += rootobject.get("tasks") or []
+                if page >= rootobject.get("page_count"):
+                    break
+                page += 1
             return True, tasks
         except Exception as result:
             ExceptionUtils.exception_traceback(result)

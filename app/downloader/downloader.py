@@ -177,6 +177,15 @@ class Downloader:
         # 下载器客户端
         downloader = self.__get_client(dl_type)
 
+        # 提交未确认时每次尝试独立记录，不能据此自动重发。
+        from app.alerts import alerts, digest
+        from uuid import uuid4
+        submission = uuid4().hex
+
+        def unknown():
+            alerts.fail("downloader", digest(submission), "SUBMISSION_UNKNOWN", "下载提交结果未知",
+                        target=dl_type.value + " · " + submission[:8], stage="submission",
+                        advice="先核对下载器任务列表，避免重复下载。")
         # 开始添加下载
         try:
             # 分类
@@ -256,6 +265,7 @@ class Downloader:
                                              category=category)
             # 提交结果不确定时不能假定下载器未收到任务。
             if ret is None:
+                unknown()
                 return None, _SUBMISSION_UNKNOWN
             if ret:
                 # 下载器已接收任务，历史写入失败不能触发备用资源重复下载。
@@ -270,7 +280,8 @@ class Downloader:
                 return ret, "请检查下载任务是否已存在"
         except Exception as e:
             ExceptionUtils.exception_traceback(e)
-            log.error("【Downloader】添加下载任务出错：%s" % str(e))
+            unknown()
+            log.error("【Downloader】添加下载任务出错：%s" % str(e), handled=True)
             return None, _SUBMISSION_UNKNOWN
 
     def transfer(self):

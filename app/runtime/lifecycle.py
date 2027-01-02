@@ -88,10 +88,20 @@ class Resources:
         await self.blocking(private_file, directory / "db" / "cache-generation", self.storage.instance)
         from app.utils.cache_backend import STORE
         STORE.close()
+        from app.alerts import alerts, digest, install_hooks
+        alerts.start(directory, {name: digest(getattr(settings, name).model_dump(mode="json"))
+                                 for name in ("mongodb", "valkey")})
+        self.remove_alert_hooks = install_hooks(asyncio.get_running_loop())
+        self.storage.metrics.start()
+        from app.download_alerts import monitor
+        self.download_monitor = asyncio.create_task(monitor(), name="downloader-monitor")
 
     async def close(self):
         try:
             try:
+                if hasattr(self, "download_monitor"):
+                    self.download_monitor.cancel()
+                    await asyncio.gather(self.download_monitor, return_exceptions=True)
                 if self.storage is not None:
                     await self.storage.close()
             finally:
@@ -99,6 +109,10 @@ class Resources:
         finally:
             # 此时循环已停止接单，退出阶段不能再创建默认执行器。
             self._pool.shutdown(cancel_futures=True)
+            if hasattr(self, "remove_alert_hooks"):
+                from app.alerts import alerts
+                self.remove_alert_hooks()
+                await asyncio.to_thread(alerts.stop)
 
 
 class Runtime:

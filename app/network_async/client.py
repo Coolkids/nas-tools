@@ -1,6 +1,9 @@
 """无登录态的异步 HTTP 读取，共享连接但不向其他请求转发 Cookie。"""
 
 import asyncio
+import time
+import uuid
+from app.alerts import alerts, digest, network
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
@@ -34,6 +37,7 @@ class HttpPool:
     @asynccontextmanager
     async def _slot(self, site):
         if self._capacity <= 0:
+            alerts.fail("system", digest("http_queue"), "QUEUE_BUSY", "异步网络请求队列已满")
             raise RuntimeError("异步网络请求队列已满")
         self._capacity -= 1
         # 先等待站点名额，避免单个慢站占满全局连接。
@@ -56,14 +60,14 @@ class HttpPool:
             result = await self._fetch(url, headers, timeout, max_bytes)
         return result.body.decode(result.encoding, errors="replace")
 
-    async def read_shared(self, url, *, headers, timeout=5, max_bytes=16 << 20, proxy=None):
+    async def read_shared(self, url, *, headers, timeout=5, max_bytes=16 << 20, proxy=None, managed=False):
         """只合并同一地址、凭据和请求选项的在途读取，完成后不缓存。"""
         target = httpx.URL(url)
         site = (target.scheme, target.host, target.port)
-        key = (url, tuple(sorted(headers.items())), timeout, max_bytes, proxy)
+        key = (url, tuple(sorted(headers.items())), timeout, max_bytes, proxy, managed)
         task = self._pending.get(key)
         if task is None:
-            task = asyncio.create_task(self._read(url, site, headers, timeout, max_bytes, proxy))
+            task = asyncio.create_task(self._read(url, site, headers, timeout, max_bytes, proxy, managed))
             self._pending[key] = task
 
             def done(future):
@@ -84,9 +88,24 @@ class HttpPool:
         async with httpx.AsyncClient(proxy=proxy, event_hooks={"request": [_strip_cookies]}) as client:
             yield client
 
-    async def _read(self, url, site, headers, timeout, max_bytes, proxy=None):
-        async with asyncio.timeout(timeout), self._slot(site):
-            return await self._fetch(url, headers, timeout, max_bytes, proxy)
+    async def _read(self, url, site, headers, timeout, max_bytes, proxy=None, managed=False):
+        sent = False
+        started = time.monotonic_ns()
+        try:
+            async with asyncio.timeout(timeout), self._slot(site):
+                sent = True
+                result = await self._fetch(url, headers, timeout, max_bytes, proxy)
+        except Exception as error:
+            error.alert_request = uuid.uuid4().hex
+            if not sent:
+                error.alert_local = True
+                if isinstance(error, TimeoutError):
+                    alerts.fail("system", digest("http_wait"), "QUEUE_TIMEOUT", "网络请求排队超时")
+            elif not managed and getattr(getattr(error, "response", None), "status_code", None) not in (304, 404):
+                network("integration", digest(site, headers, url), started, error, needed=0,
+                        reason="invalid" if isinstance(error, ValueError) else None)
+            raise
+        return result
 
     async def _fetch(self, url, headers, timeout, max_bytes, proxy=None):
         async with self._transport(proxy) as client:

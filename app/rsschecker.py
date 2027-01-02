@@ -18,7 +18,8 @@ from app.media.recognition.records import (
 )
 from app.message import Message
 from app.searcher import Searcher
-from app.services.reads import read_external, read_headers, response_from_read
+from app.services.reads import read_many, read_headers, response_from_read
+from app.alerts import digest, network
 from app.subscribe import Subscribe
 from app.services.scheduled import HybridExecutor
 from app.utils import StringUtils, ExceptionUtils
@@ -201,13 +202,18 @@ class RssChecker(object):
         if not prepared:
             return
         url, parser, rules = prepared
+        scope = digest("rss", taskinfo.get("id"), url)
+        sequence = time.monotonic_ns()
         try:
-            result = await resources.http.read_shared(url, headers=read_headers())
+            result = await resources.http.read_shared(url, headers=read_headers(), managed=True)
         except Exception as error:
-            raise RuntimeError(f"订阅抓取失败：{type(error).__name__}") from None
+            network("integration", scope, sequence, error, target="RSS 订阅", operation=getattr(error, "alert_request", None))
+            failure = RuntimeError(f"订阅抓取失败：{type(error).__name__}")
+            failure._nastool_reported = True
+            raise failure from None
 
         def process():
-            articles = self._parse_feed(taskinfo, parser, rules, response_from_read(result))
+            articles = self._parse_feed(taskinfo, parser, rules, response_from_read(result), scope, sequence)
             return self._process_articles(taskid, taskinfo, articles, started_at)
 
         return await worker(process)
@@ -516,22 +522,35 @@ class RssChecker(object):
         if not prepared:
             return []
         rss_url, parser, rules = prepared
-        try:
-            ret = read_external(rss_url)
-        except Exception as error:
-            ExceptionUtils.exception_traceback(error)
+        scope = digest("rss", taskinfo.get("id"), rss_url)
+        sequence = time.monotonic_ns()
+        ret = read_many([rss_url], with_errors=True)[0]
+        if isinstance(ret, BaseException):
+            if isinstance(ret, Exception):
+                network("integration", scope, sequence, ret, target="RSS 订阅", operation=getattr(ret, "alert_request", None))
             return []
-        return self._parse_feed(taskinfo, parser, rules, ret)
+        return self._parse_feed(taskinfo, parser, rules, ret, scope, sequence)
+
+    @classmethod
+    def _parse_feed(cls, taskinfo, rss_parser, rss_parser_format, ret, scope=None, sequence=None):
+        from app.alerts import HttpOutcome
+        with HttpOutcome("integration", scope, "RSS 订阅") as outcome:
+            outcome.ignore = not scope
+            outcome.started = sequence
+            outcome.status = getattr(ret, "status_code", None)
+            articles = cls._parse_articles(taskinfo, rss_parser, rss_parser_format, ret)
+            outcome.valid = articles is not None
+            return articles or []
 
     @staticmethod
-    def _parse_feed(taskinfo, rss_parser, rss_parser_format, ret):
+    def _parse_articles(taskinfo, rss_parser, rss_parser_format, ret):
         try:
             if not ret:
-                return []
+                return None
             ret.encoding = ret.apparent_encoding
         except Exception as e2:
             ExceptionUtils.exception_traceback(e2)
-            return []
+            return None
         # 解析数据 XPATH
         rss_result = []
         if rss_parser.get("type") == "XML":
@@ -557,18 +576,19 @@ class RssChecker(object):
             except Exception as err:
                 ExceptionUtils.exception_traceback(err)
                 log.error("【RssChecker】任务 %s 获取的订阅报文无法解析：%s" % (taskinfo.get("name"), str(err)))
-                return []
+                return None
         elif rss_parser.get("type") == "JSON":
             try:
                 result_json = json.loads(ret.text)
             except Exception as err:
                 ExceptionUtils.exception_traceback(err)
                 log.error("【RssChecker】任务 %s 获取的订阅报文不是合法的Json格式：%s" % (taskinfo.get("name"), str(err)))
-                return []
-            item_list = jsonpath.jsonpath(result_json, rss_parser_format.get("list"))[0]
+                return None
+            matches = jsonpath.jsonpath(result_json, rss_parser_format.get("list"))
+            item_list = matches[0] if matches else None
             if not isinstance(item_list, list):
                 log.error("【RssChecker】任务 %s 获取的订阅报文list后不是列表" % taskinfo.get("name"))
-                return []
+                return None
             for item in item_list:
                 rss_item = {}
                 for key, attr in rss_parser_format.get("item", {}).items():

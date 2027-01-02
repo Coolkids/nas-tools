@@ -1,11 +1,10 @@
 """系统缓存管理入口，仅管理可重建的数据。"""
 
 from decimal import Decimal, InvalidOperation, localcontext
-import time
 from copy import deepcopy
 
 from app.utils import cache_manager
-from app.utils.cache_memory import cache_memory_info
+from app.utils.cache_snapshot import SNAPSHOTS
 from app.utils.cache_policy import CACHE_GROUPS, MAX_TTL_SECONDS
 from app.utils.persistent_cache import FUNCTION_CACHES, STORE
 
@@ -39,23 +38,14 @@ def _caches():
     return caches
 
 
-def cache_info():
+def _metadata():
     from app.helper.meta_helper import MetaHelper
     from app.media.recognition import cache
 
-    result = []
-    for name, instance in _caches().items():
-        result.append({"name": name, "label": LABELS.get(name, name),
-                       **cache_memory_info(instance), "max_entries": instance.maxsize,
-                       "max_bytes": None, "ttl_seconds": instance.ttl,
-                       "stats_at": time.time(), "stats_estimated": True})
-    result.append({"name": "recognition_parse", "label": "AI 解析",
-                   **cache.info("parse", include_memory=True),
-                   "stats_at": time.time(), "stats_estimated": True})
-    result.append({"name": "tmdb_metadata", "label": "TMDB 媒体识别",
-                   **MetaHelper().cache_info(include_memory=True),
-                   "max_entries": None, "max_bytes": None,
-                   "stats_at": time.time(), "stats_estimated": True})
+    result = [{"name": name, "namespace": instance.name, "label": LABELS.get(name, name),
+               "ttl_seconds": instance.ttl} for name, instance in _caches().items()]
+    result.append({"name": "recognition_parse", "label": "AI 解析", **cache.parse_metadata()})
+    result.append({"name": "tmdb_metadata", "label": "TMDB 媒体识别", **MetaHelper().cache_metadata()})
     from app.media.recognition.refresh_worker import RefreshWorker
     refresh_worker = RefreshWorker(store=STORE)
     refresh_config = refresh_worker.config()
@@ -69,19 +59,32 @@ def cache_info():
         ttl = refresh_config["cache"]["ttl_seconds"][name]
         refresh_enabled = refresh_capabilities["effective_enabled"] and ttl > 0
         refresh_reason = refresh_capabilities["reason"] or ("never_expires" if ttl == 0 else None)
-        result.append({"name": name, "label": label, "description": description, **STORE.memory_info(name),
+        result.append({"name": name, "label": label, "description": description,
                        "ttl_seconds": ttl,
                        "hot_refresh": {"supported": refresh_capabilities["hot_refresh_supported"],
                                        "enabled": refresh_enabled, "reason": refresh_reason},
-                       "max_entries": None, "max_bytes": None,
-                       "stats_at": time.time(), "stats_estimated": True})
-    for item in result:
-        if item.get("name") == "wallpaper":
-            item["max_entries"] = 1
-        else:
-            item["max_entries"] = None
-        item.setdefault("max_bytes", None)
+                       "max_entries": None})
     return result
+
+
+def cache_snapshot(force=False):
+    metadata = _metadata()
+    by_namespace = {}
+    for item in metadata:
+        namespace = item.pop("namespace", item["name"])
+        by_namespace.setdefault(namespace, item)
+    rows, summary = SNAPSHOTS.read(STORE, by_namespace, force)
+    for namespace, item in by_namespace.items():
+        item.update(backend="valkey", persistent=True, stats_estimated=True,
+                    stats_at=summary["stats_at"], max_bytes=None, bytes=None, store_bytes=None,
+                    max_entries=1 if item["name"] == "wallpaper" else None)
+        item.update(rows.get(namespace, dict(entries=None, memory_bytes=None, sample_count=0,
+                                             memory_reason=summary["stats_error"] or "loading")))
+    return {**summary, "caches": list(by_namespace.values()), "backend": backend_status()}
+
+
+def cache_info():
+    return cache_snapshot()["caches"]
 
 
 def update_cache_ttl(name, value, unit, expected_version=None):

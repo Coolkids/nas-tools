@@ -10,6 +10,7 @@ from threading import Lock
 import time
 from urllib.parse import urlsplit
 
+from app.alerts import alerts, digest, network
 from app.media.recognition.async_bridge import bounded_map, run_tmdb
 from app.media.recognition.budget import RecognitionBudget, effective_deadline_reason
 from app.media.recognition.cache_repository import CacheRepository
@@ -186,7 +187,7 @@ class TMDBClient:
         retries = 0
         loaded = False
 
-        async def load():
+        async def request_origin():
             nonlocal retries, loaded
             loaded = True
             retry_max = self.settings["query"]["tmdb_retry_max"]
@@ -208,7 +209,9 @@ class TMDBClient:
                         retries += 1
                         await wait_budget(stage, min(2**attempt, 10))
                         continue
-                    raise TMDBRequestError("tmdb_network_error")
+                    cause = {"SSLError": "tls", "ProxyError": "proxy", "ReadTimeout": "timeout",
+                             "Timeout": "timeout", "ConnectTimeout": "timeout"}.get(result.reason, "connection")
+                    raise TMDBRequestError("tmdb_network_" + cause)
                 value, status = result.value, result.value["status"]
                 if status == 429 or status >= 500:
                     if attempt < retry_max:
@@ -224,6 +227,27 @@ class TMDBClient:
                     raise TMDBRequestError("tmdb_invalid_json") from None
                 return validate(payload)
             raise TMDBRequestError("tmdb_retry_exhausted")
+        async def load():
+            scope = digest(self.base_url, self.api_key, re.sub(r"/[0-9]+", "/#", path))
+            sequence = time.monotonic_ns()
+            try:
+                payload = await request_origin()
+            except TMDBRequestError as error:
+                if error.code == "tmdb_busy" or "queue" in (error.code or ""):
+                    alerts.fail("system", digest("tmdb_queue"), "QUEUE_BUSY", "TMDB 请求队列繁忙")
+                elif "cancel" not in (error.code or ""):
+                    code = error.code or ""
+                    reason = "invalid" if "invalid" in code else "timeout" if "timeout" in code or "deadline" in code else None
+                    if code in ("tmdb_network_tls", "tmdb_network_proxy"):
+                        reason = code.removeprefix("tmdb_network_")
+                    network("tmdb", digest(scope, path) if error.status == 404 else scope, sequence, error,
+                            status=200 if reason == "invalid" else error.status, reason=reason, needed=0 if error.status == 404 else 1,
+                            target={"search": "TMDB 搜索", "detail": "TMDB 作品详情",
+                                    "episode": "TMDB 单集详情"}.get(layer, "TMDB"))
+                raise
+            alerts.success("tmdb", scope, sequence)
+            return payload
+
         if cache:
             payload = await self.cache.load_async(layer, key, load, cancellation=self.budget.cancellation,
                 budget=stage, request_params=key_params, validator=cached_valid,

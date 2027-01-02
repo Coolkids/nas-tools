@@ -162,7 +162,16 @@ class Torrent:
                 return Torrent._magnet(url, expected), ""
             request = RequestUtils(headers=ua, cookies=cookie, referer=referer,
                                    proxies=Config().get_proxies() if proxy else None, timeout=15)
-            return Torrent.fetch(request, url, expected=expected, proxy=proxy), ""
+            from app.alerts import HttpOutcome, digest
+            with HttpOutcome("integration", digest(url, cookie), "种子下载") as outcome:
+                try:
+                    result = Torrent.fetch(request, url, expected=expected, proxy=proxy)
+                except TorrentNotFound:
+                    outcome.ignore = True
+                    raise
+                outcome.ignore = isinstance(result, str)
+                outcome.valid = True
+                return result, ""
         except TorrentNotFound:
             return None, "种子链接已失效（404）"
         except (requests.RequestException, OSError, UnicodeError) as err:

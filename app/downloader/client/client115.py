@@ -1,4 +1,7 @@
 import log
+import time
+from app import download_alerts
+from app.alerts import HttpOutcome
 from app.utils import StringUtils
 from app.utils.types import DownloaderType
 from config import Config
@@ -20,6 +23,7 @@ class Client115(_IDownloadClient):
         else:
             self._client_config = Config().get_config('client115')
         self.init_config()
+        download_alerts.register(self, config)
         self.connect()
 
     def init_config(self):
@@ -31,12 +35,16 @@ class Client115(_IDownloadClient):
         return True if ctype in [cls.schema, cls.client_type] else False
 
     def connect(self):
-        self.downclient.login()
+        self.get_status()
 
     def get_status(self):
         if not self.downclient:
             return False
-        ret = self.downclient.login()
+        with HttpOutcome("downloader", self.alert_scope, self.client_type, needed=2) as outcome:
+            outcome.ignore = not self.alert_scope
+            self.last_request = time.monotonic()
+            ret = self.downclient.login()
+            outcome.valid = bool(ret)
         if not ret:
             log.info(self.downclient.err)
             return False
@@ -46,7 +54,11 @@ class Client115(_IDownloadClient):
         tlist = []
         if not self.downclient:
             return tlist
-        ret, tasks = self.downclient.gettasklist(page=1)
+        with HttpOutcome("downloader", self.alert_scope, self.client_type, needed=2) as outcome:
+            outcome.ignore = not self.alert_scope
+            self.last_request = time.monotonic()
+            ret, tasks = self.downclient.gettasklist(page=1)
+            outcome.valid = bool(ret)
         if not ret:
             log.info(f"【{self.client_type}】获取任务列表错误：{self.downclient.err}")
             return tlist
@@ -83,9 +95,11 @@ class Client115(_IDownloadClient):
         if not self.downclient:
             return False
         if isinstance(content, str):
-            ret, self.lasthash = self.downclient.addtask(tdir=download_dir, content=content)
+            with HttpOutcome("downloader", self.alert_scope, self.client_type, "POST", 0) as outcome:
+                outcome.ignore = True  # 提交结果由 Downloader.download 统一处理。
+                ret, self.lasthash = self.downclient.addtask(tdir=download_dir, content=content)
             if not ret:
-                log.error(f"【{self.client_type}】添加下载任务失败：{self.downclient.err}")
+                log.error(f"【{self.client_type}】添加下载任务失败：{self.downclient.err}", handled=True)
                 return None
             return self.lasthash
         else:

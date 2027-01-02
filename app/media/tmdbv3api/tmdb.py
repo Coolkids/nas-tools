@@ -10,7 +10,8 @@ import threading
 import ast
 from functools import wraps
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+from app.alerts import alerts, tmdb_failure, tmdb_scope
+from tenacity import RetryError, retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 
 from .as_obj import AsObj
 from .exceptions import TMDbException
@@ -223,6 +224,7 @@ class TMDb(object):
                 cls._cache_hits += 1
                 return cached
         cls._cache_misses += 1
+        sequence = time.monotonic_ns()
 
         def _request_once(timeout):
             proxies_dict = ast.literal_eval(proxies) if proxies else None
@@ -237,6 +239,7 @@ class TMDb(object):
                 response.raise_for_status()
             payload = response.json()
             cls._validate_payload(payload, url)
+            alerts.success("tmdb", tmdb_scope(url, method), sequence)
             _check_recognition_budget()
             with cls._parsed_cache_lock:
                 # 容量由统一缓存适配层控制，避免远程模式每次写入遍历所有键。
@@ -263,10 +266,11 @@ class TMDb(object):
                 # never sleep/retry beyond that request's deadline.
                 return _request_once(timeout=remaining)
             return _request_with_retry()
-        except requests.exceptions.RequestException as e:
+        except (requests.exceptions.RequestException, RetryError, ValueError, TMDbException) as e:
             if isinstance(e, requests.exceptions.Timeout):
                 _note_recognition_tmdb_timeout(e)
-            log.error("【TMDB-API】 cached_request请求失败：%s" % type(e).__name__)
+            tmdb_failure(url, method, sequence, e)
+            log.error("【TMDB-API】 cached_request请求失败：%s" % type(e).__name__, handled=True)
             raise
 
     @staticmethod
@@ -316,7 +320,7 @@ class TMDb(object):
         except requests.exceptions.RequestException as e:
             if isinstance(e, requests.exceptions.Timeout):
                 _note_recognition_tmdb_timeout(e)
-            log.error("【TMDB-API】 session_request请求失败：%s" % type(e).__name__)
+            log.warn("【TMDB-API】 session_request请求失败：%s" % type(e).__name__)
             raise
 
     @retry(
@@ -359,9 +363,15 @@ class TMDb(object):
             req = self.cached_request(self._cache_key(url, data, self.proxies),
                                       method, url, data, self.proxies)
         else:
-            response = self.session_request(self._session, method, url, data, self.proxies)
-            req = response.json()
-            self._validate_payload(req, url)
+            sequence = time.monotonic_ns()
+            try:
+                response = self.session_request(self._session, method, url, data, self.proxies)
+                req = response.json()
+                self._validate_payload(req, url)
+            except (requests.exceptions.RequestException, RetryError, ValueError, TMDbException) as error:
+                tmdb_failure(url, method, sequence, error)
+                raise
+            alerts.success("tmdb", tmdb_scope(url, method), sequence)
 
         headers = response.headers if 'response' in locals() else {}
 

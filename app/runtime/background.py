@@ -39,4 +39,7 @@ async def run_job(resources, group, factory):
             await factory(resources)
         except Exception as error:
             # 消息内容、接口地址和异常正文均可能含有敏感信息。
-            logging.getLogger(__name__).error("后台任务 %s 失败：%s", group, type(error).__name__)
+            from app.alerts import internal
+            internal(__name__, group, error)
+            logging.getLogger(__name__).error("后台任务 %s 失败：%s", group, type(error).__name__,
+                                              extra={"alert_handled": True})

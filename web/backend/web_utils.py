@@ -194,13 +194,17 @@ class WebUtils:
         """
         带缓存的请求
         """
-        if 'douban' in url:
-            ret = RequestUtils(referer="https://movie.douban.com").get_res(url)
-        else:
-            ret = RequestUtils().get_res(url)
-        if ret:
-            return ret.content
-        return None
+        from app.alerts import HttpOutcome, digest
+        with HttpOutcome("artwork", digest("proxy", url), "图片代理") as outcome:
+            if 'douban' in url:
+                ret = RequestUtils(referer="https://movie.douban.com").get_res(url)
+            else:
+                ret = RequestUtils().get_res(url)
+            if ret and ret.content:
+                outcome.valid = True
+                return ret.content
+            outcome.ignore = ret is not None and ret.status_code in (304, 404)
+            return None
 
     @staticmethod
     def clear_request_cache():

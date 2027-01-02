@@ -3,6 +3,8 @@ import asyncio
 from pikpakapi import PikPakApi, DownloadStatus
 
 import log
+import time
+from app import download_alerts
 from app.downloader.client._base import _IDownloadClient
 from app.utils.types import DownloaderType
 from config import Config
@@ -22,6 +24,7 @@ class PikPak(_IDownloadClient):
         else:
             self._client_config = Config().get_config('pikpak')
         self.init_config()
+        download_alerts.register(self, config)
         self.connect()
 
     def init_config(self):
@@ -37,24 +40,20 @@ class PikPak(_IDownloadClient):
         return True if ctype in [cls.schema, cls.client_type] else False
 
     def connect(self):
-        try:
-            asyncio.run(self.downclient.login())
-        except Exception as err:
-            print(str(err))
-            return
+        self.get_status()
 
     def get_status(self):
         if not self.downclient:
             return False
+        sequence = time.monotonic_ns()
         try:
             asyncio.run(self.downclient.login())
             if self.downclient.user_id is None:
-                log.info("PikPak 登录失败")
-                return False
+                raise PermissionError()
         except Exception as err:
-            log.error("PikPak 登录出错：%s" % str(err))
+            download_alerts.result(self, sequence, err)
             return False
-
+        download_alerts.result(self, sequence)
         return True
 
     def get_torrents(self, ids=None, status=None, **kwargs):
@@ -79,11 +78,14 @@ class PikPak(_IDownloadClient):
         if self.downclient.user_id is None:
             if self.get_status():
                 return []
+        sequence = time.monotonic_ns()
         try:
             offline_list = asyncio.run(self.downclient.offline_list())
+            download_alerts.result(self, sequence)
+            download_alerts.tasks(self, offline_list['tasks'])
             return offline_list['tasks']
         except Exception as err:
-            print(str(err))
+            download_alerts.result(self, sequence, err)
             return []
 
     def get_transfer_task(self, **kwargs):
@@ -106,7 +108,7 @@ class PikPak(_IDownloadClient):
                 ))
                 return task["task"]["id"]
         except Exception as e:
-            log.error("PikPak 添加离线下载任务失败: %s" % str(e))
+            log.error("PikPak 添加离线下载任务失败: %s" % str(e), handled=True)
             return None
 
     # 需要完成

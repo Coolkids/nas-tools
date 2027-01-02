@@ -316,6 +316,12 @@ class WorkerPool:
             return
         status = "success" if reason is None else "timeout" if str(reason).endswith("deadline_exceeded") else "cancelled" if reason in {
             CancellationReason.USER_CANCELLED, CancellationReason.SERVICE_SHUTDOWN} else "error"
+        from app.alerts import provider_result
+        try:
+            provider_result(task, value, status)
+        except Exception:
+            # 采集异常不能阻止任务完成、释放工作进程名额。
+            pass
         task.future.set_result(WorkResult(task.task_id, status, value if reason is None else None, reason, pid,
             task.dispatched, task.future.cancel_requested_at, time.monotonic()))
 

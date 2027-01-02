@@ -101,7 +101,12 @@ class CacheStore(AtomicCacheMixin):
 
     def _call(self, namespace, operation, blocked=None):
         # 原子操作遇到连接错误直接失败，不能用本地缓存替代分布式租约。
-        return operation()
+        try:
+            return operation()
+        except (ValkeyError, OSError) as error:
+            from app.alerts import storage_error
+            storage_error(error)
+            raise
 
     def _key(self, namespace, key):
         return self._prefix(namespace) + hashlib.sha256(pickle.dumps(key, protocol=4)).hexdigest()
@@ -126,7 +131,9 @@ class CacheStore(AtomicCacheMixin):
         wire_key = self._key(namespace, key)
         try:
             return self._unpack(wire_key, self._client.get(wire_key))
-        except (ValkeyError, OSError):
+        except (ValkeyError, OSError) as error:
+            from app.alerts import storage_error
+            storage_error(error)
             if namespace in {"TokenCache", RECOGNITION_SPOOL}:
                 raise
             return None
@@ -151,7 +158,9 @@ class CacheStore(AtomicCacheMixin):
                         pipe.set(wire_key, self._pack(wire_key, (key, value, expires)), pxat=ttl)
                         count += 1
                 pipe.execute()
-        except (ValkeyError, OSError):
+        except (ValkeyError, OSError) as error:
+            from app.alerts import storage_error
+            storage_error(error)
             if namespace in {"TokenCache", RECOGNITION_SPOOL}:
                 raise
             return 0
@@ -160,7 +169,7 @@ class CacheStore(AtomicCacheMixin):
     def delete(self, namespace, key):
         if namespace in V3_NAMESPACES:
             return self.envelope_delete(namespace, key)
-        return self._client.delete(self._key(namespace, key))
+        return self._call(namespace, lambda: self._client.delete(self._key(namespace, key)))
 
     def _clear_remote(self, namespace):
         batch = []
@@ -195,10 +204,14 @@ class CacheStore(AtomicCacheMixin):
     def load(self, namespace, strict=False):
         return list(self.iter_records(namespace, strict))
 
+    def scan_source(self):
+        with self._lock:
+            return self._client, self._base
+
     def memory_info(self, namespace):
         pattern = self._v3_prefix(namespace) + "entry:*" if namespace in V3_NAMESPACES else self._prefix(namespace) + "*"
         entries = sum(1 for _ in self._client.scan_iter(match=pattern, count=500))
-        return {"entries": entries, "memory_bytes": 0, "bytes": None,
+        return {"entries": entries, "memory_bytes": None, "bytes": None,
                 "store_bytes": None, "backend": "valkey", "persistent": True}
 
     def prune_expired(self, namespace):

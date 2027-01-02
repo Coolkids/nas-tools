@@ -3,6 +3,8 @@
 import time
 from uuid import uuid4
 
+from app.storage.command_metrics import MongoCommands
+from app.storage.metrics import StorageMetrics
 from app.storage.configuration import ConfigurationRepository
 from app.storage.search import SearchRepository
 from app.storage.history import HistoryRepository
@@ -17,7 +19,9 @@ from valkey.exceptions import ValkeyError
 class StorageClients:
     def __init__(self, settings, directory):
         self.prefix = settings.valkey.prefix
-        self.mongo = AsyncMongoClient(**settings.mongodb.client_options(directory))
+        self.commands = MongoCommands(settings.mongodb.database)
+        self.mongo = AsyncMongoClient(event_listeners=[self.commands],
+                                      **settings.mongodb.client_options(directory))
         self.database = self.mongo[settings.mongodb.database]
         self.configuration = ConfigurationRepository(self.database)
         self.search = SearchRepository(self.database)
@@ -25,6 +29,7 @@ class StorageClients:
         self.media = MediaRepository(self.database)
         self.subscriptions = SubscriptionRepository(self.database)
         self.cache = Valkey(**settings.valkey.client_options())
+        self.metrics = StorageMetrics(self, settings)
 
     async def open(self):
         hello = await self.mongo.admin.command("hello")
@@ -37,6 +42,7 @@ class StorageClients:
         return (await self.mongo.server_info())["version"]
 
     async def close(self):
+        await self.metrics.close()
         try:
             await self.cache.aclose()
         finally:
@@ -46,7 +52,9 @@ class StorageClients:
         wire = cache.store._key(cache.name, key)
         try:
             raw = await self.cache.get(wire)
-        except (ValkeyError, OSError):
+        except (ValkeyError, OSError) as error:
+            from app.alerts import storage_error
+            storage_error(error)
             if cache.name == "TokenCache":
                 raise
             return None
@@ -60,7 +68,9 @@ class StorageClients:
         payload = cache.store._pack(wire, (key, value, expires))
         try:
             return await self.cache.set(wire, payload, ex=ttl or None)
-        except (ValkeyError, OSError):
+        except (ValkeyError, OSError) as error:
+            from app.alerts import storage_error
+            storage_error(error)
             if cache.name == "TokenCache":
                 raise
             return False

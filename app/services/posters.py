@@ -6,6 +6,8 @@ import json
 import httpx
 
 import log
+import time
+from app.alerts import alerts, digest, network
 from app.runtime.lifecycle import runtime
 from app.services.reads import read_headers
 from config import Config, TMDB_IMAGE_W500_URL
@@ -40,15 +42,23 @@ def fill_posters(tasks):
 
         async def worker():
             for key, (tmdbid, kind) in pending:
+                sequence = time.monotonic_ns()
+                scope = digest("poster", base, api_key, kind, tmdbid)
                 try:
                     url = base.copy_with(path=f"{base.path.rstrip('/')}/{kind}/{tmdbid}").copy_merge_params(
                         {"api_key": api_key, "language": "zh-CN"})
                     response = await resources.http.read_shared(
-                        str(url), headers=headers, timeout=10, proxy=proxy)
+                        str(url), headers=headers, timeout=10, proxy=proxy, managed=True)
                     data = json.loads(response.body)
                     if str(data.get("id")) == str(tmdbid) and "poster_path" in data:
                         results[key] = {"id": tmdbid, "poster_path": data["poster_path"] or ""}
+                        alerts.success("tmdb", scope, sequence)
+                    else:
+                        network("tmdb", scope, sequence, reason="invalid", target="TMDB 列表海报")
                 except Exception as error:
+                    network("tmdb", scope, sequence, error, target="TMDB 列表海报",
+                            reason="invalid" if isinstance(error, (ValueError, AttributeError)) else None,
+                            operation=getattr(error, "alert_request", None))
                     log.warn(f"【海报】{key} 查询失败：{type(error).__name__}")
 
         async with asyncio.TaskGroup() as group:

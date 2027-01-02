@@ -50,6 +50,7 @@ from app.utils import StringUtils, EpisodeFormat, RequestUtils, PathUtils, \
 from app.utils.types import RmtMode, OsType, SearchType, DownloaderType, SyncType, MediaType, MovieTypes, TvTypes
 from app.runtime.background import BackgroundBusy, run_sync
 from app.runtime.lifecycle import runtime
+from app.alerts import ACTIONS, alerts
 from app.services.posters import fill_posters
 from app.services.transfers import scheduled_async
 from app.transfer_tasks import PathConflict, active_task, occupy
@@ -86,6 +87,7 @@ def _sanitize_database_job(job):
 class WebAction:
     dbhelper = None
     _actions = {}
+    _alert_admin_actions = ACTIONS
     _cache_admin_actions = frozenset({
         "get_system_cache_info", "clear_system_cache", "update_system_cache_ttl",
     })
@@ -97,7 +99,7 @@ class WebAction:
         "get_storage_connection", "save_storage_connection",
         "restory_backup",
     })
-    _storage_admin_actions = _cache_admin_actions | _database_admin_actions
+    _storage_admin_actions = _cache_admin_actions | _database_admin_actions | {"get_storage_metrics"}
     TvTypes = ['TV', '电视剧']
     # Excel 导入任务保留在内存中。任务不依赖 WebAction 实例，轮询请求可读取同一份状态。
     _rss_import_jobs = {}
@@ -259,6 +261,8 @@ class WebAction:
             "get_tmdb_genres": self.__get_tmdb_genres,
             "get_recognition_parse_cache_info": self.__get_recognition_parse_cache_info,
             "clear_recognition_parse_cache": self.__clear_recognition_parse_cache,
+            "get_session_info": lambda _: {"code": 0, "admin": str(current_user.get_id()) == "0"},
+            "get_storage_metrics": self.__get_storage_metrics,
             "get_system_cache_info": self.__get_system_cache_info,
             "clear_system_cache": self.__clear_system_cache,
             "update_system_cache_ttl": self.__update_system_cache_ttl,
@@ -278,8 +282,14 @@ class WebAction:
         }
 
     def action(self, cmd, data=None):
+        if cmd in self._alert_admin_actions:
+            if not current_user.is_authenticated or str(current_user.get_id()) != "0":
+                return {"code": 403, "msg": "仅管理员可以查看告警"}
+            return alerts.action(cmd, {} if data is None else data)
         if cmd in self._storage_admin_actions:
             if not current_user.is_authenticated or str(current_user.get_id()) != "0":
+                if cmd == "get_storage_metrics":
+                    return {"code": 403, "msg": "仅管理员可以查看存储性能指标"}
                 storage = "缓存" if cmd in self._cache_admin_actions else "数据库"
                 return {"code": 403, "msg": f"仅管理员可以管理{storage}"}
         func = self._actions.get(cmd)
@@ -4841,10 +4851,19 @@ class WebAction:
         }
 
     @staticmethod
-    def __get_system_cache_info(data=None):
-        from app.utils.system_cache import backend_status, cache_info
+    def __get_storage_metrics(data=None):
+        from app.storage.metrics import report
 
-        return {"code": 0, "caches": cache_info(), "backend": backend_status()}
+        try:
+            return report(runtime, data)
+        except (RuntimeError, TimeoutError):
+            return {"code": 1, "msg": "指标采集服务暂不可用"}
+
+    @staticmethod
+    def __get_system_cache_info(data=None):
+        from app.utils.system_cache import cache_snapshot
+
+        return {"code": 0, **cache_snapshot(force=(data or {}).get("refresh") is True)}
 
     @staticmethod
     def __update_system_cache_ttl(data=None):
@@ -5241,7 +5260,8 @@ class WebAction:
 
     @staticmethod
     def __version(data=None):
-        return {"code": 0, "version": APP_VERSION}
+        return {"code": 0, "version": APP_VERSION,
+                "can_view_alerts": current_user.is_authenticated and str(current_user.get_id()) == "0"}
 
     @staticmethod
     def __get_system_config(data):

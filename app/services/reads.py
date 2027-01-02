@@ -28,20 +28,24 @@ def read_headers():
     return {"User-Agent": Config().get_ua(), "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"}
 
 
-def read_many(urls, timeout=5):
+def read_many(urls, timeout=5, *, with_errors=False):
     """并发读取一组独立的资源，返回顺序与输入相同，单项异常不影响其他项。"""
     headers = read_headers()
 
     async def load(resources):
-        reads = [resources.http.read_shared(url, headers=headers, timeout=timeout) for url in urls]
+        reads = [resources.http.read_shared(url, headers=headers, timeout=timeout, managed=with_errors) for url in urls]
         return await asyncio.gather(*reads, return_exceptions=True)
 
     try:
         results = runtime.call(load, timeout=timeout + 1)
     except (TimeoutError, RuntimeError) as exc:
         log.warn(f"【异步读取】任务未完成：{type(exc).__name__}")
-        return [None] * len(urls)
-    return [response_from_read(result) for result in results]
+        from app.alerts import alerts, digest
+        alerts.fail("system", digest("read_many"), "READ_BATCH", "批量读取未完成")
+        exc.alert_local = True
+        return [exc if with_errors else None] * len(urls)
+    return [result if with_errors and isinstance(result, BaseException) else response_from_read(result)
+            for result in results]
 
 
 def read_external(url, *, timeout=5):

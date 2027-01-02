@@ -122,7 +122,6 @@ def index_health():
 # 壁纸接口（供 Vue 前端使用，无登录要求）
 @routes.bind('/wallpaper', methods=['GET'])
 def get_wallpaper():
-    from web.backend.wallpaper import get_login_wallpaper
     try:
         wallpaper = get_login_wallpaper() or ""
     except Exception as err:
@@ -172,7 +171,7 @@ def do():
     except Exception as e:
         ExceptionUtils.exception_traceback(e)
         return {"code": -1, "msg": str(e)}
-    if cmd in WebAction._storage_admin_actions and not _is_same_origin_request():
+    if cmd in (WebAction._storage_admin_actions | WebAction._alert_admin_actions) and not _is_same_origin_request():
         return {"code": 403, "msg": "存储管理请求缺少有效的同源来源信息"}
     if data:
         data = json.loads(data)

@@ -6,6 +6,7 @@ from datetime import datetime
 import transmission_rpc
 
 import log
+from app import download_alerts
 from app.utils import ExceptionUtils, StringUtils
 from app.utils.types import DownloaderType
 from config import Config
@@ -34,6 +35,7 @@ class Transmission(_IDownloadClient):
         else:
             self._client_config = Config().get_config('transmission')
         self.init_config()
+        download_alerts.register(self, config)
         self.connect()
 
     def init_config(self):
@@ -49,6 +51,7 @@ class Transmission(_IDownloadClient):
 
     def connect(self):
         if self.host and self.port:
+            self._login_sequence = time.monotonic_ns()
             self.trc = self.__login_transmission()
 
     def __login_transmission(self):
@@ -66,11 +69,22 @@ class Transmission(_IDownloadClient):
             return trt
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
-            log.error(f"【{self.client_type}】transmission连接出错：{str(err)}")
+            download_alerts.result(self, self._login_sequence, err)
+            log.warn(f"【{self.client_type}】连接出错：{type(err).__name__}")
             return None
 
     def get_status(self):
-        return True if self.trc else False
+        if not self.trc:
+            return False
+        sequence = time.monotonic_ns()
+        try:
+            result = self.trc.get_session()
+        except Exception as err:
+            download_alerts.result(self, sequence, err)
+            return False
+        if result is not None:
+            download_alerts.result(self, sequence)
+        return result is not None
 
     def get_torrents(self, ids=None, status=None, tag=None):
         """
@@ -83,11 +97,15 @@ class Transmission(_IDownloadClient):
             ids = [int(x) for x in ids if str(x).isdigit()]
         elif str(ids).isdigit():
             ids = int(ids)
+        sequence = time.monotonic_ns()
         try:
             torrents = self.trc.get_torrents(ids=ids, arguments=self._trarg)
         except Exception as err:
+            download_alerts.result(self, sequence, err)
             ExceptionUtils.exception_traceback(err)
             return [], True
+        download_alerts.result(self, sequence)
+        download_alerts.tasks(self, torrents)
         if status and not isinstance(status, list):
             status = [status]
         if tag and not isinstance(tag, list):

@@ -1,6 +1,6 @@
 from app.utils.persistent_cache import persistent_memoize
 
-from app.services.reads import read_external
+from app.services.reads import read_many
 from app.utils import RequestUtils, ExceptionUtils
 from app.utils.types import MediaType
 from config import Config, FANART_MOVIE_API_URL, FANART_TV_API_URL
@@ -68,10 +68,23 @@ class Fanart:
             image_url = FANART_MOVIE_API_URL % queryid
         else:
             image_url = FANART_TV_API_URL % queryid
+        from app.alerts import HttpOutcome, digest
         try:
-            if not cls._proxies or (isinstance(cls._proxies, dict) and not any(cls._proxies.values())):
-                return read_external(image_url)
-            return RequestUtils(proxies=cls._proxies, timeout=5).get_res(image_url)
+            with HttpOutcome("artwork", digest("fanart", media_type, queryid), "Fanart 图片查询") as outcome:
+                if not cls._proxies or (isinstance(cls._proxies, dict) and not any(cls._proxies.values())):
+                    response = read_many([image_url], with_errors=True)[0]
+                    if isinstance(response, BaseException):
+                        outcome.ignore = getattr(response, "alert_local", False) or getattr(
+                            getattr(response, "response", None), "status_code", None) == 404
+                        outcome.error = response
+                        return None
+                else:
+                    response = RequestUtils(proxies=cls._proxies, timeout=5).get_res(image_url)
+                if response is not None:
+                    outcome.status = response.status_code
+                    outcome.ignore = response.status_code == 404
+                    outcome.valid = response.status_code == 200 and isinstance(response.json(), dict)
+                return response
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
         return None

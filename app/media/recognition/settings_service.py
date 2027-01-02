@@ -210,7 +210,7 @@ def test_openai_connection(options=None, api_key=None, expected_version=None):
             raise CredentialWriteError(error.message) from None
     # 不会暴露解析缓存、轨迹、历史记录或已保存凭据；工作边界
     # 可在识别没有时限时终止无响应的探测。
-    work = get_runtime().submit("parser", WorkItem("parse", {"provider_id": "openai", "title": "Example (2020).mkv",
+    work = get_runtime().submit("parser", WorkItem("parse", {"provider_id": "openai", "probe": True, "title": "Example (2020).mkv",
         "options": provider_options, "context": {"remaining_timeout_seconds": 15}}), deadline=time.monotonic()+15).result()
     parsed = work.value if work.status == "success" else None
     raw = parsed.raw_result if parsed is not None and isinstance(parsed.raw_result, dict) else {}

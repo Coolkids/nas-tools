@@ -1,4 +1,7 @@
 import os.path
+from io import BytesIO
+from PIL import Image
+from app.alerts import alerts, digest, network
 import time
 from functools import cache
 from itertools import batched
@@ -212,7 +215,7 @@ class Scraper:
             if int(episode_info.get("episode_number")) == int(episode):
                 episode_detail = episode_info
         if not episode_detail:
-            return
+            raise ValueError("missing_episode")
         doc = minidom.Document()
         root = DomUtils.add_node(doc, doc, "episodedetails")
         if scraper_tv_nfo.get("episode_basic"):
@@ -264,33 +267,78 @@ class Scraper:
     def __download_images(images):
         # 限制每轮驻留内存的图片数量。网络并发和同站限流由应用的异步 HTTP 池管理。
         for batch in batched(images.items(), 5):
-            for (path, _), response in zip(batch, read_many([url for _, url in batch], timeout=30)):
-                if response is None or not response.content:
-                    log.warn(f"【Scraper】图片下载失败：{path}")
+            sequence = time.monotonic_ns()
+            results = read_many([url for _, url in batch], timeout=30, with_errors=True)
+            for (path, _), response in zip(batch, results):
+                scope = digest(os.path.abspath(path))
+                stem = os.path.splitext(os.path.basename(path))[0].lower()
+                label = {"poster": "海报", "fanart": "背景图", "logo": "标志", "banner": "横幅",
+                         "disc": "碟面", "clearart": "透明艺术图", "thumb": "缩略图"}.get(stem, "图片")
+                if stem.startswith("season"):
+                    label = {"poster": "季海报", "banner": "季横幅", "landscape": "季横图"}.get(stem.split("-")[-1], "季图片")
+                elif stem.endswith("-thumb"):
+                    label = "单集缩略图"
+                target = label + " · " + scope[:8]
+                advice = "检查图片来源及目录权限，重新刮削同一图片。写入并校验通过后自动恢复。"
+                if response is None:
+                    network("artwork", scope, sequence, target=target, title=label + "下载失败",
+                            stage="download", advice=advice)
+                    continue
+                if isinstance(response, BaseException):
+                    if isinstance(response, Exception) and not getattr(response, "alert_local", False):
+                        network("artwork", scope, sequence, response, target=target, title=label + "下载失败",
+                                stage="download", operation=getattr(response, "alert_request", None), advice=advice)
+                    continue
+                try:
+                    with Image.open(BytesIO(response.content)) as decoded:
+                        if decoded.width * decoded.height > 40000000:
+                            raise ValueError("oversize")
+                        decoded.load()
+                except Exception:
+                    network("artwork", scope, sequence, status=200, target=target, title=label + "内容无效",
+                            reason="invalid", stage="decode", advice=advice)
                     continue
                 created = False
                 try:
-                    # 在文件转移线程写盘，不占用事件循环，也不覆盖并发生成的图片。
                     with open(path, "xb") as image:
                         created = True
                         image.write(response.content)
+                    if os.path.getsize(path) != len(response.content):
+                        raise OSError("incomplete")
+                    alerts.success("artwork", scope, sequence)
                     log.info(f"【Scraper】图片已保存：{path}")
                 except FileExistsError:
                     continue
-                except OSError as error:
+                except OSError:
+                    leftover = False
                     if created:
-                        # 清理本次未写完的图片，以便下一次刮削重试。
                         try:
                             os.unlink(path)
-                        except OSError as cleanup_error:
-                            log.warn(f"【Scraper】清理残缺图片失败：{cleanup_error}")
-                    log.error(f"【Scraper】图片保存失败：{path}，{error}")
+                        except OSError:
+                            leftover = True
+                    alerts.fail("artwork", scope, "ARTWORK_WRITE", label + "写入失败",
+                                target=target, stage="write", started=sequence, needed=0 if leftover else 1,
+                                advice="请先核对并处理残缺文件，再重新刮削。" if leftover else advice)
 
     @staticmethod
     def __save_nfo(doc, out_file):
-        xml_str = doc.toprettyxml(indent="  ", encoding="utf-8")
-        with open(out_file, "wb") as xml_file:
-            xml_file.write(xml_str)
+        sequence = time.monotonic_ns()
+        scope = digest(os.path.abspath(out_file))
+        try:
+            xml_str = doc.toprettyxml(indent="  ", encoding="utf-8")
+            with open(out_file, "wb") as xml_file:
+                xml_file.write(xml_str)
+            if os.path.getsize(out_file) != len(xml_str):
+                raise OSError("incomplete")
+        except OSError as error:
+            alerts.fail("scraper", scope, "NFO_WRITE", "NFO 写入失败", stage="write",
+                        target="NFO · " + scope[:8], started=sequence,
+                        needed=0 if os.path.exists(out_file) else 1,
+                        description="媒体资料文件未完整保存，主文件转移结果不受此告警影响。",
+                        advice="检查磁盘空间、目录权限和残缺文件，核对后重新刮削。")
+            error._nastool_reported = True
+            raise
+        alerts.success("scraper", scope, sequence)
 
     def gen_scraper_files(self, media, scraper_nfo, scraper_pic, dir_path, file_name, file_ext):
         """文件转移线程负责元数据与落盘，图片统一交给应用循环并发下载。"""
@@ -328,7 +376,13 @@ class Scraper:
             try:
                 func(*args)
             except Exception as error:
-                log.error(f"【Scraper】刮削子任务 {func.__name__} 失败：{type(error).__name__}")
+                if not getattr(error, "_nastool_reported", False):
+                    picture = func.__name__ in ("artwork", "season_artwork", "episode_thumb", "__download_images")
+                    scope = digest(root, file_name, func.__name__, args[:1] if picture else ())
+                    alerts.fail("artwork" if picture else "scraper", scope, "SCRAPE_TASK",
+                                "图片处理失败" if picture else "媒体资料生成失败",
+                                target="刮削任务 · " + scope[:8], warning=picture)
+                log.error(f"【Scraper】刮削子任务 {func.__name__} 失败：{type(error).__name__}", handled=True)
 
         def artwork(key, name, method):
             if key == "poster":
@@ -357,8 +411,11 @@ class Scraper:
         if not movie:
             @cache
             def season_detail():
-                return self.media.get_tmdb_tv_season_detail(
+                details = self.media.get_tmdb_tv_season_detail(
                     tmdbid=media.tmdb_id, season=int(media.get_season_seq()))
+                if not details:
+                    raise ValueError("missing_season")
+                return details
 
             def season_nfo():
                 if not os.path.exists(os.path.join(dir_path, "season.nfo")) and season_detail():
@@ -390,6 +447,8 @@ class Scraper:
                 else:
                     video = os.path.join(dir_path, file_name + file_ext)
                     if not FfmpegHelper.get_thumb_image_from_video(video_path=video, image_path=path):
+                        alerts.fail("artwork", digest(path), "THUMBNAIL", "单集缩略图生成失败",
+                                    stage="generate", warning=True)
                         log.warn(f"【Scraper】无法从视频生成缩略图：{video}")
 
             if nfo.get("season_basic"):

@@ -3,7 +3,6 @@ from urllib.parse import urlencode
 
 import log
 from config import Config
-from app.services.reads import read_external
 from app.mediaserver.client._base import (_HttpMediaClient, MEDIA_SYNC_PAGE_SIZE,
                                           _get_media_sync_page)
 from app.utils.types import MediaServerType
@@ -23,6 +22,7 @@ class Jellyfin(_HttpMediaClient):
     _libraries = []
 
     def __init__(self, config=None):
+        self._candidate = bool(config)
         if config:
             self._client_config = config
         else:
@@ -59,11 +59,11 @@ class Jellyfin(_HttpMediaClient):
             return []
         req_url = "%sLibrary/VirtualFolders?api_key=%s" % (self._host, self._apikey)
         try:
-            res = read_external(req_url)
+            res = self._read_json(req_url)
             if res:
                 return res.json()
             else:
-                log.error(f"【{self.server_type}】Library/VirtualFolders 未获取到返回数据")
+                log.error(f"【{self.server_type}】Library/VirtualFolders 未获取到返回数据", handled=True)
                 return []
         except Exception as e:
             ExceptionUtils.exception_traceback(e)
@@ -82,11 +82,11 @@ class Jellyfin(_HttpMediaClient):
             return 0
         req_url = self._stats_url(self._users_path)
         try:
-            res = read_external(req_url)
+            res = self._read_json(req_url)
             if res:
                 return self._parse_user_count(res.json())
             else:
-                log.error(f"【{self.server_type}】Users 未获取到返回数据")
+                log.error(f"【{self.server_type}】Users 未获取到返回数据", handled=True)
                 return 0
         except Exception as e:
             ExceptionUtils.exception_traceback(e)
@@ -101,14 +101,14 @@ class Jellyfin(_HttpMediaClient):
             return None
         req_url = self._stats_url(self._users_path)
         try:
-            res = read_external(req_url)
+            res = self._read_json(req_url)
             if res:
                 users = res.json()
                 for user in users:
                     if user.get("Policy", {}).get("IsAdministrator"):
                         return user.get("Id")
             else:
-                log.error(f"【{self.server_type}】Users 未获取到返回数据")
+                log.error(f"【{self.server_type}】Users 未获取到返回数据", handled=True)
         except Exception as e:
             ExceptionUtils.exception_traceback(e)
             log.error(f"【{self.server_type}】连接Users出错：" + str(e))
@@ -123,7 +123,7 @@ class Jellyfin(_HttpMediaClient):
         req_url = "%sSystem/ActivityLog/Entries?api_key=%s&Limit=%s" % (self._host, self._apikey, num)
         ret_array = []
         try:
-            res = read_external(req_url)
+            res = self._read_json(req_url)
             if res:
                 ret_json = res.json()
                 items = ret_json.get('Items')
@@ -142,7 +142,7 @@ class Jellyfin(_HttpMediaClient):
                                     "date": SystemUtils.get_local_time(event_date)}
                         ret_array.append(activity)
             else:
-                log.error(f"【{self.server_type}】System/ActivityLog/Entries 未获取到返回数据")
+                log.error(f"【{self.server_type}】System/ActivityLog/Entries 未获取到返回数据", handled=True)
                 return []
         except Exception as e:
             ExceptionUtils.exception_traceback(e)
@@ -159,11 +159,11 @@ class Jellyfin(_HttpMediaClient):
             return None
         req_url = self._stats_url(self._counts_path)
         try:
-            res = read_external(req_url)
+            res = self._read_json(req_url)
             if res:
                 return res.json()
             else:
-                log.error(f"【{self.server_type}】Items/Counts 未获取到返回数据")
+                log.error(f"【{self.server_type}】Items/Counts 未获取到返回数据", handled=True)
                 return {}
         except Exception as e:
             ExceptionUtils.exception_traceback(e)
@@ -179,7 +179,7 @@ class Jellyfin(_HttpMediaClient):
         req_url = "%sUsers/%s/Items?api_key=%s&searchTerm=%s&IncludeItemTypes=Series&Limit=10&Recursive=true" % (
             self._host, self._user, self._apikey, name)
         try:
-            res = read_external(req_url)
+            res = self._read_json(req_url)
             if res:
                 res_items = res.json().get("Items")
                 if res_items:
@@ -209,7 +209,7 @@ class Jellyfin(_HttpMediaClient):
         req_url = "%sShows/%s/Seasons?api_key=%s&userId=%s" % (
             self._host, series_id, self._apikey, self._user)
         try:
-            res = read_external(req_url)
+            res = self._read_json(req_url)
             if res:
                 res_items = res.json().get("Items")
                 if res_items:
@@ -234,7 +234,7 @@ class Jellyfin(_HttpMediaClient):
         req_url = "%sUsers/%s/Items?api_key=%s&searchTerm=%s&IncludeItemTypes=Movie&Limit=10&Recursive=true" % (
             self._host, self._user, self._apikey, title)
         try:
-            res = read_external(req_url)
+            res = self._read_json(req_url)
             if res:
                 res_items = res.json().get("Items")
                 if res_items:
@@ -276,7 +276,7 @@ class Jellyfin(_HttpMediaClient):
         req_url = "%sShows/%s/Episodes?seasonId=%s&&userId=%s&isMissing=false&api_key=%s" % (
             self._host, series_id, season_id, self._user, self._apikey)
         try:
-            res_json = read_external(req_url)
+            res_json = self._read_json(req_url)
             if res_json:
                 res_items = res_json.json().get("Items")
                 exists_episodes = []
@@ -316,14 +316,14 @@ class Jellyfin(_HttpMediaClient):
             return None
         req_url = "%sItems/%s/RemoteImages?api_key=%s" % (self._host, item_id, self._apikey)
         try:
-            res = read_external(req_url)
+            res = self._read_json(req_url)
             if res:
                 images = res.json().get("Images")
                 for image in images:
                     if image.get("ProviderName") == "TheMovieDb" and image.get("Type") == image_type:
                         return image.get("Url")
             else:
-                log.error(f"【{self.server_type}】Items/RemoteImages 未获取到返回数据")
+                log.error(f"【{self.server_type}】Items/RemoteImages 未获取到返回数据", handled=True)
                 return None
         except Exception as e:
             ExceptionUtils.exception_traceback(e)
@@ -383,7 +383,7 @@ class Jellyfin(_HttpMediaClient):
         req_url = "%sUsers/%s/Items/%s?api_key=%s" % (
             self._host, self._user, itemid, self._apikey)
         try:
-            res = read_external(req_url)
+            res = self._read_json(req_url)
             if res and res.status_code == 200:
                 return res.json()
         except Exception as e:

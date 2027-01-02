@@ -1,5 +1,7 @@
 import os
 import re
+import time
+from app import download_alerts
 
 from app.utils import RequestUtils, ExceptionUtils, StringUtils
 from app.utils.types import DownloaderType
@@ -25,6 +27,7 @@ class Aria2(_IDownloadClient):
         else:
             self._client_config = Config().get_config('aria2')
         self.init_config()
+        download_alerts.register(self, config)
         self.connect()
 
     def init_config(self):
@@ -50,12 +53,31 @@ class Aria2(_IDownloadClient):
     def get_status(self):
         if not self._client:
             return False
-        ver = self._client.getVersion()
+        sequence = time.monotonic_ns()
+        try:
+            ver = self._client.getVersion()
+        except Exception as error:
+            download_alerts.result(self, sequence, error)
+            return False
+        if ver:
+            download_alerts.result(self, sequence)
         return True if ver else False
 
     def get_torrents(self, ids=None, status=None, **kwargs):
         if not self._client:
             return []
+        sequence = time.monotonic_ns()
+        try:
+            torrents = self._read_torrents(ids, status)
+        except Exception as error:
+            download_alerts.result(self, sequence, error)
+            raise
+        if ids or status:
+            download_alerts.result(self, sequence)
+            download_alerts.tasks(self, torrents)
+        return torrents
+
+    def _read_torrents(self, ids, status):
         ret_torrents = []
         if ids:
             if isinstance(ids, list):
